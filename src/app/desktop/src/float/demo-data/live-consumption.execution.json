@@ -1,0 +1,335 @@
+{
+  "schema_version": 2,
+  "scenario": "execution",
+  "source": "recording_fixture",
+  "observed_at": "2026-07-19T12:00:00+08:00",
+  "collection_metadata": {
+    "window_seconds": 5
+  },
+  "orb": {
+    "variant": "energy",
+    "status": "success",
+    "total_tokens": 6600,
+    "input_tokens_per_second": 620,
+    "output_tokens_per_second": 250,
+    "rate_window_seconds": 5
+  },
+  "navigation": {
+    "current_route": "execution",
+    "items": [
+      {
+        "route": "live",
+        "label": "实况"
+      },
+      {
+        "route": "details",
+        "label": "明细"
+      },
+      {
+        "route": "execution",
+        "label": "执行"
+      },
+      {
+        "route": "settings",
+        "label": "设置"
+      }
+    ]
+  },
+  "live": {
+    "state": "active",
+    "cumulative_cleanup": {
+      "confirmed_reduced_tokens": 1284600,
+      "confirmed_cleanup_count": 236,
+      "estimated_saved_cny": 12.8
+    },
+    "token_usage": {
+      "total": {
+        "tokens": 6600,
+        "cost_cny": 0.006036
+      },
+      "input": {
+        "tokens": 3000,
+        "cost_cny": 0.003
+      },
+      "output": {
+        "tokens": 1200,
+        "cost_cny": 0.0024
+      },
+      "cache_hit_input": {
+        "tokens": 1800,
+        "cost_cny": 0.000036
+      },
+      "cache_hit_output": {
+        "tokens": 600,
+        "cost_cny": 0.0006
+      }
+    },
+    "system_resources": {
+      "cpu_percent": 5,
+      "memory_used_bytes": 2147483648,
+      "memory_total_bytes": 17179869184,
+      "disk_read_bytes_per_second": 200000,
+      "disk_write_bytes_per_second": 90000,
+      "observed_at": "2026-07-19T12:00:00+08:00"
+    },
+    "redundant_actions": [
+      {
+        "item_key": "long-action-1",
+        "session_key": "long-session-1",
+        "session_display_title": "梳理桌面端录制流程",
+        "title": "重复工具调用：读取 src/app/desktop/very/long/path/module-1.ts 并核对中文界面中的完整操作名称",
+        "category_label": "重复工具调用",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 277,
+        "cost_cny": 0.000277,
+        "selectable": true,
+        "selected": true
+      },
+      {
+        "item_key": "long-action-2",
+        "session_key": "long-session-1",
+        "session_display_title": "梳理桌面端录制流程",
+        "title": "重复上下文：读取 src/app/desktop/very/long/path/module-2.ts 并核对中文界面中的完整操作名称",
+        "category_label": "重复上下文",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 314,
+        "cost_cny": 0.000314,
+        "selectable": true,
+        "selected": true
+      },
+      {
+        "item_key": "long-action-3",
+        "session_key": "long-session-1",
+        "session_display_title": "梳理桌面端录制流程",
+        "title": "低价值输出：读取 src/app/desktop/very/long/path/module-3.ts 并核对中文界面中的完整操作名称",
+        "category_label": "低价值输出",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 351,
+        "cost_cny": 0.000351,
+        "selectable": true,
+        "selected": true
+      },
+      {
+        "item_key": "long-action-4",
+        "session_key": "long-session-1",
+        "session_display_title": "梳理桌面端录制流程",
+        "title": "重复读取：读取 src/app/desktop/very/long/path/module-4.ts 并核对中文界面中的完整操作名称",
+        "category_label": "重复读取",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 388,
+        "cost_cny": 0.000388,
+        "selectable": true,
+        "selected": true
+      }
+    ],
+    "selection": {
+      "selected_count": 4,
+      "selected_tokens": 1330,
+      "selected_cost_cny": 0.00133,
+      "cost_complete": true
+    }
+  },
+  "details": {
+    "running_sessions": [
+      {
+        "session_key": "long-session-1",
+        "display_title": "梳理桌面端录制流程",
+        "source_label": "Claude Code",
+        "status": "running",
+        "started_at": "2026-07-19T11:10:00+08:00",
+        "observed_at": "2026-07-19T12:00:00+08:00",
+        "ended_at": null,
+        "token_usage": {
+          "total": {
+            "tokens": 6600,
+            "cost_cny": 0.006036
+          },
+          "input": {
+            "tokens": 3000,
+            "cost_cny": 0.003
+          },
+          "output": {
+            "tokens": 1200,
+            "cost_cny": 0.0024
+          },
+          "cache_hit_input": {
+            "tokens": 1800,
+            "cost_cny": 0.000036
+          },
+          "cache_hit_output": {
+            "tokens": 600,
+            "cost_cny": 0.0006
+          }
+        },
+        "system_resources": {
+          "cpu_percent": 5,
+          "memory_used_bytes": 2147483648,
+          "memory_total_bytes": 17179869184,
+          "disk_read_bytes_per_second": 200000,
+          "disk_write_bytes_per_second": 90000,
+          "observed_at": "2026-07-19T12:00:00+08:00"
+        },
+        "redundant_actions": [
+          {
+            "item_key": "long-action-1",
+            "session_key": "long-session-1",
+            "session_display_title": "梳理桌面端录制流程",
+            "title": "重复工具调用：读取 src/app/desktop/very/long/path/module-1.ts 并核对中文界面中的完整操作名称",
+            "category_label": "重复工具调用",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 277,
+            "cost_cny": 0.000277,
+            "selectable": true,
+            "selected": true
+          },
+          {
+            "item_key": "long-action-2",
+            "session_key": "long-session-1",
+            "session_display_title": "梳理桌面端录制流程",
+            "title": "重复上下文：读取 src/app/desktop/very/long/path/module-2.ts 并核对中文界面中的完整操作名称",
+            "category_label": "重复上下文",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 314,
+            "cost_cny": 0.000314,
+            "selectable": true,
+            "selected": true
+          },
+          {
+            "item_key": "long-action-3",
+            "session_key": "long-session-1",
+            "session_display_title": "梳理桌面端录制流程",
+            "title": "低价值输出：读取 src/app/desktop/very/long/path/module-3.ts 并核对中文界面中的完整操作名称",
+            "category_label": "低价值输出",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 351,
+            "cost_cny": 0.000351,
+            "selectable": true,
+            "selected": true
+          },
+          {
+            "item_key": "long-action-4",
+            "session_key": "long-session-1",
+            "session_display_title": "梳理桌面端录制流程",
+            "title": "重复读取：读取 src/app/desktop/very/long/path/module-4.ts 并核对中文界面中的完整操作名称",
+            "category_label": "重复读取",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 388,
+            "cost_cny": 0.000388,
+            "selectable": true,
+            "selected": true
+          }
+        ]
+      }
+    ]
+  },
+  "execution_flow": {
+    "state": "completed",
+    "items": [
+      {
+        "item_key": "long-action-1",
+        "title": "重复工具调用：读取 src/app/desktop/very/long/path/module-1.ts 并核对中文界面中的完整操作名称",
+        "status": "succeeded",
+        "reduced_tokens": 277,
+        "reduced_cost_cny": 0.000277,
+        "message": "已完成"
+      },
+      {
+        "item_key": "long-action-2",
+        "title": "重复上下文：读取 src/app/desktop/very/long/path/module-2.ts 并核对中文界面中的完整操作名称",
+        "status": "succeeded",
+        "reduced_tokens": 314,
+        "reduced_cost_cny": 0.000314,
+        "message": "已完成"
+      },
+      {
+        "item_key": "long-action-3",
+        "title": "低价值输出：读取 src/app/desktop/very/long/path/module-3.ts 并核对中文界面中的完整操作名称",
+        "status": "failed",
+        "reduced_tokens": null,
+        "reduced_cost_cny": null,
+        "message": "处理失败，可稍后重试"
+      },
+      {
+        "item_key": "long-action-4",
+        "title": "重复读取：读取 src/app/desktop/very/long/path/module-4.ts 并核对中文界面中的完整操作名称",
+        "status": "unconfirmed",
+        "reduced_tokens": null,
+        "reduced_cost_cny": null,
+        "message": "正在核对实际结果"
+      }
+    ],
+    "result": {
+      "status": "partial_success",
+      "success_count": 2,
+      "failure_count": 1,
+      "unconfirmed_count": 1,
+      "reduced_tokens": 591,
+      "reduced_cost_cny": 0.000591
+    }
+  },
+  "future_constraints": {
+    "current_mode": "自动模式",
+    "saving_level": "均衡",
+    "save_state": "saved",
+    "suggestions": [
+      {
+        "constraint_key": "exec-read",
+        "title": "减少重复读取",
+        "description": "读取前先检查当前会话已有内容",
+        "triggered_by_item_keys": [
+          "long-action-4"
+        ],
+        "category_labels": [
+          "重复读取"
+        ],
+        "selected": true,
+        "available": true
+      },
+      {
+        "constraint_key": "exec-tool",
+        "title": "避免重复工具调用",
+        "description": "相同条件优先复用已有搜索结果",
+        "triggered_by_item_keys": [
+          "long-action-1"
+        ],
+        "category_labels": [
+          "重复工具调用"
+        ],
+        "selected": true,
+        "available": true
+      }
+    ]
+  },
+  "settings": {
+    "saving_level": "均衡",
+    "rules": [
+      {
+        "key": "repeat-read",
+        "label": "减少重复读取",
+        "enabled": true
+      },
+      {
+        "key": "repeat-tool",
+        "label": "避免重复工具调用",
+        "enabled": true
+      }
+    ],
+    "mode": "自动模式",
+    "orb_variant": "energy",
+    "injection_records": [
+      {
+        "timestamp": "2026-07-19T12:00:00+08:00",
+        "title": "减少重复读取",
+        "result": "已保存到自动模式"
+      }
+    ]
+  },
+  "pricing": {
+    "provider": "DeepSeek",
+    "model_profile": "deepseek-chat",
+    "currency": "CNY",
+    "pricing_version": "2026-07-19",
+    "source_url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+    "cost_unavailable_reason": null
+  }
+}

@@ -1,0 +1,156 @@
+{
+  "schema_version": 1,
+  "interval_ms": 2500,
+  "frames": [
+    {
+      "system_resources": { "cpu_percent": 24.8, "memory_used_bytes": 6174015488, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 1480000, "disk_write_bytes_per_second": 510000 },
+      "sessions": [
+        {
+          "session_key": "session-a",
+          "token_delta": {
+            "input": { "tokens": 1200, "cost_cny": 0.0012 },
+            "output": { "tokens": 280, "cost_cny": 0.00056 },
+            "cache_hit_input": { "tokens": 600, "cost_cny": 0.000012 },
+            "cache_hit_output": { "tokens": 120, "cost_cny": 0.00012 }
+          },
+          "system_resources": { "cpu_percent": 15.6, "memory_used_bytes": 3543348019, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 980000, "disk_write_bytes_per_second": 340000 }
+        },
+        {
+          "session_key": "session-b",
+          "token_delta": {
+            "input": { "tokens": 500, "cost_cny": 0.0005 },
+            "output": { "tokens": 160, "cost_cny": 0.00032 },
+            "cache_hit_input": { "tokens": 250, "cost_cny": 0.000005 },
+            "cache_hit_output": { "tokens": 70, "cost_cny": 0.00007 }
+          },
+          "system_resources": { "cpu_percent": 9.2, "memory_used_bytes": 2630667469, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 500000, "disk_write_bytes_per_second": 170000 }
+        }
+      ]
+    },
+    {
+      "system_resources": { "cpu_percent": 18.6, "memory_used_bytes": 6237106176, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 920000, "disk_write_bytes_per_second": 690000 },
+      "sessions": [
+        {
+          "session_key": "session-a",
+          "token_delta": {
+            "input": { "tokens": 900, "cost_cny": 0.0009 },
+            "output": { "tokens": 420, "cost_cny": 0.00084 },
+            "cache_hit_input": { "tokens": 820, "cost_cny": 0.0000164 },
+            "cache_hit_output": { "tokens": 160, "cost_cny": 0.00016 }
+          },
+          "system_resources": { "cpu_percent": 11.4, "memory_used_bytes": 3578781491, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 610000, "disk_write_bytes_per_second": 460000 }
+        },
+        {
+          "session_key": "session-b",
+          "token_delta": {
+            "input": { "tokens": 650, "cost_cny": 0.00065 },
+            "output": { "tokens": 220, "cost_cny": 0.00044 },
+            "cache_hit_input": { "tokens": 310, "cost_cny": 0.0000062 },
+            "cache_hit_output": { "tokens": 90, "cost_cny": 0.00009 }
+          },
+          "system_resources": { "cpu_percent": 7.2, "memory_used_bytes": 2658324685, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 310000, "disk_write_bytes_per_second": 230000 }
+        }
+      ]
+    },
+    {
+      "system_resources": { "cpu_percent": 31.5, "memory_used_bytes": 6354370560, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 2140000, "disk_write_bytes_per_second": 880000 },
+      "sessions": [
+        {
+          "session_key": "session-a",
+          "token_delta": {
+            "input": { "tokens": 1700, "cost_cny": 0.0017 },
+            "output": { "tokens": 560, "cost_cny": 0.00112 },
+            "cache_hit_input": { "tokens": 420, "cost_cny": 0.0000084 },
+            "cache_hit_output": { "tokens": 210, "cost_cny": 0.00021 }
+          },
+          "system_resources": { "cpu_percent": 20.1, "memory_used_bytes": 3650722202, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 1460000, "disk_write_bytes_per_second": 570000 }
+        },
+        {
+          "session_key": "session-b",
+          "token_delta": {
+            "input": { "tokens": 880, "cost_cny": 0.00088 },
+            "output": { "tokens": 260, "cost_cny": 0.00052 },
+            "cache_hit_input": { "tokens": 530, "cost_cny": 0.0000106 },
+            "cache_hit_output": { "tokens": 130, "cost_cny": 0.00013 }
+          },
+          "system_resources": { "cpu_percent": 11.4, "memory_used_bytes": 2703648358, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 680000, "disk_write_bytes_per_second": 310000 }
+        }
+      ]
+    },
+    {
+      "system_resources": { "cpu_percent": 16.3, "memory_used_bytes": 6285164544, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 740000, "disk_write_bytes_per_second": 290000 },
+      "sessions": [
+        {
+          "session_key": "session-a",
+          "token_delta": {
+            "input": { "tokens": 720, "cost_cny": 0.00072 },
+            "output": { "tokens": 190, "cost_cny": 0.00038 },
+            "cache_hit_input": { "tokens": 1050, "cost_cny": 0.000021 },
+            "cache_hit_output": { "tokens": 80, "cost_cny": 0.00008 }
+          },
+          "system_resources": { "cpu_percent": 9.8, "memory_used_bytes": 3615286886, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 480000, "disk_write_bytes_per_second": 190000 }
+        },
+        {
+          "session_key": "session-b",
+          "token_delta": {
+            "input": { "tokens": 430, "cost_cny": 0.00043 },
+            "output": { "tokens": 140, "cost_cny": 0.00028 },
+            "cache_hit_input": { "tokens": 340, "cost_cny": 0.0000068 },
+            "cache_hit_output": { "tokens": 60, "cost_cny": 0.00006 }
+          },
+          "system_resources": { "cpu_percent": 6.5, "memory_used_bytes": 2669877658, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 260000, "disk_write_bytes_per_second": 100000 }
+        }
+      ]
+    },
+    {
+      "system_resources": { "cpu_percent": 27.7, "memory_used_bytes": 6410993664, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 1760000, "disk_write_bytes_per_second": 760000 },
+      "sessions": [
+        {
+          "session_key": "session-a",
+          "token_delta": {
+            "input": { "tokens": 1380, "cost_cny": 0.00138 },
+            "output": { "tokens": 470, "cost_cny": 0.00094 },
+            "cache_hit_input": { "tokens": 710, "cost_cny": 0.0000142 },
+            "cache_hit_output": { "tokens": 180, "cost_cny": 0.00018 }
+          },
+          "system_resources": { "cpu_percent": 17.3, "memory_used_bytes": 3695181824, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 1130000, "disk_write_bytes_per_second": 490000 }
+        },
+        {
+          "session_key": "session-b",
+          "token_delta": {
+            "input": { "tokens": 760, "cost_cny": 0.00076 },
+            "output": { "tokens": 250, "cost_cny": 0.0005 },
+            "cache_hit_input": { "tokens": 460, "cost_cny": 0.0000092 },
+            "cache_hit_output": { "tokens": 110, "cost_cny": 0.00011 }
+          },
+          "system_resources": { "cpu_percent": 10.4, "memory_used_bytes": 2715811840, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 630000, "disk_write_bytes_per_second": 270000 }
+        }
+      ]
+    },
+    {
+      "system_resources": { "cpu_percent": 13.9, "memory_used_bytes": 6328156160, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 520000, "disk_write_bytes_per_second": 210000 },
+      "sessions": [
+        {
+          "session_key": "session-a",
+          "token_delta": {
+            "input": { "tokens": 610, "cost_cny": 0.00061 },
+            "output": { "tokens": 150, "cost_cny": 0.0003 },
+            "cache_hit_input": { "tokens": 910, "cost_cny": 0.0000182 },
+            "cache_hit_output": { "tokens": 60, "cost_cny": 0.00006 }
+          },
+          "system_resources": { "cpu_percent": 8.1, "memory_used_bytes": 3632267264, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 330000, "disk_write_bytes_per_second": 140000 }
+        },
+        {
+          "session_key": "session-b",
+          "token_delta": {
+            "input": { "tokens": 350, "cost_cny": 0.00035 },
+            "output": { "tokens": 120, "cost_cny": 0.00024 },
+            "cache_hit_input": { "tokens": 280, "cost_cny": 0.0000056 },
+            "cache_hit_output": { "tokens": 50, "cost_cny": 0.00005 }
+          },
+          "system_resources": { "cpu_percent": 5.8, "memory_used_bytes": 2695888896, "memory_total_bytes": 17179869184, "disk_read_bytes_per_second": 190000, "disk_write_bytes_per_second": 70000 }
+        }
+      ]
+    }
+  ]
+}

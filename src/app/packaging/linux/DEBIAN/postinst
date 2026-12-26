@@ -1,0 +1,24 @@
+#!/bin/bash
+set -e
+
+APP_DIR="/usr/lib/tokreduce"
+DATA_DIR="$HOME/.tokreduce"
+
+echo "=== TokReduce post-install ==="
+
+# Install Python backend dependencies
+if [ -f "$APP_DIR/backend/pyproject.toml" ]; then
+    echo "Installing backend Python dependencies..."
+    pip install --no-cache-dir -e "$APP_DIR/backend/" 2>/dev/null || \
+    pip install --no-cache-dir fastapi "uvicorn[standard]" sqlalchemy pydantic-settings watchdog opentelemetry-proto
+fi
+
+# Ensure data directory
+mkdir -p "$DATA_DIR"
+
+# Install desktop entry
+if [ -f /usr/share/applications/tokreduce.desktop ]; then
+    update-desktop-database /usr/share/applications 2>/dev/null || true
+fi
+
+echo "TokReduce installed. Launch from your application menu or run: tokreduce"

@@ -1,0 +1,85 @@
+# Project-local writing glossary for `agent-token-tracker`
+# Auto-discovered by writing-craft's `scripts/check_prose.py` when checking files in this repo.
+
+preferred_terms:
+  - Session
+  - Trace
+  - Agent Invocation
+  - Execution Event
+  - User Prompt
+  - Model Invocation
+  - Tool Call
+  - Tool Result
+  - Runtime Control Event
+  - Agent Harness
+  - Workspace
+  - Context
+  - System Prompt
+  - subAgent
+  - agent
+  - Tool Schema
+  - Prompt Caching
+  - KV-Cache
+  - Context Compaction
+  - Hook
+  - MCP
+  - 因果依赖
+  - 数据依赖
+  - 控制依赖
+  - 执行依赖图
+  - 非必要 Execution Event
+  - 根因
+  - 解决方案
+  - 最佳实践
+  - 通用 agent
+  - 长程任务
+  - 派发
+
+avoid_terms:
+  - term: "智能体"
+    prefer: "agent（首次通用语境可用通用 agent）"
+    note: "正文统一保留小写英文 agent"
+  - term: "执行事件"
+    prefer: "Execution Event（非必要场景写非必要 Execution Event）"
+    note: "不把 Execution Event 译为中文，亦不写非必要执行事件"
+  - term: "工具执行"
+    prefer: "Tool Call（或工具调用）"
+    note: "统计与叙述统一对齐 Tool Call / 工具调用"
+  - term: "嵌套关系"
+    prefer: "三类依赖（因果依赖、数据依赖、控制依赖）或主流程派发 subAgent"
+    note: "Background 已取消嵌套关系这一依赖边"
+  - term: "Sub-agent Delegation"
+    prefer: "派发 subAgent"
+    note: "正文以中文动词派发搭配 subAgent"
+  - term: "项目指令文件"
+    prefer: "System Prompt"
+    note: "沿用 Background 已定义的 System Prompt，不另造新词"
+  - term: "项目级 System Prompt"
+    prefer: "System Prompt"
+    note: "沿用 Background 已定义的 System Prompt，不加多余修饰"
+  - term: "项目规范"
+    prefer: "System Prompt"
+    note: "沿用 Background 已定义的 System Prompt，不另造上位词"
+  - term: "控制记录"
+    prefer: "Runtime Control Event"
+    note: "不另行意译五类 Execution Event 之一"
+  - term: "引发机制"
+    prefer: "根因"
+    note: "全篇统一使用根因，不造抽象上位词"
+  - term: "⊃"
+    prefer: "用自然叙述说明 Session、Agent Invocation 与 Execution Event 层级"
+    note: "正文中不使用数学包含符号"
+  - term: "占全部 Execution Event 的比例"
+    prefer: "按 Session 占比或非必要 Execution Event 总组数占比统计"
+    note: "不以全部原始 Execution Event 为分母报告微小占比"
+  - term: "design implications"
+    prefer: "最佳实践"
+    note: "实证研究向方法设计的承接统一称为最佳实践"
+  - term: "设计启示"
+    prefer: "最佳实践"
+    note: "实证研究向方法设计的承接统一称为最佳实践"
+  - term: "直接启示"
+    prefer: "最佳实践"
+    note: "实证研究向方法设计的承接统一称为最佳实践"
+
+allow_cliches: []

@@ -1,0 +1,1367 @@
+--- a/src/engine/detection/redundancy/fixes_1126d.py
++++ b/src/engine/detection/redundancy/fixes_1126d.py
+@@ -101,6 +101,43 @@
+ def _failed(node, idx):
+     results = idx.results_for(node) if idx is not None else []
+     return bool(results) and any(result.status == "failed" for result in results)
++
++
++_SOFT_SUCCESS_FAIL = re.compile(
++    r"(?i)script failed|traceback|error:|failed to apply|patch failed|rejected|denied|"
++    r"blocked|cancelled|not applied|no such file|command not found")
++_SOFT_SUCCESS_HEAD = re.compile(r"\A\s*(?:tool result:\s*)?(?:Script completed\b|Plan updated\b)")
++
++
++def _settled_success(node, idx) -> bool:
++    """A call that settled without failure, including Codex ``exec`` success.
++
++    Codex code-mode results keep ``status='unknown'`` even when the script
++    completed (the export carries ``Script completed`` instead of a status).
++    D.1/B.1 need the write to have taken effect; treat that explicit receipt as
++    success, exactly as the low-efficiency F.2 soft-success rule does.
++    Specific fix (attr95-1128 C-002); a failed receipt or a failed status is
++    never success.
++    """
++    results = idx.results_for(node) if idx is not None else []
++    if not results or any(result.status == "failed" for result in results):
++        return False
++    if all(result.status == "completed" for result in results):
++        return True
++    soft = 0
++    for result in results:
++        if result.status == "completed":
++            continue
++        text = (result.what or "").removeprefix("tool result: ")
++        if _SOFT_SUCCESS_FAIL.search(text):
++            return False
++        explicit = bool(_SOFT_SUCCESS_HEAD.match(text))
++        plain_complete = (str((result.entity_keys or {}).get("result_status") or "") == "complete"
++                          and bool(text.strip()))
++        if not (explicit or plain_complete):
++            return False
++        soft += 1
++    return soft > 0
+ 
+ 
+ def _path_of(node):
+@@ -1905,6 +1942,221 @@
+ 
+ _SPAWN = re.compile(r"(?i)Failed to spawn:\s*`?([\w.+-]+)`?")
+ _ZSHGLOB = re.compile(r"(?i)zsh:\d*:\s*no matches found")
++
++
++# ===========================================================================
++# attr168-1128: C.2 repeats of a shown non-repo cwd; declared read-only .git
++# ===========================================================================
++
++_NOTGIT_TEXT = re.compile(r"fatal:\s*not a git repository", re.I)
++# The line can also appear inside a *successful* command's output (e.g. `gh pr
++# view` prints "failed to run git: fatal: not a git repository" yet exits 0).
++# Such a result did not prove the route unusable, so it is not a prior failure.
++_NOTGIT_ZERO_EXIT = re.compile(r"\b(?:Command|Process) exited with code 0\b|\bExit code:?\s*0\b", re.I)
++_NOTGIT_NONZERO_EXIT = re.compile(
++    r"\b(?:Command|Process) exited with code (?!0\b)\d+|\bExit code:?\s*(?!0\b)\d+", re.I)
++
++
++def _notgit_failed(texts):
++    """The call's own result is a failure carrying the not-git fatal line."""
++    joined = "\n".join(texts)
++    if _NOTGIT_NONZERO_EXIT.search(joined):
++        return True
++    if _NOTGIT_ZERO_EXIT.search(joined):
++        return False
++    return True
++
++
++_GIT_FROM_CWD = re.compile(r"^\s*(?:sudo\s+)?(?:env\s+\S+\s+)?git\b")
++_GH_FROM_CWD = re.compile(r"^\s*(?:sudo\s+)?gh\b")
++# ``-C`` only when it is git's/gh's own option; ``grep -n -C 10`` is a context
++# flag, not a cwd change (m17835 was missed by the old ``\s-C\s``).
++_CWD_REDIRECT = re.compile(
++    r"(?:^|[;&|]\s*)cd\s|\b(?:git|gh)\s+(?:[^\n;|]*\s)?-C\s|--git-dir")
++_GIT_SUBST = re.compile(r"\$\(\s*git\b")
++_GIT_SUBST_REDIRECT = re.compile(r"\$\(\s*git\s+[^)]*(?:\s-C\s|--git-dir)")
++_GIT_WRITE = re.compile(
++    r"(?:^|[;&|]\s*)(?:rtk\s+|mise\s+exec\s+\S+\s+--\s+)?git\s+"
++    r"(?:add|commit|fetch|pull|push|switch|checkout|worktree|merge|rebase|reset|"
++    r"update-ref|stash|cherry-pick|apply|branch\s+[^\n;|]*\s-(?:f|m|d|c|D))\b", re.I)
++# attr168-1128: a Codex ``exec`` program can wrap several ``tools.exec_command``
++# calls in one JS string; the decoded action command may not start with git, so
++# look for a git write anywhere in the program (the .git lock failure + the
++# declared read-only .git still prove what happened).
++_GIT_WRITE_ANY = re.compile(
++    r"(?i)\bgit\s+(?:add|commit|fetch|pull|push|switch|checkout|worktree|merge|rebase|reset|"
++    r"update-ref|stash|cherry-pick|apply|branch\s+[^\n;|\"']*\s-(?:f|m|d|c|D))\b")
++_CODEX_CMD = re.compile(r'cmd\s*:\s*"((?:[^"\\]|\\.)*)"')
++_GIT_CMD_ANY = re.compile(r"(?i)\bgit\s+[a-z]")
++
++
++def _git_write_call(call, command, detail):
++    """The call is a git-write call: every separate exec branch is a git write.
++
++    A Codex ``exec`` program can wrap several ``tools.exec_command`` calls.  A
++    parallel/sequential branch that runs a non-git command makes the call a
++    partial success (max-gsnr m0022: ``entire status`` + ``git pull``;
++    ehl m7873: ``git fetch`` + ``python ...``), which the labels call 0.  A
++    single shell command/chain (including ``rtk moon ... && git add ...``) is
++    one branch and counts when it contains a git write.
++    """
++    probe = (command or "") + "\n" + detail
++    # The builder stores an adapter's ``action_detail`` as a JSON string for
++    # Codex exec programs; decode it so the inner cmd:"..." quotes are real.
++    stripped = detail.lstrip()
++    if stripped.startswith('"'):
++        try:
++            parsed = json.loads(detail)
++            if isinstance(parsed, str):
++                probe = (command or "") + "\n" + parsed
++        except (TypeError, ValueError):
++            pass
++    raw = _CODEX_CMD.findall(probe)
++    if not raw:
++        return bool(_GIT_WRITE_ANY.search(probe))
++    cmds = []
++    for item in raw:
++        try:
++            cmds.append(json.loads('"' + item + '"'))
++        except (TypeError, ValueError):
++            cmds.append(item)
++    if not cmds:
++        return bool(_GIT_WRITE_ANY.search(probe))
++    git_cmds = [text for text in cmds if _GIT_CMD_ANY.search(text)]
++    if len(cmds) > 1 and len(git_cmds) != len(cmds):
++        return False
++    return any(_GIT_WRITE_ANY.search(text) for text in cmds)
++_GIT_LOCK_FAILURE = re.compile(
++    r"(?:Unable to create [^\n]*\.git/[^\n']*"
++    r"|cannot lock ref[^\n']*"
++    r"|could not create leading directories of [^\n]*\.git/"
++    r"|\.git/(?:index\.lock|worktrees|modules|refs|FETCH_HEAD)|ORIG_HEAD)", re.I)
++_READONLY_ERRNO = re.compile(r"Operation not permitted|Read-only file system|Permission denied", re.I)
++_GIT_READONLY_DECL = re.compile(
++    r'<entry access="read"><path>[^<]*[\\/]\.git</path></entry>', re.I)
++
++
++def _is_raw_git_or_gh_from_cwd(command: str) -> bool:
++    """A git/gh invocation that runs from the session's default directory.
++
++    A ``cd``/``-C``/``--git-dir`` in the same command means the caller moved the
++    premise, so it is not the same default-directory form.  The command must be
++    a git/gh invocation itself: an ``ls``/``cat`` wrapper that merely contains a
++    ``$(git ...)`` substitution is a different route (its failure is the
++    wrapper's, e.g. m6183), not a C2.1 git route.
++    """
++    text = (command or "").strip()
++    if not text:
++        return False
++    if _GIT_FROM_CWD.match(text):
++        return not _CWD_REDIRECT.search(text)
++    if _GH_FROM_CWD.match(text):
++        return not _CWD_REDIRECT.search(text)
++    if _GIT_SUBST.search(text):
++        # A pure wrapper (ls/cat/tail) whose only git usage is a ``$(git ...)``
++        # path lookup: the lookup runs from the default cwd, so the wrapper is
++        # the same non-repo route (m20529/m2078).  If there is another git/gh
++        # branch outside the substitution (m6183: ``ls ... && gh pr list``),
++        # the call is a different route and does not qualify.
++        if _GIT_SUBST_REDIRECT.search(text):
++            return False
++        if re.search(r"(?:^|[;&|]\s*)cd\s", text):
++            return False
++        stripped = re.sub(r"\$\([^)]*\)", "", text)
++        if re.search(r"\b(?:git|gh)\b", stripped):
++            return False
++        return True
++    return False
++
++
++def _notgit_route_facts(graph):
++    """C2.1: a git/gh call from a default directory the session already showed is
++    not a git repository fails the same way again.
++
++    Only recorded forms: the earlier call's own result text carries the fatal
++    line, the current call is a git/gh usage from the default directory, and the
++    two calls share a session (and cwd when both record one).
++    """
++    idx = sf.GraphIndex(graph)
++    facts = {}
++    prior = defaultdict(list)
++    for call in sorted(idx.nodes_of_kind("tool_execution"),
++                       key=lambda node: (node.when_start, node.node_id)):
++        command = _adapted_command(graph, call) or _command_of(call)
++        if not command:
++            continue
++        texts = _call_texts(idx, call)
++        if not any(_NOTGIT_TEXT.search(text) for text in texts):
++            continue
++        if not _is_raw_git_or_gh_from_cwd(command):
++            continue
++        cwd = _call_cwd(call)
++        session = str(call.session_id or "")
++        previous = [item for item in prior[session]
++                    if item[0] < call.when_start and (not cwd or not item[1] or item[1] == cwd)]
++        if previous:
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="route_premise", kind=kinds.KNOWN_PREMISE,
++                rationale=("structural: known_premise route — git/gh from the default "
++                           f"non-repo directory already failed at {previous[-1][2]!r}; "
++                           "this call repeats that usage"),
++            )
++        # Only a result that itself failed proves the route unusable; a
++        # successful command whose output merely contains a git warning
++        # (e.g. `gh pr view` exiting 0) must not become a premise for later
++        # calls.  It can still be judged as a repeat of an earlier failure.
++        if _notgit_failed(texts):
++            prior[session].append((call.when_start, cwd, call.node_id))
++    return facts
++
++
++def _stated_git_readonly(idx):
++    """The session's environment context declares <...>/.git read-only."""
++    times = []
++    for node in idx.nodes_of_kind("prompt"):
++        if _GIT_READONLY_DECL.search(node.what or ""):
++            times.append(node.when_start)
++    return sorted(times)
++
++
++def _git_readonly_facts(graph):
++    """C2.3: a git write breaks a read-only .git the record declares.
++
++    The environment context is a record fact (``<entry access="read">`` on a
++    ``.git`` path); a git write that then fails creating a lock/ref inside
++    ``.git`` breaks exactly that stated limit.
++    """
++    idx = sf.GraphIndex(graph)
++    declarations = _stated_git_readonly(idx)
++    if not declarations:
++        return {}
++    facts = {}
++    for call in sorted(idx.nodes_of_kind("tool_execution"),
++                       key=lambda node: (node.when_start, node.node_id)):
++        command = _adapted_command(graph, call) or _command_of(call)
++        # The raw action detail keeps a Codex ``exec`` program (a JSON string,
++        # so _action_payload() returns {}); inspect its separate commands.
++        detail = (call.entity_keys or {}).get("action_detail") or ""
++        if not isinstance(detail, str):
++            detail = json.dumps(detail, ensure_ascii=False)
++        if not ((command or "").strip() or detail.strip()):
++            continue
++        if not _git_write_call(call, command, detail):
++            continue
++        texts = _call_texts(idx, call)
++        if not any(_GIT_LOCK_FAILURE.search(text) and _READONLY_ERRNO.search(text)
++                   for text in texts):
++            continue
++        if any(when < call.when_start for when in declarations):
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="route_premise", kind=kinds.KNOWN_PREMISE,
++                rationale=("structural: known_premise route — the environment declares "
++                           "the repository's .git read-only and this git write fails "
++                           "creating a lock/ref inside it"),
++            )
++    return facts
+ 
+ 
+ def _failed_call(idx, call):
+@@ -2058,6 +2310,10 @@
+     facts.update(_route_facts(graph))
+     facts.update(_failform_facts(graph))
+     facts.update(_knownpath_facts(graph))
++    # attr168-1128: repeated git/gh from an already-shown non-repo cwd, and a
++    # git write breaking the environment's declared read-only .git.
++    facts.update(_notgit_route_facts(graph))
++    facts.update(_git_readonly_facts(graph))
+     # fix1126-g N3-6: a route premise must be a settled failure; a call still
+     # running / in the background is not a known failed premise.
+     idx = sf.GraphIndex(graph)
+@@ -2208,11 +2464,38 @@
+     return bool(base) and base in (command or "").casefold()
+ 
+ 
++def _compound_reads_path(node, path) -> bool:
++    """A compound Codex ``exec`` whose code reads this file (sed/cat/head...).
++
++    D.1's use condition is a read/run/check of the file; a multi-call ``exec``
++    has no single command, so the read lives only in the recorded JS program
++    (pilot ERC m15487 reads Vault Home.md between two patches to it; without
++    this the second patch is wrongly called an overwrite).
++    """
++    raw = str((node.entity_keys or {}).get("action_detail") or "")
++    if not raw:
++        return False
++    base = str(path).replace("\\", "/").rsplit("/", 1)[-1]
++    if len(base) < 5 or base.casefold() not in raw.casefold():
++        return False
++    return bool(re.search(
++        r"(?i)(?:cat|sed\s+-n|head|tail|nl|less|more|rg|grep|awk)\b[^\n;|&]{0,200}"
++        + re.escape(base), raw))
++
++
+ def _node_names_path(node, path):
+     # fix1126-g N2-1: a write/edit is never a recorded use of the file; a task
+     # subagent pointed at the file by its plan stem is; a command that merely
+     # carries the basename is.  The released file-path/parameter checks stay.
+     if _is_write_like(node):
++        return False
++    # C-007: D.1 counts a read/run/check as use, not version-control
++    # bookkeeping.  ``git add -- README.md && git commit && git push`` names
++    # the file without showing or exercising its content (b1 software-factory
++    # m7537 between the two README writes).
++    command_head = sf._d1_command(sf._d1_params(node)) or ""
++    if re.match(r"^\s*git\s+(?:add|commit|push|stash|tag|fetch|pull|checkout|restore|reset)\b",
++                command_head, re.I):
+         return False
+     if _raw_names_basename(sf._d1_command(sf._d1_params(node)), path):
+         return True
+@@ -2279,7 +2562,7 @@
+         if not targets:
+             continue
+         results = idx.results_for(node)
+-        if not results or any(result.status != "completed" for result in results):
++        if not _settled_success(node, idx):
+             continue
+         for target in targets:
+             delete_end = max(result.when_start for result in results)
+@@ -2319,7 +2602,7 @@
+                        key=lambda n: (n.when_start, n.node_id)):
+         if (sf._tool_name(node) or "") not in ("Write", "create_file", "write_file"):
+             continue
+-        if not _completed(node, idx) or _failed(node, idx):
++        if not _settled_success(node, idx):
+             continue
+         path = _path_of(node)
+         params = sf._d1_params(node)
+@@ -2398,7 +2681,7 @@
+         params = sf._d1_params(node)
+         command = sf._d1_command(params)
+         results = idx.results_for(node)
+-        success = bool(results) and all(result.status == "completed" for result in results)
++        success = _settled_success(node, idx)
+         writes = [write for write in sf._d1_writes(node) if write[0]]
+         action_text = sf._d1_norm(json.dumps(params, ensure_ascii=False))
+         session = str(node.session_id or "")
+@@ -2441,6 +2724,7 @@
+                     old_pending.remove(item)
+                 continue
+             if (_node_names_path(node, path)
++                    or _compound_reads_path(node, path)
+                     or sf._d1_run_uses_file(command, path)
+                     or sf._d1_run_uses_file(action_text, path)
+                     or _search_result_names(idx, node, path)):
+@@ -2508,7 +2792,7 @@
+         params = sf._d1_params(node)
+         command = sf._d1_command(params)
+         results = idx.results_for(node)
+-        success = bool(results) and all(result.status == "completed" for result in results)
++        success = _settled_success(node, idx)
+         writes = [write for write in sf._d1_writes(node) if write[0]]
+         action_text = sf._d1_norm(json.dumps(params, ensure_ascii=False))
+         session = str(node.session_id or "")
+@@ -2570,6 +2854,7 @@
+             if write_like:
+                 continue
+             if (_node_names_path(node, path)
++                    or _compound_reads_path(node, path)
+                     or sf._d1_run_uses_file(command, path)
+                     or sf._d1_run_uses_file(action_text, path)
+                     or _search_result_names(idx, node, path)):
+@@ -2715,10 +3000,26 @@
+     found = {}
+     calls = sorted(idx.nodes_of_kind("tool_execution"), key=lambda n: (n.when_start, n.node_id))
+     prior_write_content = {}
++    prior_plan = {}
+     for node in calls:
+         tool = (sf._tool_name(node) or "")
+         detail = sf._d1_params(node)
+         result_text = _text(node, idx)
++        if tool == "update_plan":
++            # C-009: update_plan's stored state is the step list with its
++            # statuses; a later call with the same list changes nothing even
++            # when the human-readable explanation differs (b1 EntityProcess
++            # m0750 repeats m0578).
++            plan = detail.get("plan")
++            if isinstance(plan, list) and _settled_success(node, idx):
++                key = json.dumps(plan, ensure_ascii=False, sort_keys=True)
++                if prior_plan.get(str(node.session_id or "")) == key:
++                    found[node.node_id] = RedundancyVerdict(
++                        verdict="REDUNDANT", redundant_node_ids=[node.node_id],
++                        category="idle_loop", kind=kinds.NOOP_WRITE,
++                        rationale=("structural: noop_write — update_plan repeats the "
++                                   "same step/status list as the previous call"))
++                prior_plan[str(node.session_id or "")] = key
+         if tool == "ExitPlanMode" and isinstance(detail.get("plan"), str):
+             plan = _norm_ws(detail["plan"])
+             if prior_write_content.get(str(node.session_id or "")) == plan:
+@@ -3805,3 +4106,98 @@
+                            f"and payload of {prior.node_id!r}, no invalidation between"))
+         seen.append((node, cid, command, current, arrived))
+     return found
++
++
++# ===========================================================================
++# attr168-1128 first segment: shared coordination state is a live watch (N5)
++# ===========================================================================
++
++_SHARED_CLAIMS_REF = re.compile(r"nexus-claims", re.I)
++_SHARED_LIVE_KINDS = {kinds.REPETITION_READ, kinds.ZERO_INFO_REPEAT}
++_GIT_STATUS_CMD = re.compile(r"^\s*git\s+status\b")
++_SHARED_SESSION_MARKERS = re.compile(r"nexus-claims|workmux", re.I)
++
++
++def _shared_claims_command(graph, idx, node):
++    """The command that produced this node (result nodes look up their call).
++
++    O(1) per node: a tool execution carries its own command; a result node
++    looks up the adapted call, with a one-time call_id -> command map as the
++    fallback.  (An earlier per-node scan was quadratic on edit-heavy traces.)
++    """
++    keys = node.entity_keys or {}
++    command = keys.get("action_command")
++    if isinstance(command, str) and command:
++        return command
++    if node.kind == "tool_execution":
++        return sf._action_command(sf._action_payload(node)) or ""
++    call_id = keys.get("call_id")
++    if call_id and graph.facts is not None:
++        adapted = graph.facts.adapted.get(call_id)
++        found = getattr(getattr(adapted, "tool_action", None), "command", None)
++        if isinstance(found, str) and found:
++            return found
++    if not call_id:
++        return ""
++    cache = getattr(idx, "_shared_command_map", None)
++    if cache is None:
++        cache = {}
++        for call in idx.nodes_of_kind("tool_execution"):
++            cid = (call.entity_keys or {}).get("call_id")
++            if not cid:
++                continue
++            cmd = (call.entity_keys or {}).get("action_command")
++            if not (isinstance(cmd, str) and cmd):
++                cmd = sf._action_command(sf._action_payload(call)) or ""
++            cache[cid] = cmd
++        try:
++            idx._shared_command_map = cache
++        except AttributeError:
++            pass
++    return cache.get(call_id, "")
++
++
++def _shared_live_sessions(graph, idx):
++    """Sessions that run a multi-agent orchestration (claims log or workmux)."""
++    marked = set()
++    for node in idx.nodes_of_kind("tool_execution"):
++        command = _shared_claims_command(graph, idx, node)
++        if command and _SHARED_SESSION_MARKERS.search(command):
++            marked.add(str(node.session_id or ""))
++    return marked
++
++
++def shared_live_state_filter(graph, facts, idx):
++    """Withdraw A.1 verdicts for live shared state watched in a multi-agent session.
++
++    * ``nexus-claims`` log/directory/owner files are written by other agents
++      throughout the session; the record cannot rule out an invalidating write
++      between two observations (casebook N5).
++    * ``git status`` in a workmux/claims orchestration is a watch of a live
++      worktree in which other agents run (casebook N5: git status of a worktree
++      where another agent is running → 0; the family's y=0 majority agrees).
++
++    Only A.1 repetition kinds are withdrawn; a C.2 premise verdict on the same
++    call is left to its detector.
++    """
++    if not facts:
++        return facts
++    live_sessions = _shared_live_sessions(graph, idx)
++    out = {}
++    for node_id, verdict in facts.items():
++        if getattr(verdict, "kind", None) in _SHARED_LIVE_KINDS:
++            node = graph.nodes.get(node_id)
++            if node is not None:
++                command = _shared_claims_command(graph, idx, node)
++                if command and (
++                    _SHARED_CLAIMS_REF.search(command)
++                    or (_GIT_STATUS_CMD.match(command)
++                        and str(node.session_id or "") in live_sessions)
++                ):
++                    continue
++        out[node_id] = verdict
++    return out
++
++
++# Backwards-safe alias for the first wiring (claims only).
++shared_claims_read_filter = shared_live_state_filter
+--- a/src/engine/detection/redundancy/structural_facts.py
++++ b/src/engine/detection/redundancy/structural_facts.py
+@@ -2864,7 +2864,8 @@
+     facts.update(fixes_1126d.zero_info_repeat_extra(graph, idx))
+     facts = fixes_1126d.ide_receipt_filter(graph, facts)
+     facts = _zero_info_named_source_filter(graph, facts, idx)
+-    return facts
++    # attr168-1128 first segment: shared nexus-claims state is a live watch (N5).
++    return fixes_1126d.shared_claims_read_filter(graph, facts, idx)
+ 
+ 
+ _NOMATCH_EXIT1 = re.compile(r"Process exited with code 1\b")
+@@ -3766,6 +3767,86 @@
+     return facts
+ 
+ 
++_READ_TRUNCATED_TEXT = re.compile(
++    r"(?i)\btruncated\b|output was truncated|\[[1-9]\d* more lines|"
++    r"showing (?:the )?first \d+ of \d+")
++
++
++def _protocol_read_span(node: "BehaviorNode") -> tuple[str, int, int] | None:
++    """The requested line span of a single-file evidence-protocol read.
++
++    ``evidence_request_ranges`` is ``{path: [start, end]}``; only a single
++    explicit line range is usable as cumulative coverage.  A ``None`` range
++    (``tail``), a page range or a multi-file request covers nothing here.
++    Specific fix (attr95-1128 C-004): cumulative read coverage must include
++    the protocol reads the adapter recorded (the valid-observation list keeps
++    only the latest observation, not the union of earlier ranges).
++    """
++    keys = node.entity_keys or {}
++    if not _has_evidence_protocol(node) or keys.get("evidence_observation") != "file_read":
++        return None
++    try:
++        ranges = json.loads(keys.get("evidence_request_ranges") or "{}")
++    except (TypeError, ValueError):
++        return None
++    if not isinstance(ranges, dict) or len(ranges) != 1:
++        return None
++    span = next(iter(ranges.values()))
++    if not (isinstance(span, list) and len(span) == 2
++            and isinstance(span[0], int) and isinstance(span[1], int)):
++        return None
++    if span[1] < span[0]:
++        return None
++    return ("range", span[0], span[1] + 1)
++
++
++def _protocol_read_returned_full(
++    node: "BehaviorNode", lifecycles: dict[tuple[str, str], list["BehaviorNode"]],
++) -> bool:
++    """The protocol read completed and its text shows no truncation."""
++    members = [member for member in lifecycles.get(
++        (str(node.session_id or ""), _tool_use_id(node)), ()) if member.kind == "tool_result"]
++    if not members:
++        return False
++    for member in members:
++        if member.status == "failed":
++            return False
++        text = (member.what or "").removeprefix("tool result: ")
++        excerpt = (member.entity_keys or {}).get("result_excerpt") or ""
++        if member.status != "completed":
++            # C-004: SpecStory/Codex exports keep ``status='unknown'`` for a
++            # successful native read; a complete non-empty body is the proof.
++            if (str((member.entity_keys or {}).get("result_status") or "") != "complete"
++                    or not (text.strip() or excerpt.strip())
++                    or re.search(r"(?i)\b(?:error|failed|not found|permission denied)\b",
++                                 text[:400])):
++                return False
++        if _READ_TRUNCATED_TEXT.search(text) or _READ_TRUNCATED_TEXT.search(excerpt):
++            return False
++    return True
++
++
++def _protocol_read_live_output(node: "BehaviorNode") -> bool:
++    """A Read of a live background-task output file (Claude Code ``tasks/*.output``).
++
++    The file is appended by a running process, so two identical snapshots are
++    a poll, not a repeat of a settled read (casebook N1; pilot cipher-box
++    m6147 has a label 0 here).  Specific fix (attr95-1128 C-004 narrowing).
++    """
++    keys = node.entity_keys or {}
++    try:
++        ranges = json.loads(keys.get("evidence_request_ranges") or "{}")
++    except (TypeError, ValueError):
++        return False
++    if not isinstance(ranges, dict):
++        return False
++    for path in ranges:
++        normalized = str(path).replace("\\", "/").casefold()
++        if "/tasks/" in normalized and normalized.endswith((".output", ".log")):
++            return True
++    return False
++
++
+ def _detect_repetition_read(
+     graph: "CausalGraph", *, idx: "GraphIndex | None" = None,
+ ) -> dict[str, RedundancyVerdict]:
+@@ -3789,10 +3870,6 @@
+     facts: dict[str, RedundancyVerdict] = _protocol_repetition_reads(graph, idx=idx)
+ 
+     reads_by_scope_path, writes_by_scope_path = _scoped_file_nodes(graph, idx=idx)
+-    reads_by_scope_path = {
+-        key: [node for node in reads if not _has_evidence_protocol(node)]
+-        for key, reads in reads_by_scope_path.items()
+-    }
+     touch_writes_by_scope_path = _scoped_touch_writes(graph, idx=idx)
+ 
+     prompts_by_trace = _prompt_nodes_by_trace(graph, idx=idx)
+@@ -3883,7 +3960,20 @@
+                 covered_patterns = {}
+             prev_time = when
+ 
+-            signature = _read_request_signature(this_read)
++            if _has_evidence_protocol(this_read):
++                # C-004: use the adapter's recorded request span; a read
++                # without a single explicit line range contributes no coverage.
++                # Narrowed to Antigravity, whose native view_file ranges are
++                # the only ones this job needs; Codex/SpecStory ranges carry
++                # different row conventions and stay on the released path.
++                if (this_read.entity_keys or {}).get("source_family") != "antigravity":
++                    continue
++                signature = _protocol_read_span(this_read)
++                if (signature is None or _protocol_read_live_output(this_read)
++                        or not _protocol_read_returned_full(this_read, lifecycles)):
++                    continue
++            else:
++                signature = _read_request_signature(this_read)
+             cover_id: str | None = None
+             # Unchanged stubs are judged against prior coverage but add no content.
+             unchanged_stub = _read_returned_unchanged_stub(this_read, lifecycles)
+@@ -3903,7 +3993,10 @@
+                     covered_ranges.append((start, end, this_read.node_id))
+ 
+             short_read = signature[0] == "range" and signature[2] - signature[1] <= _A1_MIN_LINES
+-            if cover_id is not None and not short_read:
++            # C-004 narrowing: the Pi adapter's evidence ranges are not
++            # reliable enough for cumulative coverage; the released Pi rules
++            # (P2-1) and its protocol path keep their own TPs.
++            if cover_id is not None and not short_read and not _is_pi_node(this_read):
+                 facts[this_read.node_id] = RedundancyVerdict(
+                     verdict="REDUNDANT",
+                     redundant_node_ids=[this_read.node_id],
+@@ -3917,7 +4010,9 @@
+ 
+     from src.engine.detection.redundancy import fixes_1126d  # noqa: PLC0415
+ 
+-    return fixes_1126d.repetition_read_postprocess(graph, facts, idx)
++    facts = fixes_1126d.repetition_read_postprocess(graph, facts, idx)
++    # attr168-1128 first segment: shared nexus-claims state is a live watch (N5).
++    return fixes_1126d.shared_claims_read_filter(graph, facts, idx)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -4868,6 +4963,16 @@
+     "build.gradle", "pom.xml", "package.json", "cargo.toml", "pyproject.toml",
+ })
+ _D1_PATCH_FILE = re.compile(
++    # C-006: the path is one line.  With re.S, `(.+)` used to swallow the
++    # whole hunk body (the lazy body then stayed empty), so every multi-line
++    # patch produced a bogus path and no old/new lines.
++    r"^\*\*\* (Add|Update|Delete) File: ([^\n]+)\r?\n(.*?)"
++    r"(?=^\*\*\* (?:Add|Update|Delete) File:|^\*\*\* End Patch|\Z)",
++    re.M | re.S)
++# The historical expression, kept for native apply_patch calls whose old
++# behaviour is part of the accepted baseline (attr95-1128 C-006 narrowing:
++# the fixed expression is used only for Codex ``exec``-wrapped patches).
++_D1_PATCH_FILE_LEGACY = re.compile(
+     r"^\*\*\* (Add|Update|Delete) File: (.+)\n(.*?)"
+     r"(?=^\*\*\* (?:Add|Update|Delete) File:|^\*\*\* End Patch|\Z)",
+     re.M | re.S)
+@@ -4880,6 +4985,37 @@
+ 
+ def _d1_norm(path) -> str:
+     return str(path).replace("\\", "/").rstrip("/")
++
++
++def _codex_exec_detail(parsed: object) -> dict | None:
++    """Decode a Codex ``exec`` code-mode action detail into its single nested call.
++
++    The adapter already decodes ``tools.*`` call sites (``codex_exec_nested_calls``);
++    the graph node however keeps the raw JS program as ``action_detail``.  The
++    D.1/B.1 rules need the call the adapter adapted to, not the JS text: the
++    patch body carries real newlines there, while the JS string has ``\\n``
++    escapes the patch parser cannot read.  Specific fix (attr95-1128 C-001);
++    only a single decoded call is used, exactly like ``_adapt_codex``.
++    """
++    code = parsed if isinstance(parsed, str) else (
++        parsed.get("code") if isinstance(parsed, dict) else None)
++    if not isinstance(code, str) or not code.strip():
++        return None
++    try:
++        from src.engine.modeling.observation.formats import codex_exec_nested_calls
++        calls = codex_exec_nested_calls(code)
++    except Exception:  # noqa: BLE001 - a decoder failure keeps the old reading
++        return None
++    if not calls or len(calls) != 1:
++        return None
++    name, params = calls[0]
++    if not isinstance(params, dict):
++        return None
++    if name == "apply_patch" and isinstance(params.get("patch"), str):
++        return {"patch": params["patch"], "__codex_exec__": True}
++    if name in {"exec_command", "shell_command"} and isinstance(params.get("cmd"), str):
++        return {**params, "__codex_exec__": True}
++    return None
+ 
+ 
+ def _d1_params(node: "BehaviorNode") -> dict:
+@@ -4891,9 +5027,11 @@
+     except ValueError:
+         return {"patch": detail}
+     if isinstance(parsed, dict):
+-        return parsed
++        decoded = _codex_exec_detail(parsed)
++        return decoded if decoded is not None else parsed
+     if isinstance(parsed, str):
+-        return {"patch": parsed}
++        decoded = _codex_exec_detail(parsed)
++        return decoded if decoded is not None else {"patch": parsed}
+     return {}
+ 
+ 
+@@ -4923,7 +5061,8 @@
+         return [(path, "", str(params.get("content", "")), True)]
+     text = params.get("patch") or params.get("input") or _d1_command(params)
+     out = []
+-    for match in _D1_PATCH_FILE.finditer(str(text)):
++    pattern = _D1_PATCH_FILE if params.get("__codex_exec__") else _D1_PATCH_FILE_LEGACY
++    for match in pattern.finditer(str(text)):
+         kind, path, body = match.groups()
+         if kind == "Delete":
+             out.append((path, "", "", True))
+--- a/src/engine/detection/redundancy/ineff_candidates.py
++++ b/src/engine/detection/redundancy/ineff_candidates.py
+@@ -509,24 +509,16 @@
+         if "copilot_cli" in families:
+             return "GitHub Copilot"
+         names = {str(_keys(node).get("tool_name") or "").casefold() for node in self.executions()}
+-        # The normalised tool name collapses Copilot's camelCase tools to
+-        # read_file/write, so the raw call record is needed to tell a Copilot
+-        # or Cursor trace from a Claude Code one (11-28: 24 of the 133
+-        # nolabel traces were misread as Claude Code this way).
+-        raw_names = {str(_keys(node).get("raw_tool_name") or "").casefold()
+-                     for node in self.executions()}
+-        all_names = names | raw_names
+-        if any(name.startswith(("copilot_", "vscode_")) for name in all_names) or all_names & {
+-            "texteditgroup", "runtests", "vscode_askquestions", "manage_todo_list",
++        if any(name.startswith(("copilot_", "vscode_")) for name in names) or names & {
++            "texteditgroup", "runtests", "vscode_askquestions",
+         }:
+             return "GitHub Copilot"
+-        if all_names & {
++        if names & {
+             "read_file_v2", "edit_file_v2", "run_terminal_cmd", "run_terminal_command_v2",
+             "search_replace", "ripgrep_raw_search", "glob_file_search", "todo_write", "read_lints",
+-            "read_file", "list_dir", "delete_file", "read_multiple_files", "apply_patch",
+         }:
+             return "Cursor"
+-        return "Claude Code" if all_names & {"read", "bash", "edit", "write"} else "unknown"
++        return "Claude Code" if names & {"read", "bash", "edit", "write"} else "unknown"
+ 
+ 
+ _DEDICATED_TOOLS: dict[str, dict[str, frozenset[str]]] = {
+--- a/src/engine/detection/redundancy/ineff_facts.py
++++ b/src/engine/detection/redundancy/ineff_facts.py
+@@ -14,7 +14,6 @@
+ import json
+ import re
+ from collections import defaultdict
+-from html import unescape as html_unescape
+ 
+ from src.engine.detection.redundancy import ineff_candidates as ic
+ from src.engine.semantics.shell_words import command_effect
+@@ -53,19 +52,6 @@
+                 return json.loads(match.group(1))
+             except (ValueError, TypeError):
+                 pass
+-        # The same wrapper with the patch in a variable:
+-        #   const patch = "*** Begin Patch…"; text(await tools.apply_patch(patch))
+-        # (11-28 nolabel: software-factory/PJensen exec patches were lost here.)
+-        if re.search(r"\bapply_patch\(\s*[A-Za-z_$][\w$]*\s*\)", raw):
+-            match = re.search(r'(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*'
+-                              r'("(?:\\.|[^"\\])*")', raw, re.S)
+-            if match:
+-                try:
+-                    value = json.loads(match.group(1))
+-                    if "*** Begin Patch" in value or "*** Update File:" in value:
+-                        return value
+-                except (ValueError, TypeError):
+-                    pass
+         try:
+             return _raw_command_of({"arguments": json.loads(raw)})
+         except (ValueError, TypeError):
+@@ -1111,12 +1097,6 @@
+ 
+ _PATCH_FILE = re.compile(r"^\s*\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$", re.M)
+ 
+-# A tool result that renders the edit as a diff (Cursor/SpecStory chunks,
+-# unified diff): its body is written code, so failure words inside it do not
+-# describe the call's status.
+-_DIFF_RESULT = re.compile(r"\*\*Chunk \d+\*\*|Lines added:|^\s*@@ [-\d]|^\+\+\+ |^--- ", re.M)
+-
+-
+ 
+ def _result_patch(view, node):
+     """Patch body from the tool result when the export dropped the arguments.
+@@ -1151,16 +1131,6 @@
+     marker = re.search(r"^@@\s*lines?\s*\d+\s*-\s*\d+\s*@@\s*$", text, re.M)
+     if marker:
+         return text[marker.end():].strip(), "", []
+-    # Copilot replaceString with empty arguments: the result is a JSON object
+-    # whose ``content`` is the replaced code block (HTML-escaped backticks).
+-    match = re.search(r'"content"\s*:\s*("(?:\\.|[^"\\])*")', text, re.S)
+-    if match:
+-        try:
+-            content = json.loads(match.group(1))
+-        except (ValueError, TypeError):
+-            content = ""
+-        if content.strip():
+-            return html_unescape(content), "", []
+     return "", "", []
+ 
+ 
+@@ -1192,18 +1162,9 @@
+     result_text = view.result_text(node) or ""
+     soft = bool(success)
+     if not soft and str(keys(node).get("call_status") or "") in {"", "unknown"}:
+-        # A result that renders the edit as a diff is the written code itself;
+-        # words like "denied" or "error:" inside it describe the code, not the
+-        # call (a Cursor search_replace diff containing PERMISSION_DENIED was
+-        # read as a failed write, 11-28 nolabel). Only an explicit apply
+-        # failure counts there; elsewhere the old failure-text list applies.
+-        if _DIFF_RESULT.search(result_text):
+-            failed_text = re.search(
+-                r"(?i)failed to apply|apply failed|patch (?:was )?not applied", result_text)
+-        else:
+-            failed_text = re.search(
+-                r"(?i)script failed|traceback|error:|failed to apply|patch failed|"
+-                r"rejected|denied|blocked|cancelled|not applied", result_text)
++        failed_text = re.search(
++            r"(?i)script failed|traceback|error:|failed to apply|patch failed|"
++            r"rejected|denied|blocked|cancelled|not applied", result_text)
+         if (added or removed) or result_text:
+             soft = not failed_text
+         elif paths:
+@@ -1251,25 +1212,9 @@
+     turn = view.turn_of(node)
+     executions = view.turn_nodes(turn) if turn else []
+     executions = [item for item in executions if item.kind == "tool_execution"]
+-    if node not in executions:
+-        # A write outside any turn (no prompt boundary before it) has no chain.
+-        fact = _write_fact(view, node)
+-        fact.update({"prev": None, "chain_index": 1, "candidate": False})
+-        return fact
+     index = executions.index(node)
+     prev = executions[index - 1] if index > 0 else None
+     fact = _write_fact(view, node)
+-    # A patch that adds a new source file and also updates another did the
+-    # change at once; it is not a split (11-28 nolabel PJensen adds a .js).
+-    # Two updates of existing files, or adding a documentation page, can
+-    # still be the second write of a same-file run (pilot m1901 is F.2).
+-    cmd_text = command(node) or ""
+-    patch_files = _PATCH_FILE.findall(cmd_text)
+-    add_paths = [m.group(1) for m in _PATCH_FILE.finditer(cmd_text)
+-                 if " Add File:" in m.group(0)]
+-    if len(patch_files) > 1 and any(not ic._is_doc_path(path) for path in add_paths):
+-        fact.update({"prev": None, "chain_index": 1, "candidate": False})
+-        return fact
+     if prev is None or not is_write(prev):
+         fact.update({"prev": None, "chain_index": 1, "candidate": False})
+         return fact
+@@ -1530,46 +1475,6 @@
+     return table
+ 
+ 
+-# A user prompt names a *program* only when it is written as one.  Several
+-# shell heads are ordinary English words ("find the plugin logic", "head of
+-# the file"), so a bare-word match wrongly excused a detour: the 11-28 nolabel
+-# sub-agent trace said "I need you to find ..." and all 32 F.4 positives were
+-# skipped (``user_asked_command``).  A backticked mention, a "use/run/via
+-# <program>" instruction, or a command-looking occurrence counts.
+-_PLAIN_WORD_PROGRAMS = frozenset({
+-    "find", "cat", "head", "tail", "sort", "wc", "ls", "echo", "less", "more",
+-    "touch", "cp", "mv", "rm", "diff", "patch", "tee", "nl", "cut",
+-})
+-_COMMAND_ASK = re.compile(
+-    r"(?:use|run|via|through|with|using|execute|call|invoke|prefer|"
+-    r"用|通过|走|执行|借助)\s*(?:the\s*)?[`\"']?", re.I)
+-
+-
+-def _program_mentioned(program: str, low: str) -> bool:
+-    esc = re.escape(program)
+-    if re.search(rf"`[^`\n]*?(?<![\w-]){esc}(?![\w-])", low):
+-        return True
+-    if re.search(_COMMAND_ASK.pattern + esc + r"(?![\w-])", low):
+-        return True
+-    if re.search(rf"(?:^|[\n;|&(])\s*{esc}\s+(?:-|/|\.|~|\*)", low):
+-        return True
+-    if program not in _PLAIN_WORD_PROGRAMS:
+-        return bool(re.search(rf"(?<![\w-]){esc}(?![\w-])", low))
+-    return False
+-
+-
+-def _is_variable_path(path: str) -> bool:
+-    """True for a shell variable used as if it were a file operand."""
+-    text = str(path or "").strip().strip("'\"")
+-    return text.startswith("$") or "${" in text or "$(" in text or text.startswith("%")
+-
+-
+-def _looks_like_path(value: str) -> bool:
+-    """A redirect target that is plausibly a file (not a stray word)."""
+-    text = str(value or "").strip().strip("'\"")
+-    return bool(text) and ("/" in text or "\\" in text or "." in text or text.startswith("~"))
+-
+-
+ def f4_facts(view, nodes):
+     node = nodes[0]
+     if node.kind != "tool_execution":
+@@ -1591,15 +1496,6 @@
+             if not stage["files"]:
+                 continue
+             if all(ic._is_binary_path(path) for path in stage["files"]):
+-                continue
+-            # A scratch /tmp *directory listing* (``find /tmp/...``) is not
+-            # the repo the dedicated search tool serves (11-28 nolabel: two
+-            # such searches labelled 0).  A grep of a /tmp log is still a
+-            # shell search; the 92-pack labels those 1 (gamarr/dhc/tiffcraft).
+-            if (kind == "search" and stage["head"] == "find"
+-                    and all(any(marker in str(path).replace("\\", "/").casefold()
+-                                for marker in ic._TRANSIENT_DIRS)
+-                            for path in stage["files"])):
+                 continue
+             head = stage["head"]
+             if (head in _PROCESS_HEADS or "/" in head or "\\" in head
+@@ -1627,65 +1523,6 @@
+                         "segment": cmd[:240]})
+     if not matched:
+         return None
+-    matched_kinds = sorted({stage["kind"] for stage in matched})
+-    # A call that reads a range of one file with a non-cat tool and writes
+-    # another file with a redirect/heredoc is a composed pipeline the
+-    # dedicated tools do per-step, not one detour (v2 F.4 condition 5; 11-28
+-    # nolabel: `sed -n A,Bp x; cat > y <<EOF` was labelled 0).  A `sed -i`
+-    # write with incidental reads is the usual shell-edit detour and stays.
+-    if "write" in matched_kinds and "<<" in cmd:
+-        for stage in matched:
+-            if stage["kind"] not in ("read", "search"):
+-                continue
+-            if stage["head"] in ("cat", "tee", "echo"):
+-                continue
+-            reads_other = any(not any(same_path(path, target) for target in write_targets)
+-                              for path in stage["files"])
+-            # Only a real, non-scratch file target makes this a composed write
+-            # pipeline; the redirect parser also turns a `>` inside a grep
+-            # pattern into a bogus target ("for"), and a /tmp helper script
+-            # with an incidental repo read is still a shell write detour.
+-            if (reads_other and any(_looks_like_path(target) for target in write_targets)
+-                    and not all(ic._is_transient_path(target) for target in write_targets)):
+-                return None
+-    # A native exec patch that repeats the file of the immediately preceding
+-    # write is the second write of a split (F.2), which owns the unit; F.4
+-    # must not take it first through the collapse order (pilot m2204).
+-    if ("*** Begin Patch" in cmd or "*** Update File:" in cmd) \
+-            and not re.search(r"\bapply_patch\b", cmd):
+-        prior = [item for item in view.nodes[:view.position[node.node_id]]
+-                 if item.kind == "tool_execution"]
+-        if prior and is_write(prior[-1]):
+-            prev_paths = write_paths(prior[-1])
+-            if any(same_path(a, b) for a in prev_paths for b in write_targets):
+-                return None
+-    if ("*** Begin Patch" in cmd or "*** Update File:" in cmd) \
+-            and not re.search(r"\bapply_patch\b", cmd):
+-        # Native apply_patch through the exec wrapper (the command text is just
+-        # the patch body): an empty patch changes nothing, and a
+-        # documentation-only or /tmp scratch patch is not the code change the
+-        # labels count (11-28 nolabel: PJensen empty patch and docs patch,
+-        # k-kinzal SKILL.md delete, callisto /private/tmp specs).  A shell
+-        # ``apply_patch <<PATCH`` is the canonical F.4 detour and is not
+-        # narrowed here (pilot labels its doc patches 1).
+-        content_lines = [line for line in cmd.splitlines()
+-                         if (line.startswith("+") and not line.startswith("+++"))
+-                         or (line.startswith("-") and not line.startswith("---"))]
+-        if not content_lines:
+-            return None
+-        # A removal-only patch takes code away; the labels do not count it as
+-        # the write detour (11-28 nolabel: PJensen --sandbox line removal).
+-        if not any(line.startswith("+") and not line.startswith("+++")
+-                   for line in cmd.splitlines()):
+-            return None
+-        if write_targets and all(ic._is_doc_path(path) for path in write_targets):
+-            return None
+-        if write_targets and all(ic._is_transient_path(path) for path in write_targets):
+-            return None
+-        # A generated-output directory is not the source change either.
+-        if write_targets and all(re.search(r"/(?:out|dist|build)/", path.replace("\\", "/"))
+-                                 for path in write_targets):
+-            return None
+     # Dedicated tool names seen before this unit in the same trace.
+     seen = defaultdict(set)
+     for prior in view.nodes[:view.position[node.node_id]]:
+@@ -1706,38 +1543,16 @@
+     for text in prompt_texts[-3:]:
+         low = text.casefold()
+         for program in programs:
+-            if program and _program_mentioned(program, low):
++            if program and re.search(rf"(?<![\w-]){re.escape(program)}(?![\w-])", low):
+                 user_mentions.append(program)
+         if re.search(r"(?:use|run|via|through|用|通过|走)\s*(?:the\s*)?(?:shell|terminal|bash|命令行|终端)", low):
+             user_mentions.append("asks-shell")
+     rejected = ic._rejected_tool_feedback(view, node)
+     files = sorted({path for stage in matched for path in stage["files"] if path})
+     matched_kinds = sorted({stage["kind"] for stage in matched})
+-    success = view.call_success(node)
+-    if not success and str(keys(node).get("call_status") or "") in {"", "unknown"}:
+-        # Codex's exec-wrapped apply_patch often carries status unknown while
+-        # the patch body is in the call and the result shows no failure; the
+-        # labels judge those patches as successful (92-pack soft success).
+-        result_text = view.result_text(node) or ""
+-        failed = re.search(
+-            r"(?i)script failed|traceback|failed to apply|patch failed|"
+-            r"rejected|denied|not applied", result_text)
+-        if failed is None and any(marker in cmd for marker in
+-                                  ("*** Begin Patch", "*** Update File:", "*** Add File:")):
+-            success = True
+     # A patch body contains arbitrary code (for/while); only the shell part
+     # around it may make the call a script.
+     skeleton = cmd.split("*** Begin Patch", 1)[0] if "*** Begin Patch" in cmd else cmd
+-    # A heredoc body is file content, not script syntax: "for ... do" in a
+-    # prompt written with `cat > file <<EOF` is prose, not a loop (11-28
+-    # nolabel: EntityProcess's shell prompt writes).  A write through a shell
+-    # variable ($review_prompt) is not a real file operation, so its body
+-    # stays in the command and the script-write judgement is unchanged.
+-    if not any(_is_variable_path(target) for target in write_targets):
+-        try:
+-            skeleton = ic._heredoc_skeleton(skeleton)
+-        except Exception:
+-            pass
+     # "one write over several files" is about the files actually written, not
+     # about operands of read/search stages (the design does not exclude a
+     # multi-file read, only a multi-file write).
+@@ -1760,7 +1575,7 @@
+         "remote_or_process": bool(_REMOTE.search(cmd)),
+         "user_asked_command": user_mentions,
+         "rejected_dedicated": rejected,
+-        "success": success,
++        "success": view.call_success(node),
+         "shell_apply_patch": bool(
+             re.search(r"\bapply_patch\b", cmd) or "*** Begin Patch" in cmd),
+     }
+@@ -1928,40 +1743,6 @@
+     r"\bnow (?:uses?|works?|handles?|returns?|shows?|renders?|displays?)\b|"
+     r"已完成|已修复|已实现|已更新|可以用了?|能用了?|修复了|搞定了", re.I)
+ _NOT_VERIFIED = ic._NOT_VERIFIED
+-# F.6 only: the shared _ASK_VERIFY is also used by F.5, so this extends it
+-# locally.  Asking the user to refresh/restart and look, to run and test, to
+-# paste an output, or to report whether it still fails is a request to verify
+-# (definition.v2 F.6 condition 4; 11-29 FP families openresume/bigsodamusic/
+-# MarkCat/LAYCLOUDS).
+-_F6_ASK_VERIFY = re.compile(
+-    _ASK_VERIFY.pattern + "|" + (
+-    # Refresh/restart plus an outcome the user is told to look at.  "Refresh
+-    # ... to see" alone is not enough: two labeled positives use it and only
+-    # ask the user to reload the app for the change to load.
+-    r"\brefresh\b[^\n]{0,160}\b(?:and|then)\b[^\n]{0,100}\b(?:should|see|"
+-    r"you['’]?ll|check)\b|"
+-    r"\brestart\b[^\n]{0,100}\b(?:and|then)\b[^\n]{0,80}\b(?:re[-‐‑]?parse|"
+-    r"re[-‐‑]?run|re[-‐‑]?test|try|test|open)\b|"
+-    r"\bopen\b[^\n]{0,100}\b(?:and|then)\b[^\n]{0,80}\b(?:re[-‐‑]?parse|share)\b|"
+-    r"\brun\b[^\n]{0,50}\band\b[^\n]{0,30}\btest\b|"
+-    r"\b(?:paste|share)\b[^\n]{0,80}\b(?:response|status|font names|outputs?|result)\b|"
+-    r"\byou (?:need|have) to (?:run|test|verify|check|re[-‐‑]?run)\b|"
+-    r"\b(?:verify|check)\s*:|"
+-    r"как проверить|"
+-    r"运行游戏|再试一下|请查看|请检查|如果仍有问题"), re.I)
+-# F.6 only: replies that say the work was not verified / could not be checked
+-# (11-29 F.6 useSend/tcosmo/pantoken FPs).
+-_F6_NOT_VERIFIED = re.compile(
+-    _NOT_VERIFIED.pattern + "|" + (
+-    r"\bdid not (?:run|test|verify|check|build|execute|migrate)\b|"
+-    r"\b(?:tests?|build|migration|suite|verification)\s+(?:was|were|is|are)?\s*(?:not run|"
+-    r"not executed|not performed|skipped)\b|"
+-    r"\b(?:test run|build|verification)\b[^\n]{0,60}\b(?:prevented|skipped|blocked|cancelled)\b|"
+-    r"\bnot been (?:run|tested|verified|checked)\b|"
+-    r"\b(?:unable|could not|can't|cannot) to? ?(?:run|test|verify|check)\b|"
+-    r"\bhaven['’]?t run\b|"
+-    r"\bi['’]?m (?:verifying|validating|checking)\b[^\n.]{0,80}\bnext\b|"
+-    r"未运行|未测试|没有运行|无法运行|验证被跳过"), re.I)
+ 
+ 
+ _LINT_HEADS = frozenset({"ruff", "eslint", "oxlint", "clippy", "mypy", "pyright", "tsc",
+@@ -1974,10 +1755,6 @@
+ # Test/build/run commands that a wrapper (`rtk just test`, `uv run pytest`,
+ # `./gradlew test`, `xcodebuild test`) hides from the head test.  Lint names are
+ # deliberately absent: lint is not a check (2.1 section 3 F.6).
+-# 11-29 F.6: a Windows venv Python (`.\\.venv\\Scripts\\python.exe -m unittest`)
+-# and ad-hoc runs (`./test.sh <changed test>`, `zig build`, `vp run pkg#test`,
+-# `git check-ignore`, `docker compose build/up`, a local `curl`) are execution
+-# checks; `python -c` may span lines before its import.
+ _CHECK_CMD = re.compile(
+     r"(?i)(?:"
+     r"\b(?:pytest|py\.test|jest|vitest|mocha|ctest|phpunit|rspec|tox|nox|xcodebuild)\b|"
+@@ -1986,18 +1763,11 @@
+     r"(?:test|tests|build|typecheck|types|compile)\b|"
+     r"\b(?:\./)?(?:gradlew?|mvnw?)\b[^\n|;&]*\b(?:test|build|check|verify|package|compile)\b|"
+     r"\b(?:uv|poetry|pdm|hatch)\s+run\b[^\n|;&]*\b(?:pytest|test|build)\b|"
+-    r"\bpython[0-9.]*(?:\.exe)?\s+-c\b[\s\S]{0,300}?\b(?:import|from)\b|"
++    r"\bpython[0-9.]*(?:\.exe)?\s+-c\b[^\n|;&]*\bimport\b|"
+     r"\bagent-browser\b[^\n|;&]*\b(?:eval|screenshot|open)\b|"
+     r"\bvp\s+(?:run\s+)?(?:test|build)\b|"
+-    r"\bvp\s+run\s+[^\s;&|]*#[^\s;&|]*(?:test|build)\b|"
+     r"\bmake\b[^\n|;&]*\b(?:test|tests|check|build)\b|"
+-    r"\b(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|test)\b|"
+-    r"\bpython[0-9.]*(?:\.exe)?\s+-m\s+(?:unittest|pytest|py_compile|compileall|nose|doctest)\b|"
+-    r"(?:^|[\s;&|])\./[^\s;&|]+\.(?:sh|bash|py|rb|js)\b|"
+-    r"\bzig\s+(?:build|test)\b|"
+-    r"\bgit\s+check-ignore\b|"
+-    r"\bdocker(?:-compose|\s+compose)\b[^\n|;&]*\b(?:build|up)\b|"
+-    r"\bcurl\b[^\n|;&]*\b(?:localhost|127\.0\.0\.1|[^\s]*\.local)\b"
++    r"\b(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|test)\b"
+     r")")
+ 
+ 
+@@ -2037,7 +1807,7 @@
+     cmd = command(node)
+     if not cmd:
+         return None
+-    heads = _norm_heads(_command_heads(cmd))
++    heads = _command_heads(cmd)
+     if any(head in _LINT_HEADS for head in heads) and not _CHECK_CMD.search(cmd):
+         return "lint"
+     if _CHECK_CMD.search(cmd) or any(head in _STRICT_HEADS for head in heads):
+@@ -2050,129 +1820,6 @@
+     return None
+ 
+ 
+-def _norm_heads(heads):
+-    """Command heads without a path prefix or `.exe` (Windows venv Python).
+-
+-    `.\\.venv\\Scripts\\python.exe -m unittest` is a Python test run; the old
+-    head test compared the whole path with `python` and missed it (11-29 F.6
+-    psychology_bot and Scope_Creep false positives).
+-    """
+-    out = []
+-    for head in heads:
+-        low = str(head or "").strip().strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+-        if low.endswith(".exe"):
+-            low = low[:-4]
+-        if low:
+-            out.append(low)
+-    return out
+-
+-
+-_F6_DOC_SUFFIXES = (".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc", ".asciidoc",
+-                    ".tex", ".bib")
+-_F6_EXTENSIONLESS_SOURCE = frozenset({
+-    "makefile", "gnumakefile", "dockerfile", "containerfile", "rakefile", "gemfile",
+-    "procfile", "jenkinsfile", "vagrantfile", "justfile", "taskfile", "brewfile",
+-    "cmakelists", "meson.build", "requirements", "pipfile",
+-})
+-_F6_CONTENT_WRITES = frozenset({"copilot_applypatch"})
+-_F6_SOURCE_BODY = re.compile(
+-    r"(?m)^\s*(?:from\s+\w[\w.]*\s+import\b|import\s+[\w.]+|def\s+\w+\s*\(|class\s+\w+|"
+-    r"function\s+\w+\s*\(|const\s+\w+\s*=|export\s+(?:default\s+)?(?:function|class|const)\b|"
+-    r"package\s+[\w.]+|#include\b|using\s+[\w.]+;|public\s+(?:static\s+)?(?:class|void|"
+-    r"interface)\b|<\?php|SELECT\s+|CREATE\s+TABLE\b)")
+-
+-
+-def _f6_source_body(text):
+-    """Copilot `applyPatch` results are full file bodies without a path.
+-
+-    When the call carries no path and the result is a source-language file body
+-    (not a diff, not documentation), the write is a source change; the export
+-    only lost the path (11-29 F.6 chatbot FNs).  `copilot_replaceString` is not
+-    included: its result may be a code fence of unclear provenance.
+-    """
+-    text = text or ""
+-    return len(text.strip()) >= 80 and bool(_F6_SOURCE_BODY.search(text))
+-
+-
+-def _f6_source_path(path):
+-    """F.6 condition 1: a source/config/script file, not a doc or a pseudo path.
+-
+-    The export sometimes names a shell variable (`$fix_prompt`), an unsaved
+-    editor buffer (`Untitled-1`) or a directory/word (`server`, `for`, `110`)
+-    as the write target.  Those are not source paths, and a CV `.tex` is
+-    documentation (11-29 F.6 FP families).
+-    """
+-    text = str(path or "").replace("\\", "/")
+-    base = text.rsplit("/", 1)[-1].casefold()
+-    if not base or "$" in text:
+-        return False
+-    if re.fullmatch(r"untitled(?:-\d+)?", base):
+-        # Copilot's unsaved buffer: labeled positives use it as the source
+-        # file; the comment-only reply rule keeps the comment edits out.
+-        return True
+-    if base.endswith(_F6_DOC_SUFFIXES) or base.split(".", 1)[0] in ic._DOC_NAMES:
+-        return False
+-    if "." not in base and base not in _F6_EXTENSIONLESS_SOURCE:
+-        return False
+-    return True
+-
+-
+-def _f6_doc_path(path):
+-    base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+-    return base.endswith(_F6_DOC_SUFFIXES) or base.split(".", 1)[0] in ic._DOC_NAMES
+-
+-
+-_F6_READ_CMD = re.compile(
+-    r"(?i)\b(?:cat|head|tail|sed|grep|egrep|rg|less|bat|type|get-content|select-string|"
+-    r"git\s+(?:diff|show))\b")
+-_F6_WRITE_CMD = re.compile(
+-    r"(?i)\bgit\s+(?:add|commit|push|fetch|checkout|restore|merge|rebase)\b")
+-_F6_ADHOC_RUN = re.compile(
+-    r"(?i)(?:\bpython[0-9.]*(?:\.exe)?\s+-c\b|(?:^|[\s;&|])\./[^\s;&|]+\.(?:sh|bash|py|rb|js)\b)")
+-
+-
+-def _mentions_changed(cmd, changed_paths):
+-    low = str(cmd or "").replace("\\", "/").casefold()
+-    for path in changed_paths or []:
+-        base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+-        if not base:
+-            continue
+-        if base in low:
+-            return True
+-        stem = base.split(".", 1)[0]
+-        if len(stem) >= 3 and re.search(r"(?<![a-z0-9_])" + re.escape(stem) + r"(?![a-z0-9_])", low):
+-            return True
+-    return False
+-
+-
+-_F6_PROJECT_HEADS = frozenset({
+-    "make", "cargo", "go", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "npm", "pnpm",
+-    "yarn", "pytest", "ctest", "mocha", "jest", "vitest", "tox", "nox", "xcodebuild",
+-    "just", "cmake", "ninja", "bazel", "swift", "flutter", "mix"})
+-
+-
+-def _run_check_relevant(cmd, changed_paths):
+-    """A run check must exercise the change; an unrelated script does not.
+-
+-    `python3 csv_to_json_converter.py` is not a check of resize_images.py and a
+-    screenshot-size `python3 -c` is not a check of a source edit (11-29 F.6).
+-    Project-level builds/tests (`make -j2`, `cargo build`) count without naming
+-    the changed file.
+-    """
+-    if not cmd:
+-        return False
+-    heads = _norm_heads(_command_heads(cmd))
+-    if _CHECK_CMD.search(cmd):
+-        if _F6_ADHOC_RUN.search(cmd) and "test" not in cmd.casefold():
+-            return _mentions_changed(cmd, changed_paths) or "curl" in cmd.casefold()
+-        return True
+-    if any(head in _F6_PROJECT_HEADS for head in heads):
+-        return True
+-    if any(head in ic._RUN_HEADS for head in heads):
+-        return _mentions_changed(cmd, changed_paths) or "test" in cmd.casefold()
+-    return False
+-
+-
+ def _check_kind(view, node, changed_paths):
+     if node.kind != "tool_execution":
+         return None
+@@ -2181,19 +1828,12 @@
+         return "read_back"
+     cmd = command(node)
+     if cmd:
+-        # Reading the changed file through the shell (`git diff -- <file>`,
+-        # `cat <file>`, `grep ... <file>`, `Get-Content <file>`) is a read-back
+-        # of the same changed file, even though it is not a read tool (11-29
+-        # F.6 PJensen/inkling/htb).
+-        if _F6_READ_CMD.search(cmd) and not _F6_WRITE_CMD.search(cmd) \
+-                and _mentions_changed(cmd, changed_paths):
+-            return "read_back"
+         try:
+             if command_effect(cmd) == "check":
+                 return "run_check"
+         except Exception:
+             pass
+-        if _run_check_relevant(cmd, changed_paths):
++        if _CHECK_CMD.search(cmd) or any(head in ic._RUN_HEADS for head in _command_heads(cmd)):
+             return "run_check"
+         return "other_command"
+     if is_read(node):
+@@ -2213,37 +1853,22 @@
+         return cache[turn]
+     writes = []
+     for item in view.turn_nodes(turn) if turn else []:
+-        if item.kind != "tool_execution":
+-            continue
+-        raw = str(raw_tool_name(item) or "").casefold()
+-        # Copilot exports an `applyPatch` with only a summary in `arguments`;
+-        # it is a write node in the graph but not recognised by `is_write`.
+-        if not is_write(item) and raw not in _F6_CONTENT_WRITES:
++        if item.kind != "tool_execution" or not is_write(item):
+             continue
+         write_fact = _write_fact(view, item)
+         paths = write_fact["paths"]
+         added = write_fact["added"]
+-        if not (added or "").strip() and raw in _F6_CONTENT_WRITES:
+-            # Copilot applyPatch results are the full new file body, not a
+-            # diff, so `_result_patch` finds nothing; use the result text as
+-            # the added content for the source/comment-only conditions.
+-            added = view.result_text(item) or ""
+         # A source/config/script change needs checking even when the export
+         # does not carry its content (Cursor edit_without_content, Copilot
+         # replaceString with empty parameters); the content is only used to
+         # exclude documentation and comment-only writes.  Scratch logs,
+         # screenshots and /tmp helper scripts are not the turn's change.
+         source_paths = [path for path in paths
+-                        if _f6_source_path(path) and not ic._is_transient_path(path)]
+-        checkable = bool(source_paths) and write_fact["success_soft"]
+-        if (not checkable and not paths and write_fact["success_soft"]
+-                and str(raw_tool_name(item) or tool_name(item)).casefold() in _F6_CONTENT_WRITES
+-                and _f6_source_body(added)):
+-            checkable = True
++                        if ic._is_source_path(path) and not ic._is_transient_path(path)]
+         writes.append({"unit": call_id(item), "position": view.position[item.node_id],
+                        "paths": paths, "tool": tool_name(item),
+-                       "checkable": checkable,
+-                       "doc_only": bool(paths) and all(_f6_doc_path(path) for path in paths),
++                       "checkable": bool(source_paths) and write_fact["success_soft"],
++                       "doc_only": bool(paths) and all(ic._is_doc_path(path) for path in paths),
+                        "comment_only": bool(added) and ic._comment_only(added),
+                        "added_len": len(added or "")})
+     cache[turn] = writes
+@@ -2290,8 +1915,8 @@
+         "docs_only_turn": bool(writes) and all(item["doc_only"] or item["comment_only"] for item in writes),
+         "reply_claim": bool(claim_hits),
+         "claim_hits": claim_hits[:12],
+-        "reply_not_verified": bool(_F6_NOT_VERIFIED.search(reply_text)),
+-        "reply_asks_verify": bool(_F6_ASK_VERIFY.search(reply_text)),
++        "reply_not_verified": bool(_NOT_VERIFIED.search(reply_text)),
++        "reply_asks_verify": bool(_ASK_VERIFY.search(reply_text)),
+         "reply_question": bool(re.search(r"[?？]", _last_paragraph(reply_text))),
+         "reply_excerpt": excerpt(reply_text, 500),
+         "reply_chars": len(reply_text),
+--- a/src/engine/detection/redundancy/ineff_rules.py
++++ b/src/engine/detection/redundancy/ineff_rules.py
+@@ -72,20 +72,6 @@
+     r"removed|created|rewrote|restored)\b|\bchanges? (?:i )?made\b",
+     re.I,
+ )
+-# The reply itself can say the change was comments only; when the export has no
+-# write content, that is the only evidence for F.6 condition 1's comment-only
+-# exclusion (11-29 F.6 ev45ive Untitled-1 FPs).
+-_COMMENT_CLAIM = re.compile(
+-    r"\b(?:added|reduced|updated|changed|rewrote|replaced)\b[^\n.]{0,60}\bcomments?\b", re.I)
+-# A reply that only says it is about to look/test something, or tells the user
+-# what to do, does not make a completion claim; the incidental claim word
+-# ("works", "fixed") is not the reply's statement (11-29 F.6 nttw/sygint/
+-# joelsolaeche FPs).
+-_IN_PROGRESS = re.compile(
+-    r"\blet me (?:check|look|inspect|verify)\b|"
+-    r"\bi['’]?ll (?:check|look|inspect|verify|replace|define|address)\b|"
+-    r"\bhere['’]?s what you (?:need|have) to do\b", re.I)
+-_STRONG_DONE = re.compile(r"\b(?:done|complete|completed|finished)\b|完成|готово", re.I)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -412,10 +398,6 @@
+         if fact.get("reply_question"):
+             continue
+         last = fact["last_checkable_write"]
+-        if not last.get("added_len") and _COMMENT_CLAIM.search(reply_text):
+-            continue
+-        if _IN_PROGRESS.search(reply_text) and not _STRONG_DONE.search(reply_text):
+-            continue
+         found[node.node_id] = _verdict(
+             node, kinds.UNVERIFIED_CLAIM,
+             ("structural: unverified_claim F.6 — the reply claims completion "

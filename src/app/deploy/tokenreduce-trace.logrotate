@@ -1,0 +1,19 @@
+# TokenReduce enterprise trace receiver logs.
+#
+# Install to /etc/logrotate.d/tokenreduce-trace.
+#
+# Deliberately does NOT cover /var/log/nginx/tokenreduce-trace.*.log: the
+# distribution ships /etc/logrotate.d/nginx with a /var/log/nginx/*.log glob
+# that already matches those files, and rotating one path from two configs is
+# an error.
+
+/var/log/tokenreduce-trace/*.log {
+    daily
+    rotate 14
+    compress
+    delaycompress
+    missingok
+    notifempty
+    copytruncate
+    su tokenreduce tokenreduce
+}

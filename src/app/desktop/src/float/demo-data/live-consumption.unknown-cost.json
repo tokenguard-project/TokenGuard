@@ -1,0 +1,206 @@
+{
+  "schema_version": 2,
+  "scenario": "unknown-cost",
+  "source": "recording_fixture",
+  "observed_at": "2026-07-19T12:00:00+08:00",
+  "collection_metadata": {
+    "window_seconds": 5
+  },
+  "orb": {
+    "variant": "rate",
+    "status": "active",
+    "total_tokens": 8600,
+    "input_tokens_per_second": 840,
+    "output_tokens_per_second": 360,
+    "rate_window_seconds": 5
+  },
+  "navigation": {
+    "current_route": "live",
+    "items": [
+      {
+        "route": "live",
+        "label": "实况"
+      },
+      {
+        "route": "details",
+        "label": "明细"
+      },
+      {
+        "route": "execution",
+        "label": "执行"
+      },
+      {
+        "route": "settings",
+        "label": "设置"
+      }
+    ]
+  },
+  "live": {
+    "state": "active",
+    "cumulative_cleanup": {
+      "confirmed_reduced_tokens": 1284600,
+      "confirmed_cleanup_count": 236,
+      "estimated_saved_cny": null
+    },
+    "token_usage": {
+      "total": {
+        "tokens": 8600,
+        "cost_cny": null
+      },
+      "input": {
+        "tokens": 4200,
+        "cost_cny": null
+      },
+      "output": {
+        "tokens": 1800,
+        "cost_cny": null
+      },
+      "cache_hit_input": {
+        "tokens": 2100,
+        "cost_cny": null
+      },
+      "cache_hit_output": {
+        "tokens": 500,
+        "cost_cny": null
+      }
+    },
+    "system_resources": {
+      "cpu_percent": 6.4,
+      "memory_used_bytes": 2147483648,
+      "memory_total_bytes": 17179869184,
+      "disk_read_bytes_per_second": 240000,
+      "disk_write_bytes_per_second": 120000,
+      "observed_at": "2026-07-19T12:00:00+08:00"
+    },
+    "redundant_actions": [
+      {
+        "item_key": "unknown-action-1",
+        "session_key": "unknown-session",
+        "session_display_title": "检查客户端费用显示",
+        "title": "重复读取费用配置",
+        "category_label": "重复读取",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 620,
+        "cost_cny": null,
+        "selectable": true,
+        "selected": true
+      }
+    ],
+    "selection": {
+      "selected_count": 1,
+      "selected_tokens": 620,
+      "selected_cost_cny": null,
+      "cost_complete": false
+    }
+  },
+  "details": {
+    "running_sessions": [
+      {
+        "session_key": "unknown-session",
+        "display_title": "检查客户端费用显示",
+        "source_label": "Codex",
+        "status": "running",
+        "started_at": "2026-07-19T11:55:00+08:00",
+        "observed_at": "2026-07-19T12:00:00+08:00",
+        "ended_at": null,
+        "token_usage": {
+          "total": {
+            "tokens": 8600,
+            "cost_cny": null
+          },
+          "input": {
+            "tokens": 4200,
+            "cost_cny": null
+          },
+          "output": {
+            "tokens": 1800,
+            "cost_cny": null
+          },
+          "cache_hit_input": {
+            "tokens": 2100,
+            "cost_cny": null
+          },
+          "cache_hit_output": {
+            "tokens": 500,
+            "cost_cny": null
+          }
+        },
+        "system_resources": {
+          "cpu_percent": 6.4,
+          "memory_used_bytes": 2147483648,
+          "memory_total_bytes": 17179869184,
+          "disk_read_bytes_per_second": 240000,
+          "disk_write_bytes_per_second": 120000,
+          "observed_at": "2026-07-19T12:00:00+08:00"
+        },
+        "redundant_actions": [
+          {
+            "item_key": "unknown-action-1",
+            "session_key": "unknown-session",
+            "session_display_title": "检查客户端费用显示",
+            "title": "重复读取费用配置",
+            "category_label": "重复读取",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 620,
+            "cost_cny": null,
+            "selectable": true,
+            "selected": true
+          }
+        ]
+      }
+    ]
+  },
+  "execution_flow": {
+    "state": "idle",
+    "items": [],
+    "result": {
+      "status": "idle",
+      "success_count": 0,
+      "failure_count": 0,
+      "unconfirmed_count": 0,
+      "reduced_tokens": 0,
+      "reduced_cost_cny": 0
+    }
+  },
+  "future_constraints": {
+    "current_mode": "自动模式",
+    "saving_level": "均衡",
+    "save_state": "idle",
+    "suggestions": [
+      {
+        "constraint_key": "unknown-constraint",
+        "title": "减少重复读取",
+        "description": "复用当前会话已读取的费用配置",
+        "triggered_by_item_keys": [
+          "unknown-action-1"
+        ],
+        "category_labels": [
+          "重复读取"
+        ],
+        "selected": true,
+        "available": true
+      }
+    ]
+  },
+  "settings": {
+    "saving_level": "均衡",
+    "rules": [
+      {
+        "key": "repeat-read",
+        "label": "减少重复读取",
+        "enabled": true
+      }
+    ],
+    "mode": "自动模式",
+    "orb_variant": "rate",
+    "injection_records": []
+  },
+  "pricing": {
+    "provider": "DeepSeek",
+    "model_profile": "deepseek-chat",
+    "currency": "CNY",
+    "pricing_version": "2026-07-19",
+    "source_url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+    "cost_unavailable_reason": "计费规则暂不可用"
+  }
+}

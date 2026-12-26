@@ -1,0 +1,202 @@
+{
+  "rules": [
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "failures"
+      ],
+      "literals": [
+        "annotated failure step"
+      ],
+      "match": "annotated_failure",
+      "rule_id": "A1.annotated_failure",
+      "signal_origin": "dataset_annotation",
+      "splits": [
+        "magentic_one",
+        "tau_retail"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "root_cause"
+      ],
+      "literals": [
+        "root cause step"
+      ],
+      "match": "root_cause_step",
+      "rule_id": "A2.root_cause_step",
+      "signal_origin": "dataset_annotation",
+      "splits": [
+        "magentic_one",
+        "tau_retail"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "excluded_prefixes": [
+        "next speaker"
+      ],
+      "fields": [
+        "content"
+      ],
+      "literals": [
+        "repeated normalized step content"
+      ],
+      "match": "repeated_content",
+      "rule_id": "S1.repeated_step_content",
+      "signal_origin": "independent_script",
+      "splits": [
+        "magentic_one",
+        "tau_retail"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "tool_call_json"
+      ],
+      "literals": [
+        "repeated tool call name and arguments"
+      ],
+      "match": "repeated_tool_call",
+      "rule_id": "S2.repeated_tool_call",
+      "signal_origin": "independent_script",
+      "splits": [
+        "tau_retail"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "literals": [
+        "repeated delegation target and instruction"
+      ],
+      "match": "repeated_delegation",
+      "rule_id": "S3.repeated_delegation",
+      "signal_origin": "independent_script",
+      "splits": [
+        "magentic_one"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "match": "tool_error_patterns",
+      "patterns": [
+        "traceback (most recent call last)",
+        "command not found",
+        "no such file or directory",
+        "permission denied",
+        "access denied",
+        "timed out",
+        "unable to",
+        "does not exist"
+      ],
+      "rule_id": "S4.tool_error",
+      "signal_origin": "independent_script",
+      "splits": [
+        "magentic_one",
+        "tau_retail"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "match": "self_correction_patterns",
+      "patterns": [
+        "try again",
+        "try a different",
+        "let me re-read",
+        "already read",
+        "didn't work",
+        "did not work",
+        "doesn't work",
+        "not working",
+        "still failing",
+        "same error",
+        "i was wrong",
+        "my mistake",
+        "let me correct",
+        "unnecessary",
+        "no need to",
+        "i already",
+        "already did",
+        "redo",
+        "revert",
+        "start over",
+        "oops"
+      ],
+      "rule_id": "S5.self_correction_text",
+      "signal_origin": "independent_script",
+      "splits": [
+        "magentic_one",
+        "tau_retail"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "ledger_json"
+      ],
+      "literals": [
+        "is_in_loop"
+      ],
+      "match": "ledger_flag_true",
+      "rule_id": "S6.ledger_in_loop",
+      "signal_origin": "independent_script",
+      "splits": [
+        "magentic_one"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "ledger_json"
+      ],
+      "literals": [
+        "is_progress_being_made"
+      ],
+      "match": "ledger_flag_false",
+      "rule_id": "S7.ledger_no_progress",
+      "signal_origin": "independent_script",
+      "splits": [
+        "magentic_one"
+      ]
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "match": "user_pushback_patterns",
+      "patterns": [
+        "not what i",
+        "i said",
+        "i already",
+        "you already",
+        "already told",
+        "as i said",
+        "as i mentioned",
+        "that's wrong",
+        "that is wrong",
+        "still not",
+        "try again",
+        "didn't ask",
+        "no, "
+      ],
+      "rule_id": "S8.user_pushback",
+      "signal_origin": "independent_script",
+      "splits": [
+        "tau_retail"
+      ]
+    }
+  ],
+  "schema_version": "agentrx-rules-v1"
+}

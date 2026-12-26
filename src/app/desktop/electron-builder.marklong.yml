@@ -1,0 +1,50 @@
+appId: com.tokreduce.marklong          # 与 full 的 com.tokreduce.desktop 区分
+productName: TokReduce                  # 保持 ASCII：数据目录复用 %APPDATA%\TokReduce，避免中文路径风险
+copyright: Copyright 2026
+asar: true
+electronVersion: 34.5.8                 # 新增：打包源改指暂存目录后必须显式声明，否则探测不到 electron
+
+directories:
+  output: ../dist-package-marklong      # 独立输出目录，不覆盖 full 的 dist-package
+  buildResources: assets
+  app: build-staging                    # 新增：打包源指向混淆后的暂存目录（obfuscate.js 产出）
+
+files:                                   # 与现有 electron-builder.yml 完全一致
+  - dist/**/*
+  - "!dist/preload.js"
+  - "!dist/**/*.map"
+  - src/float/**/*
+  - "!src/float/**/*.map"
+  - "!src/float/demo-data/**"
+  - "!../frontend/**"
+  - package.json
+
+extraMetadata:                           # 新增：把交付形态写进打包后的 package.json，运行时读到即 marklong
+  tokenReduceFlavor: marklong
+
+extraResources:                          # 保留 backend 与 marklong-plugin 两条，去掉 otel 那条
+  - from: assets/tray-icon.png
+    to: tray-icon.png
+  - from: ../backend/dist/backend.dist
+    to: backend
+    filter:
+      - "**/*"
+  - from: ../backend/dist/marklong-bridge-riscv64
+    to: marklong-plugin
+    filter:
+      - plugin.yaml
+      - __init__*.so
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/icon.png
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: 省资源球                  # 改中文：桌面/开始菜单快捷方式显示名

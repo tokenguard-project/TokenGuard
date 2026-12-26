@@ -1,0 +1,373 @@
+{
+  "schema_version": 2,
+  "scenario": "active",
+  "source": "recording_fixture",
+  "observed_at": "2026-07-19T12:00:00+08:00",
+  "collection_metadata": {
+    "window_seconds": 5
+  },
+  "orb": {
+    "variant": "rate",
+    "status": "active",
+    "total_tokens": 68400,
+    "input_tokens_per_second": 5800,
+    "output_tokens_per_second": 2060,
+    "rate_window_seconds": 5
+  },
+  "navigation": {
+    "current_route": "live",
+    "items": [
+      {
+        "route": "live",
+        "label": "实况"
+      },
+      {
+        "route": "details",
+        "label": "明细"
+      },
+      {
+        "route": "execution",
+        "label": "执行"
+      },
+      {
+        "route": "settings",
+        "label": "设置"
+      }
+    ]
+  },
+  "live": {
+    "state": "active",
+    "cumulative_cleanup": {
+      "confirmed_reduced_tokens": 1284600,
+      "confirmed_cleanup_count": 236,
+      "estimated_saved_cny": 12.8
+    },
+    "token_usage": {
+      "total": {
+        "tokens": 57800,
+        "cost_cny": 0.054576
+      },
+      "input": {
+        "tokens": 29000,
+        "cost_cny": 0.029
+      },
+      "output": {
+        "tokens": 10300,
+        "cost_cny": 0.0206
+      },
+      "cache_hit_input": {
+        "tokens": 13800,
+        "cost_cny": 0.000276
+      },
+      "cache_hit_output": {
+        "tokens": 4700,
+        "cost_cny": 0.0047
+      }
+    },
+    "system_resources": {
+      "cpu_percent": 20.2,
+      "memory_used_bytes": 6012954214,
+      "memory_total_bytes": 17179869184,
+      "disk_read_bytes_per_second": 1250000,
+      "disk_write_bytes_per_second": 420000,
+      "observed_at": "2026-07-19T12:00:00+08:00"
+    },
+    "redundant_actions": [
+      {
+        "item_key": "action-1",
+        "session_key": "session-a",
+        "session_display_title": "修复桌面端资源统计异常",
+        "title": "重复读取完整配置文件",
+        "category_label": "重复读取",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 1200,
+        "cost_cny": 0.0012,
+        "selectable": true,
+        "selected": true
+      },
+      {
+        "item_key": "action-2",
+        "session_key": "session-a",
+        "session_display_title": "修复桌面端资源统计异常",
+        "title": "重复调用 Grep 搜索相同内容",
+        "category_label": "重复工具调用",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 860,
+        "cost_cny": 0.00086,
+        "selectable": true,
+        "selected": true
+      },
+      {
+        "item_key": "action-3",
+        "session_key": "session-a",
+        "session_display_title": "修复桌面端资源统计异常",
+        "title": "重复传入大段上下文",
+        "category_label": "重复上下文",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 640,
+        "cost_cny": 0.00064,
+        "selectable": true,
+        "selected": false
+      },
+      {
+        "item_key": "action-4",
+        "session_key": "session-a",
+        "session_display_title": "修复桌面端资源统计异常",
+        "title": "反复输出相同诊断日志",
+        "category_label": "低价值输出",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 330,
+        "cost_cny": 0.00033,
+        "selectable": true,
+        "selected": true
+      },
+      {
+        "item_key": "action-5",
+        "session_key": "session-b",
+        "session_display_title": "整理客户端中文界面",
+        "title": "重复读取前端样式文件",
+        "category_label": "重复读取",
+        "occurred_at": "2026-07-19T12:00:00+08:00",
+        "tokens": 520,
+        "cost_cny": 0.00052,
+        "selectable": true,
+        "selected": true
+      }
+    ],
+    "selection": {
+      "selected_count": 4,
+      "selected_tokens": 2910,
+      "selected_cost_cny": 0.00291,
+      "cost_complete": true
+    }
+  },
+  "details": {
+    "running_sessions": [
+      {
+        "session_key": "session-a",
+        "display_title": "修复桌面端资源统计异常",
+        "source_label": "Claude Code",
+        "status": "running",
+        "started_at": "2026-07-19T11:42:00+08:00",
+        "observed_at": "2026-07-19T12:00:00+08:00",
+        "ended_at": null,
+        "token_usage": {
+          "total": {
+            "tokens": 37800,
+            "cost_cny": 0.036768
+          },
+          "input": {
+            "tokens": 19800,
+            "cost_cny": 0.0198
+          },
+          "output": {
+            "tokens": 7200,
+            "cost_cny": 0.0144
+          },
+          "cache_hit_input": {
+            "tokens": 8400,
+            "cost_cny": 0.000168
+          },
+          "cache_hit_output": {
+            "tokens": 2400,
+            "cost_cny": 0.0024
+          }
+        },
+        "system_resources": {
+          "cpu_percent": 12.4,
+          "memory_used_bytes": 3435973836,
+          "memory_total_bytes": 17179869184,
+          "disk_read_bytes_per_second": 1250000,
+          "disk_write_bytes_per_second": 420000,
+          "observed_at": "2026-07-19T12:00:00+08:00"
+        },
+        "redundant_actions": [
+          {
+            "item_key": "action-1",
+            "session_key": "session-a",
+            "session_display_title": "修复桌面端资源统计异常",
+            "title": "重复读取完整配置文件",
+            "category_label": "重复读取",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 1200,
+            "cost_cny": 0.0012,
+            "selectable": true,
+            "selected": true
+          },
+          {
+            "item_key": "action-2",
+            "session_key": "session-a",
+            "session_display_title": "修复桌面端资源统计异常",
+            "title": "重复调用 Grep 搜索相同内容",
+            "category_label": "重复工具调用",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 860,
+            "cost_cny": 0.00086,
+            "selectable": true,
+            "selected": true
+          },
+          {
+            "item_key": "action-3",
+            "session_key": "session-a",
+            "session_display_title": "修复桌面端资源统计异常",
+            "title": "重复传入大段上下文",
+            "category_label": "重复上下文",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 640,
+            "cost_cny": 0.00064,
+            "selectable": true,
+            "selected": false
+          },
+          {
+            "item_key": "action-4",
+            "session_key": "session-a",
+            "session_display_title": "修复桌面端资源统计异常",
+            "title": "反复输出相同诊断日志",
+            "category_label": "低价值输出",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 330,
+            "cost_cny": 0.00033,
+            "selectable": true,
+            "selected": true
+          }
+        ]
+      },
+      {
+        "session_key": "session-b",
+        "display_title": "整理客户端中文界面",
+        "source_label": "历史 TaoWork（只读）",
+        "status": "running",
+        "started_at": "2026-07-19T11:50:00+08:00",
+        "observed_at": "2026-07-19T12:00:00+08:00",
+        "ended_at": null,
+        "token_usage": {
+          "total": {
+            "tokens": 20000,
+            "cost_cny": 0.017808
+          },
+          "input": {
+            "tokens": 9200,
+            "cost_cny": 0.0092
+          },
+          "output": {
+            "tokens": 3100,
+            "cost_cny": 0.0062
+          },
+          "cache_hit_input": {
+            "tokens": 5400,
+            "cost_cny": 0.000108
+          },
+          "cache_hit_output": {
+            "tokens": 2300,
+            "cost_cny": 0.0023
+          }
+        },
+        "system_resources": {
+          "cpu_percent": 7.8,
+          "memory_used_bytes": 2576980378,
+          "memory_total_bytes": 17179869184,
+          "disk_read_bytes_per_second": 1250000,
+          "disk_write_bytes_per_second": 420000,
+          "observed_at": "2026-07-19T12:00:00+08:00"
+        },
+        "redundant_actions": [
+          {
+            "item_key": "action-5",
+            "session_key": "session-b",
+            "session_display_title": "整理客户端中文界面",
+            "title": "重复读取前端样式文件",
+            "category_label": "重复读取",
+            "occurred_at": "2026-07-19T12:00:00+08:00",
+            "tokens": 520,
+            "cost_cny": 0.00052,
+            "selectable": true,
+            "selected": true
+          }
+        ]
+      }
+    ]
+  },
+  "execution_flow": {
+    "state": "idle",
+    "items": [],
+    "result": {
+      "status": "idle",
+      "success_count": 0,
+      "failure_count": 0,
+      "unconfirmed_count": 0,
+      "reduced_tokens": 0,
+      "reduced_cost_cny": 0
+    }
+  },
+  "future_constraints": {
+    "current_mode": "自动模式",
+    "saving_level": "均衡",
+    "save_state": "idle",
+    "suggestions": [
+      {
+        "constraint_key": "constraint-repeat-read",
+        "title": "减少重复读取",
+        "description": "再次读取前先复用本次会话已有内容",
+        "triggered_by_item_keys": [
+          "action-1",
+          "action-5"
+        ],
+        "category_labels": [
+          "重复读取"
+        ],
+        "selected": true,
+        "available": true
+      },
+      {
+        "constraint_key": "constraint-repeat-tool",
+        "title": "避免重复搜索",
+        "description": "相同搜索条件优先复用已有结果",
+        "triggered_by_item_keys": [
+          "action-2"
+        ],
+        "category_labels": [
+          "重复工具调用"
+        ],
+        "selected": false,
+        "available": true
+      }
+    ]
+  },
+  "settings": {
+    "saving_level": "均衡",
+    "rules": [
+      {
+        "key": "repeat-read",
+        "label": "减少重复读取",
+        "enabled": true
+      },
+      {
+        "key": "repeat-tool",
+        "label": "避免重复工具调用",
+        "enabled": true
+      },
+      {
+        "key": "long-context",
+        "label": "压缩重复上下文",
+        "enabled": true
+      }
+    ],
+    "mode": "自动模式",
+    "orb_variant": "rate",
+    "injection_records": [
+      {
+        "timestamp": "2026-07-19T11:58:00+08:00",
+        "title": "重复读取约束",
+        "result": "已应用到当前模式"
+      }
+    ]
+  },
+  "pricing": {
+    "provider": "DeepSeek",
+    "model_profile": "deepseek-chat",
+    "currency": "CNY",
+    "pricing_version": "2026-07-19",
+    "source_url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+    "cost_unavailable_reason": null
+  }
+}

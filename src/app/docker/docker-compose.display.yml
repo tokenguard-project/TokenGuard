@@ -1,0 +1,11 @@
+# Use this override to test the floating orb with display passthrough.
+# Requires an X11 server (Linux desktop).
+# Usage: docker compose -f src/app/docker/docker-compose.yml -f src/app/docker/docker-compose.display.yml up
+services:
+  tokreduce:
+    environment:
+      - DISPLAY=${DISPLAY}
+      - WAYLAND_DISPLAY=${WAYLAND_DISPLAY:-}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:ro
+    network_mode: host

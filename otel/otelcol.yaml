@@ -1,0 +1,55 @@
+# OTel Collector configuration for Token Monitoring Tool
+# Receives OTLP/HTTP from Claude Code / OpenClaw, forwards to FastAPI backend.
+#
+# Usage:
+#   bin/otelcol-contrib --config config/otelcol.yaml
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 127.0.0.1:4318
+      grpc:
+        endpoint: 127.0.0.1:4317
+
+processors:
+  batch:
+    timeout: 1s
+    send_batch_size: 512
+
+exporters:
+  # Forward to FastAPI backend (primary)
+  otlp_http/backend:
+    endpoint: http://localhost:8000
+    encoding: proto
+    tls:
+      insecure: true
+    compression: gzip
+
+  # Local file backup — persists all telemetry to disk, survives backend downtime.
+  # Data is always written here regardless of whether the backend export succeeds.
+  # Rotation: 100 MB per file, keep last 5 generations.
+  file/backup:
+    path: ./otel/logs/telemetry.json
+    rotation:
+      max_megabytes: 100
+      max_backups: 5
+
+  # Console debug (dev only; comment out in production)
+  debug:
+    verbosity: basic
+
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http/backend, file/backup, debug]
+    metrics:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http/backend, file/backup, debug]
+    logs:
+      receivers: [otlp]
+      processors: [batch]
+      exporters: [otlp_http/backend, file/backup, debug]

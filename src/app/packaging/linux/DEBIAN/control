@@ -1,0 +1,13 @@
+Package: tokreduce
+Version: 0.4.0
+Section: utils
+Priority: optional
+Architecture: all
+Depends: python3, python3-gi, gir1.2-webkit2-4.1, gir1.2-gtk-3.0, python3-pip, nodejs (>= 18)
+Maintainer: TokReduce <dev@tokreduce.local>
+Description: AI Token Monitoring & Optimization Tool
+ TokReduce provides real-time visibility into AI agent token consumption,
+ anomaly detection, and optimization suggestions.
+ .
+ Supports Claude Code and OpenClaw OTel telemetry sources.
+ Includes a desktop floating orb for always-on monitoring.

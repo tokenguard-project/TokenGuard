@@ -1,0 +1,9 @@
+variant,category,variant_name,basis
+A.1,A 重复执行,重复执行,repetition_read:v1、zero_info_repeat:v1、web_repeat:v1、poll_repeat:v1、search_seen:v1、reply_repeat:v2（旧回放 v1）、subagent_task_repeat:v1；rule1 的 file_read/search/read_only_command/check_command/web 动作
+B.1,B 无效写入,无净变化的写,zero_info_undo:v1、noop_write:v1、create_existing:v1
+C.1,C 可避免的失败,失败后原样重试,blind_retry:v1 或 idle_loop:v1
+C.2,C 可避免的失败,前提可知却未满足,contract_violation:v1、contract_violation_stale:v1、contract_violation_same_premise:v1、replace_mismatch:v1、repeat_error:v2（旧回放 v1）或 E-r2:v1
+D.1,D 产出未使用,产出没被用,verification_gap:v1
+E.1,E 偏离需求,做了没被要求的事,llm 层其余 kind（taxonomy_variant 的回退）、intent_beyond:v1
+E.2,E 偏离需求,违背用户明示的要求,intent_violation:v1
+AgenticEscalation,AgenticEscalation,AgenticEscalation,agent 层任意 kind；单列且不对应扩充 2.1 变体

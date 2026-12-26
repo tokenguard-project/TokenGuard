@@ -1,0 +1,11 @@
+name: marklong-bridge
+version: 0.1.0
+description: Forward bounded, redacted Hermes diagnostics to the Marklong lab bridge.
+provides_hooks:
+  - on_session_start
+  - on_session_end
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - post_api_request
+  - post_llm_call

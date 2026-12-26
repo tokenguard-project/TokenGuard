@@ -1,0 +1,97 @@
+{
+  "schema_version": 2,
+  "scenario": "empty",
+  "source": "recording_fixture",
+  "observed_at": "2026-07-19T12:00:00+08:00",
+  "collection_metadata": {
+    "window_seconds": 5
+  },
+  "orb": {
+    "variant": "rate",
+    "status": "idle",
+    "total_tokens": null,
+    "input_tokens_per_second": null,
+    "output_tokens_per_second": null,
+    "rate_window_seconds": null
+  },
+  "navigation": {
+    "current_route": "live",
+    "items": [
+      {
+        "route": "live",
+        "label": "实况"
+      },
+      {
+        "route": "details",
+        "label": "明细"
+      },
+      {
+        "route": "execution",
+        "label": "执行"
+      },
+      {
+        "route": "settings",
+        "label": "设置"
+      }
+    ]
+  },
+  "live": {
+    "state": "empty",
+    "cumulative_cleanup": {
+      "confirmed_reduced_tokens": 1284600,
+      "confirmed_cleanup_count": 236,
+      "estimated_saved_cny": 12.8
+    },
+    "token_usage": null,
+    "system_resources": null,
+    "redundant_actions": [],
+    "selection": {
+      "selected_count": 0,
+      "selected_tokens": 0,
+      "selected_cost_cny": null,
+      "cost_complete": false
+    }
+  },
+  "details": {
+    "running_sessions": []
+  },
+  "execution_flow": {
+    "state": "idle",
+    "items": [],
+    "result": {
+      "status": "idle",
+      "success_count": 0,
+      "failure_count": 0,
+      "unconfirmed_count": 0,
+      "reduced_tokens": 0,
+      "reduced_cost_cny": 0
+    }
+  },
+  "future_constraints": {
+    "current_mode": "自动模式",
+    "saving_level": "均衡",
+    "save_state": "idle",
+    "suggestions": []
+  },
+  "settings": {
+    "saving_level": "均衡",
+    "rules": [
+      {
+        "key": "repeat-read",
+        "label": "减少重复读取",
+        "enabled": true
+      }
+    ],
+    "mode": "自动模式",
+    "orb_variant": "rate",
+    "injection_records": []
+  },
+  "pricing": {
+    "provider": "DeepSeek",
+    "model_profile": "deepseek-chat",
+    "currency": "CNY",
+    "pricing_version": "2026-07-19",
+    "source_url": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing/",
+    "cost_unavailable_reason": "当前没有可计费的 Token 数据"
+  }
+}

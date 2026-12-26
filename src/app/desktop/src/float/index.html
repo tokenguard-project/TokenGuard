@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>省资源球</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="client" data-current-route="live" data-panel-open="true">
+    <div class="orb-stage" aria-label="资源球">
+      <button class="resource-orb rate-orb is-active" type="button" data-orb-variant="rate" data-cleanup-state="idle" aria-busy="false" aria-label="一键清理当前冗余操作">
+        <span class="orb-total">
+          <span class="orb-ring-outer" aria-hidden="true"></span>
+          <span class="orb-ring-inner" aria-hidden="true"></span>
+          <span class="orb-core" aria-hidden="true">
+            <svg class="orb-bolt" width="13" height="22" viewBox="0 0 13 22" aria-hidden="true">
+              <path d="M8.9.6 .8 12.6h4.4l-.8 8.8 7.8-12H8.1Z" fill="#FFF"/>
+            </svg>
+            <svg class="orb-check" width="22" height="18" viewBox="0 0 31 25" aria-hidden="true">
+              <path d="m3.2 12.8 7.2 7.2L27.8 3.2" fill="none" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span class="orb-state-label"></span>
+          </span>
+          <svg class="orb-track" data-orb-track viewBox="0 0 96 96" aria-hidden="true">
+            <defs>
+              <linearGradient id="orb-track-gradient" x1="16" y1="16" x2="80" y2="80" gradientUnits="userSpaceOnUse">
+                <stop offset="0" stop-color="#B8AEFF"/>
+                <stop offset="1" stop-color="#FFFFFF"/>
+              </linearGradient>
+            </defs>
+            <circle class="orb-track-ring" data-orb-track-ring cx="48" cy="48" r="42"/>
+            <g class="orb-track-group" data-orb-track-group>
+              <circle class="orb-track-arc" data-orb-track-arc cx="48" cy="48" r="42"/>
+              <circle class="orb-track-dot orb-track-dot-primary" cx="87.94" cy="60.98" r="3"/>
+              <circle class="orb-track-dot orb-track-dot-secondary" cx="16.62" cy="28.40" r="2"/>
+            </g>
+            <circle class="orb-result-ring" cx="48" cy="48" r="42"/>
+          </svg>
+        </span>
+        <span class="rate-rail">
+          <span class="rate-metrics">
+            <span class="orb-total-value" data-orb-total>—</span>
+            <span class="rate-sep" aria-hidden="true"></span>
+            <span><b aria-hidden="true">↑</b><span data-orb-input-rate>—</span></span>
+            <span class="rate-sep" aria-hidden="true"></span>
+            <span><b aria-hidden="true">↓</b><span data-orb-output-rate>—</span></span>
+          </span>
+          <span class="orb-feedback" data-orb-feedback aria-live="polite"></span>
+        </span>
+      </button>
+    </div>
+
+    <section class="panel" aria-label="省资源球客户端">
+      <header class="panel-header">
+        <div class="brand"><span class="brand-mark" aria-hidden="true">省</span>省资源球</div>
+        <div class="header-actions"><button type="button" data-action="refresh" title="刷新数据" aria-label="刷新数据">⟳</button><button type="button" data-action="close" aria-label="收起">✕</button></div>
+      </header>
+
+      <nav class="top-navigation" aria-label="主要页面">
+        <button type="button" data-route="live" aria-current="page">总览</button>
+        <button type="button" data-route="details">详情</button>
+        <button type="button" data-route="execution">清理</button>
+        <button type="button" data-route="settings">设置</button>
+      </nav>
+
+      <div class="pages">
+        <section class="page is-active" data-route-page="live" aria-labelledby="live-title">
+          <div class="page-scroll">
+            <section class="cumulative-card" data-cumulative-cleanup hidden>
+              <div class="cume-head"><span class="cume-title">累计减少冗余 Token</span><button class="cume-more" type="button" data-action="cumulative-detail">查看明细 ›</button></div>
+              <strong class="cume-value"><span data-cumulative-cleanup-value></span><small>Token</small></strong>
+              <span class="cume-sub" data-cumulative-cleanup-sub hidden></span>
+              <svg class="cume-spark" width="96" height="42" viewBox="0 0 96 42" aria-hidden="true">
+                <path d="M2,38 18,30 32,33 48,20 64,24 80,9 94,4 94,42 2,42Z" fill="#C9BEF6" opacity=".18"/>
+                <polyline points="2,38 18,30 32,33 48,20 64,24 80,9 94,4" fill="none" stroke="#B7AAF3" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+            </section>
+            <section class="hero-card">
+              <div class="hero-col"><h1 class="eyebrow" id="live-title">实时 Token</h1><strong class="hero-value"><span data-live-total>暂不可用</span><small class="hero-unit" data-live-unit hidden>Token</small></strong></div>
+              <div class="hero-col hero-right"><span class="eyebrow">实时费用</span><strong class="hero-cost" data-live-cost>费用暂无法估算</strong></div>
+              <div class="token-grid" data-token-grid></div>
+            </section>
+            <section class="resource-strip" aria-label="资源状态">
+              <div class="resource-grid" data-resource-grid></div>
+            </section>
+            <section class="section action-section" aria-labelledby="action-title">
+              <div class="section-heading"><h2 id="action-title">清理冗余操作</h2><strong data-action-count>0 项</strong></div>
+              <div class="action-list" data-live-actions></div>
+            </section>
+          </div>
+          <footer class="sticky-action"><span data-selection-summary>未选择操作</span><button class="primary" type="button" data-action="save-token">一键省 Token</button></footer>
+        </section>
+
+        <section class="page" data-route-page="details" aria-labelledby="details-title" hidden>
+          <div class="page-scroll">
+            <div class="page-heading"><h1 id="details-title" data-route-title="details">详情</h1><span data-running-count>0 个会话</span></div>
+            <div class="session-list" data-detail-sessions></div>
+          </div>
+        </section>
+
+        <section class="page" data-route-page="execution" aria-labelledby="execution-title" hidden>
+          <div class="page-scroll cleanup-page-scroll">
+            <div class="page-heading"><h1 id="execution-title" data-route-title="execution">清理</h1></div>
+            <p class="execution-status" data-execution-state aria-live="polite">本次暂无清理操作</p>
+            <div class="cleanup-records" data-cleanup-records hidden></div>
+            <section class="cleanup-assist" aria-label="智能约束相关冗余" data-constraint-assist hidden></section>
+            <section class="cleanup-mode" aria-label="省资源力度" data-cleanup-mode data-mode-slider-host></section>
+            <div class="cleanup-summary" data-cleanup-summary></div>
+            <div class="cleanup-session-list" data-cleanup-sessions></div>
+            <button class="secondary cleanup-save" type="button" data-action="save-constraints">保存未来约束</button>
+          </div>
+        </section>
+
+        <section class="page" data-route-page="settings" aria-labelledby="settings-title" hidden>
+          <div class="page-scroll">
+            <section class="settings-shell" aria-labelledby="settings-title">
+              <div class="page-heading"><h1 id="settings-title" data-route-title="settings">设置</h1></div>
+              <div data-settings-list></div>
+              <div class="settings-mode-panel" data-settings-mode-panel hidden>
+                <div data-settings-mode-slider data-mode-slider-host></div>
+                <button class="secondary" type="button" data-action="save-settings-mode">保存省资源力度</button>
+              </div>
+            </section>
+          </div>
+        </section>
+      </div>
+      <div class="toast" role="status" aria-live="polite" data-toast hidden></div>
+    </section>
+
+    <nav class="context-navigation" role="menu" aria-label="页面导航" hidden>
+      <button type="button" role="menuitem" data-route="live">总览</button>
+      <button type="button" role="menuitem" data-route="details">详情</button>
+      <button type="button" role="menuitem" data-route="execution">清理</button>
+      <button type="button" role="menuitem" data-route="settings">设置</button>
+    </nav>
+
+    <dialog class="preview-dialog" data-preview-dialog>
+      <form method="dialog">
+        <header><div><span class="eyebrow">当前安全清除</span><h2>确认清理冗余操作</h2></div><button value="cancel" aria-label="关闭">×</button></header>
+        <div class="preview-list" data-preview-list></div>
+        <footer><button value="cancel" class="secondary">取消</button><button value="confirm" class="primary" data-action="confirm-execution">确认执行</button></footer>
+      </form>
+    </dialog>
+  </main>
+  <script src="live-consumption-view-model.js"></script>
+  <script src="recording-json-data-source.js"></script>
+  <script src="redundancy-view-model.js"></script>
+  <script src="compact-components.js"></script>
+  <script src="mode-slider.js"></script>
+  <script src="cleanup-view-model.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>

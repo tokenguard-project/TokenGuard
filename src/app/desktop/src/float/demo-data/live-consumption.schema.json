@@ -1,0 +1,317 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://token-reduce/local/live-consumption.schema.json",
+  "title": "省资源球客户端录制数据合同",
+  "type": "object",
+  "required": ["schema_version", "scenario", "source", "observed_at", "collection_metadata", "orb", "navigation", "live", "details", "execution_flow", "future_constraints", "settings", "pricing"],
+  "properties": {
+    "schema_version": { "const": 2 },
+    "scenario": { "type": "string", "enum": ["active", "recent", "empty", "unavailable", "unknown-cost", "long-list", "multiple-running", "execution"] },
+    "source": { "type": "string", "enum": ["recording_fixture", "backend"] },
+    "observed_at": { "type": "string", "format": "date-time" },
+    "collection_metadata": {
+      "type": "object",
+      "required": ["window_seconds"],
+      "properties": { "window_seconds": { "type": "number", "exclusiveMinimum": 0 } },
+      "additionalProperties": false
+    },
+    "orb": { "$ref": "#/definitions/orb" },
+    "navigation": { "$ref": "#/definitions/navigation" },
+    "live": { "$ref": "#/definitions/live" },
+    "details": { "$ref": "#/definitions/details" },
+    "execution_flow": { "$ref": "#/definitions/execution_flow" },
+    "future_constraints": { "$ref": "#/definitions/future_constraints" },
+    "settings": { "$ref": "#/definitions/settings" },
+    "pricing": { "$ref": "#/definitions/pricing" },
+    "flavor": { "type": "string", "enum": ["full", "marklong"] },
+    "constraint_assist_enabled": { "type": "boolean" },
+    "cleanup_records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["session_key", "session_display_title", "title", "category_label", "confirmed_at", "blocked_count"],
+        "properties": {
+          "session_key": { "type": "string", "minLength": 1 },
+          "session_display_title": { "type": "string" },
+          "title": { "type": "string", "minLength": 1 },
+          "category_label": { "type": "string", "minLength": 1 },
+          "confirmed_at": { "type": ["string", "null"] },
+          "blocked_count": { "type": "integer", "minimum": 0 }
+        },
+        "additionalProperties": false
+      }
+    }
+  },
+  "additionalProperties": false,
+  "definitions": {
+    "nullable_non_negative_number": { "oneOf": [{ "type": "number", "minimum": 0 }, { "type": "null" }] },
+    "nullable_non_negative_integer": { "oneOf": [{ "type": "integer", "minimum": 0 }, { "type": "null" }] },
+    "token_component": {
+      "type": "object",
+      "required": ["tokens", "cost_cny"],
+      "properties": {
+        "tokens": { "type": "integer", "minimum": 0 },
+        "cost_cny": { "$ref": "#/definitions/nullable_non_negative_number" }
+      },
+      "additionalProperties": false
+    },
+    "token_usage": {
+      "type": "object",
+      "required": ["total", "input", "output", "cache_hit_input", "cache_hit_output"],
+      "properties": {
+        "total": { "$ref": "#/definitions/token_component" },
+        "input": { "$ref": "#/definitions/token_component" },
+        "output": { "$ref": "#/definitions/token_component" },
+        "cache_hit_input": { "$ref": "#/definitions/token_component" },
+        "cache_hit_output": { "$ref": "#/definitions/token_component" }
+      },
+      "additionalProperties": false
+    },
+    "system_resources": {
+      "type": "object",
+      "required": ["cpu_percent", "memory_used_bytes", "memory_total_bytes", "disk_read_bytes_per_second", "disk_write_bytes_per_second", "observed_at"],
+      "properties": {
+        "cpu_percent": { "oneOf": [{ "type": "number", "minimum": 0, "maximum": 100 }, { "type": "null" }] },
+        "memory_used_bytes": { "$ref": "#/definitions/nullable_non_negative_integer" },
+        "memory_total_bytes": { "$ref": "#/definitions/nullable_non_negative_integer" },
+        "disk_read_bytes_per_second": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "disk_write_bytes_per_second": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "observed_at": { "type": "string", "format": "date-time" }
+      },
+      "additionalProperties": false
+    },
+    "orb": {
+      "type": "object",
+      "required": ["variant", "status", "total_tokens", "input_tokens_per_second", "output_tokens_per_second", "rate_window_seconds"],
+      "properties": {
+        "variant": { "type": "string", "enum": ["rate", "energy"] },
+        "status": { "type": "string", "enum": ["active", "recent", "idle", "unavailable", "executing", "success", "failed"] },
+        "total_tokens": { "$ref": "#/definitions/nullable_non_negative_integer" },
+        "input_tokens_per_second": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "output_tokens_per_second": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "rate_window_seconds": { "oneOf": [{ "type": "number", "exclusiveMinimum": 0 }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    },
+    "navigation_item": {
+      "type": "object",
+      "required": ["route", "label"],
+      "properties": {
+        "route": { "type": "string", "enum": ["live", "details", "execution", "settings"] },
+        "label": { "type": "string", "enum": ["实况", "明细", "执行", "设置"] }
+      },
+      "additionalProperties": false
+    },
+    "navigation": {
+      "type": "object",
+      "required": ["current_route", "items"],
+      "properties": {
+        "current_route": { "type": "string", "enum": ["live", "details", "execution", "settings"] },
+        "items": { "type": "array", "minItems": 4, "maxItems": 4, "items": { "$ref": "#/definitions/navigation_item" } }
+      },
+      "additionalProperties": false
+    },
+    "redundant_action": {
+      "type": "object",
+      "required": ["item_key", "session_key", "session_display_title", "title", "category_label", "occurred_at", "tokens", "cost_cny", "selectable", "selected"],
+      "properties": {
+        "item_key": { "type": "string", "minLength": 1 },
+        "session_key": { "type": "string", "minLength": 1 },
+        "session_source_kind": { "type": "string", "minLength": 1 },
+        "session_display_title": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "category_label": { "type": "string", "minLength": 1 },
+        "occurred_at": { "type": "string", "format": "date-time" },
+        "tokens": { "type": "integer", "minimum": 0 },
+        "cost_cny": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "policy_revision": { "oneOf": [{ "type": "string", "minLength": 1, "pattern": "\\S" }, { "type": "null" }] },
+        "selectable": { "type": "boolean" },
+        "selected": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "selection": {
+      "type": "object",
+      "required": ["selected_count", "selected_tokens", "selected_cost_cny", "cost_complete"],
+      "properties": {
+        "selected_count": { "type": "integer", "minimum": 0 },
+        "selected_tokens": { "type": "integer", "minimum": 0 },
+        "selected_cost_cny": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "cost_complete": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "cumulative_cleanup": {
+      "type": "object",
+      "required": ["confirmed_reduced_tokens", "confirmed_cleanup_count"],
+      "properties": {
+        "confirmed_reduced_tokens": { "type": "integer", "minimum": 0 },
+        "confirmed_cleanup_count": { "type": "integer", "minimum": 0 },
+        "estimated_saved_cny": { "$ref": "#/definitions/nullable_non_negative_number" }
+      },
+      "additionalProperties": false
+    },
+    "live": {
+      "type": "object",
+      "required": ["state", "cumulative_cleanup", "token_usage", "system_resources", "redundant_actions", "selection"],
+      "properties": {
+        "state": { "type": "string", "enum": ["active", "recent", "empty", "unavailable"] },
+        "cumulative_cleanup": { "oneOf": [{ "$ref": "#/definitions/cumulative_cleanup" }, { "type": "null" }] },
+        "token_usage": { "oneOf": [{ "$ref": "#/definitions/token_usage" }, { "type": "null" }] },
+        "system_resources": { "oneOf": [{ "$ref": "#/definitions/system_resources" }, { "type": "null" }] },
+        "redundant_actions": { "type": "array", "items": { "$ref": "#/definitions/redundant_action" } },
+        "selection": { "$ref": "#/definitions/selection" }
+      },
+      "additionalProperties": false
+    },
+    "running_session": {
+      "type": "object",
+      "required": ["session_key", "display_title", "source_label", "status", "started_at", "observed_at", "ended_at", "token_usage", "system_resources", "redundant_actions"],
+      "properties": {
+        "session_key": { "type": "string", "minLength": 1 },
+        "display_title": { "type": "string", "minLength": 1 },
+        "source_label": { "type": "string", "minLength": 1 },
+        "status": { "const": "running" },
+        "started_at": { "type": "string", "format": "date-time" },
+        "observed_at": { "type": "string", "format": "date-time" },
+        "ended_at": { "type": "null" },
+        "token_usage": { "$ref": "#/definitions/token_usage" },
+        "system_resources": { "$ref": "#/definitions/system_resources" },
+        "redundant_actions": { "type": "array", "items": { "$ref": "#/definitions/redundant_action" } },
+        "constraint_delivery": { "$ref": "#/definitions/constraint_delivery" }
+      },
+      "additionalProperties": false
+    },
+    "constraint_delivery": {
+      "type": "object",
+      "required": ["host_kind", "delivery_state", "scope", "removable", "message"],
+      "properties": {
+        "host_kind": { "oneOf": [{ "type": "string", "enum": ["claude"] }, { "type": "null" }] },
+        "delivery_state": { "type": "string", "enum": ["prepared", "launched", "observe", "injected_soft", "advisory", "shadow", "pending_restart", "enforced", "unsupported", "failed", "removed"] },
+        "scope": { "oneOf": [{ "type": "string", "enum": ["cwd"] }, { "type": "null" }] },
+        "removable": { "type": "boolean" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": { "properties": { "delivery_state": { "enum": ["shadow", "pending_restart", "removed"] } } },
+          "then": { "properties": { "removable": { "const": false } } }
+        },
+        {
+          "if": { "properties": { "delivery_state": { "const": "enforced" } } },
+          "then": { "properties": { "removable": { "const": true } } }
+        },
+        {
+          "if": { "properties": { "delivery_state": { "const": "shadow" } } },
+          "then": {
+            "properties": {
+              "message": {
+                "enum": [
+                  "约束处于影子模式，未强制执行。",
+                  "未强制执行",
+                  "Constraint delivery is in shadow mode; not enforced.",
+                  "not enforced",
+                  "已进入 Hook 影子验证，尚未拦截工具调用"
+                ]
+              }
+            }
+          }
+        }
+      ]
+    },
+    "details": {
+      "type": "object",
+      "required": ["running_sessions"],
+      "properties": { "running_sessions": { "type": "array", "items": { "$ref": "#/definitions/running_session" } } },
+      "additionalProperties": false
+    },
+    "execution_item": {
+      "type": "object",
+      "required": ["item_key", "title", "status", "reduced_tokens", "reduced_cost_cny", "message"],
+      "properties": {
+        "item_key": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "status": { "type": "string", "enum": ["waiting", "running", "succeeded", "failed", "unconfirmed"] },
+        "reduced_tokens": { "$ref": "#/definitions/nullable_non_negative_integer" },
+        "reduced_cost_cny": { "$ref": "#/definitions/nullable_non_negative_number" },
+        "message": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "execution_result": {
+      "type": "object",
+      "required": ["status", "success_count", "failure_count", "unconfirmed_count", "reduced_tokens", "reduced_cost_cny"],
+      "properties": {
+        "status": { "type": "string", "enum": ["idle", "running", "success", "partial_success", "failed"] },
+        "success_count": { "type": "integer", "minimum": 0 },
+        "failure_count": { "type": "integer", "minimum": 0 },
+        "unconfirmed_count": { "type": "integer", "minimum": 0 },
+        "reduced_tokens": { "$ref": "#/definitions/nullable_non_negative_integer" },
+        "reduced_cost_cny": { "$ref": "#/definitions/nullable_non_negative_number" }
+      },
+      "additionalProperties": false
+    },
+    "execution_flow": {
+      "type": "object",
+      "required": ["state", "items", "result"],
+      "properties": {
+        "state": { "type": "string", "enum": ["idle", "preview", "running", "completed"] },
+        "items": { "type": "array", "items": { "$ref": "#/definitions/execution_item" } },
+        "result": { "$ref": "#/definitions/execution_result" }
+      },
+      "additionalProperties": false
+    },
+    "constraint_suggestion": {
+      "type": "object",
+      "required": ["constraint_key", "title", "description", "triggered_by_item_keys", "category_labels", "selected", "available"],
+      "properties": {
+        "constraint_key": { "type": "string", "minLength": 1 },
+        "title": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "triggered_by_item_keys": { "type": "array", "minItems": 1, "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "category_labels": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "selected": { "type": "boolean" },
+        "available": { "type": "boolean" }
+      },
+      "additionalProperties": false
+    },
+    "future_constraints": {
+      "type": "object",
+      "required": ["current_mode", "saving_level", "save_state", "suggestions"],
+      "properties": {
+        "current_mode": { "type": "string", "enum": ["自动模式", "仅提醒", "手动确认"] },
+        "saving_level": { "type": "string", "enum": ["温和", "均衡", "积极"] },
+        "save_state": { "type": "string", "enum": ["idle", "saving", "saved", "failed"] },
+        "suggestions": { "type": "array", "items": { "$ref": "#/definitions/constraint_suggestion" } }
+      },
+      "additionalProperties": false
+    },
+    "settings": {
+      "type": "object",
+      "required": ["saving_level", "rules", "mode", "orb_variant", "injection_records"],
+      "properties": {
+        "saving_level": { "type": "string", "enum": ["温和", "均衡", "积极"] },
+        "intervention_level": { "type": "string", "enum": ["L1", "L2", "L3", "L4", "L5"] },
+        "rules": { "type": "array", "items": { "type": "object", "required": ["key", "label", "enabled"], "properties": { "key": { "type": "string", "minLength": 1 }, "label": { "type": "string", "minLength": 1 }, "enabled": { "type": "boolean" } }, "additionalProperties": false } },
+        "mode": { "type": "string", "enum": ["自动模式", "仅提醒", "手动确认"] },
+        "orb_variant": { "type": "string", "enum": ["rate", "energy"] },
+        "injection_records": { "type": "array", "items": { "type": "object", "required": ["timestamp", "title", "result"], "properties": { "timestamp": { "type": "string", "format": "date-time" }, "title": { "type": "string", "minLength": 1 }, "result": { "type": "string", "minLength": 1 } }, "additionalProperties": false } }
+      },
+      "additionalProperties": false
+    },
+    "pricing": {
+      "type": "object",
+      "required": ["provider", "model_profile", "currency", "pricing_version", "source_url", "cost_unavailable_reason"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model_profile": { "type": "string", "minLength": 1 },
+        "currency": { "const": "CNY" },
+        "pricing_version": { "type": "string", "minLength": 1 },
+        "source_url": { "type": "string", "format": "uri" },
+        "cost_unavailable_reason": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+      },
+      "additionalProperties": false
+    }
+  }
+}

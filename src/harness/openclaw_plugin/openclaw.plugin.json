@@ -1,0 +1,29 @@
+{
+  "id": "tokenreduce-correlation",
+  "name": "TokenReduce Correlation",
+  "description": "TokenReduce action correlation, tool gate and context for OpenClaw.",
+  "activation": { "onStartup": true },
+  "contracts": { "tools": ["supervised_execute"] },
+  "toolMetadata": { "supervised_execute": { "optional": true } },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "bridgeUrl": { "type": "string" },
+      "token": { "type": "string" },
+      "timeoutMs": { "type": "number" },
+      "hostVersion": { "type": "string" },
+      "supervised": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["python", "backendRoot", "dbUrl", "bashPath"],
+        "properties": {
+          "python": { "type": "string" },
+          "backendRoot": { "type": "string" },
+          "dbUrl": { "type": "string" },
+          "bashPath": { "type": "string" }
+        }
+      }
+    }
+  }
+}

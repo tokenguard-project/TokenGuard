@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=TokReduce
+Comment=AI Token Monitoring & Optimization
+Exec=tokreduce
+Icon=tokreduce
+Terminal=false
+Type=Application
+Categories=Development;Utility;
+StartupWMClass=tokreduce

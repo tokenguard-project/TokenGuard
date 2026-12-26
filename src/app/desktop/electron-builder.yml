@@ -1,0 +1,70 @@
+appId: com.tokreduce.desktop
+productName: TokReduce
+copyright: Copyright 2026
+asar: true
+
+directories:
+  output: ../dist-package
+  buildResources: assets
+
+files:
+  - dist/**/*
+  - "!dist/preload.js"
+  - "!dist/**/*.map"
+  - src/float/**/*
+  - "!src/float/**/*.map"
+  - "!src/float/demo-data/**"
+  - "!../frontend/**"
+  - package.json
+
+extraResources:
+  - from: assets/tray-icon.png
+    to: tray-icon.png
+  - from: ../backend/dist/backend.dist
+    to: backend
+    filter:
+      - "**/*"
+  - from: ../backend/dist/marklong-bridge-riscv64
+    to: marklong-plugin
+    filter:
+      - plugin.yaml
+      - __init__*.so
+  - from: ../../../otel
+    to: otel
+    filter:
+      - otelcol-contrib*
+      - otelcol.yaml
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: assets/icon.png
+
+mac:
+  target:
+    - target: dmg
+      arch:
+        - x64
+        - arm64
+  icon: assets/icon.png
+  category: public.app-category.developer-tools
+
+linux:
+  target:
+    - target: AppImage
+      arch:
+        - x64
+    - target: deb
+      arch:
+        - x64
+  icon: assets/icon.png
+  category: Development
+
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: TokReduce

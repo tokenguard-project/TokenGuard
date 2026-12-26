@@ -1,0 +1,47 @@
+# TokenReduce enterprise trace receiver.
+#
+# Install to /etc/systemd/system/tokenreduce-trace-receiver.service.
+# The service listens on loopback only; TLS and the public port belong to the
+# nginx server block in front of it.
+
+[Unit]
+Description=TokenReduce enterprise trace receiver
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=exec
+User=tokenreduce
+Group=tokenreduce
+WorkingDirectory=/opt/tokenreduce-trace
+
+# The interpreter is pinned rather than resolved from PATH: the receiver needs
+# Python 3.11 or newer, and the distribution python3 on the target is older.
+Environment=PYTHONPATH=/opt/tokenreduce-trace:/opt/tokenreduce-trace/deps
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=TOKENREDUCE_TRACE_ROOT=/srv/tokenreduce-traces
+Environment=TOKENREDUCE_TRACE_REGISTRY=/etc/tokenreduce-traces/devices.json
+
+# --proxy-headers is required, not cosmetic: without it every request looks like
+# plain HTTP from 127.0.0.1, which makes /v1/device-enroll reject enrollment as
+# untrusted transport and stamps the proxy address into archived file names
+# instead of the real client address.
+ExecStart=/opt/miniconda3/bin/python3.13 -m uvicorn src.app.cloud.trace_receiver_app:app --host 127.0.0.1 --port 9443 --proxy-headers --forwarded-allow-ips 127.0.0.1
+
+Restart=on-failure
+RestartSec=5
+
+StandardOutput=append:/var/log/tokenreduce-trace/receiver.log
+StandardError=append:/var/log/tokenreduce-trace/receiver.log
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+# The archive and the log directory are written continuously; the registry is
+# written whenever a device enrolls.
+ReadWritePaths=/srv/tokenreduce-traces /var/log/tokenreduce-trace /etc/tokenreduce-traces
+
+[Install]
+WantedBy=multi-user.target

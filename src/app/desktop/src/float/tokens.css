@@ -1,0 +1,70 @@
+@font-face{font-family:"Noto Sans SC";src:url("../assets/fonts/NotoSansSC-Variable.woff2") format("woff2-variations");font-style:normal;font-weight:100 900;font-display:swap}
+:root{
+  --color-brand:#6C5CE7;
+  --color-brand-strong:#5A49D6;
+  --color-brand-weak:#8E80F2;
+  --color-brand-soft:#F3F1FF;
+  --color-brand-soft-2:#ECE7FF;
+  --color-canvas:#F5F6FA;
+  --color-surface:#FFFFFF;
+  /* 设计稿正文为 #1F2329；透明窗口因 .panel 圆角背景盒被 Chromium 判为"文字下方非不透明"而整层关闭
+     ClearType，笔画核心亮度由 61.99 劣化到 73.30。此处加深墨色把核心亮度补回 59.66，使观感与设计稿
+     一致（plan15 §九·R3）。改回 #1F2329 会让正文重新发淡。 */
+  --color-text-primary:#0C1015;
+  --color-text-secondary:#646B78;
+  --color-text-faint:#8A93A2;
+  --color-border:#E6E8EF;
+  --color-border-soft:#EEF0F6;
+  --color-success:#10B981;
+  --color-success-strong:#047857;
+  --color-warning:#D97706;
+  --color-danger:#C9364F;
+  --color-focus:rgba(108,92,231,.28);
+  --shadow-card:0 1px 2px rgba(31,35,41,.05);
+  --shadow-window:0 18px 44px rgba(76,60,175,.16),0 4px 12px rgba(76,60,175,.07);
+  /* 字体栈：Noto Sans SC 优先（已在本文件 @font-face 内置），Windows 原生字体作为回退 */
+  --font-family:"Noto Sans SC","Microsoft YaHei UI","Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+
+  /* 圆角层级（v5 board 绝对值：窗口20/卡16/按钮14/行内卡12，source: client-purple-polish-v5-board.html） */
+  --r-window:20px;
+  --r-dialog:16px;
+  --r-block:16px;
+  --r-inner:12px;
+  --r-item:6px;
+  --r-btn:14px;
+  --r-pill:999px;
+
+  /* 字号 / 行高（v5：面板放大后小幅提升；基线 source: compact-design-tokens.md §5） */
+  --fs-product:15px; --lh-product:20px;
+  --fs-nav:13.5px; --lh-nav:20px;
+  --fs-title:14px; --lh-title:20px;
+  --fs-body:13px; --lh-body:20px;
+  --fs-caption:11px; --lh-caption:16px;
+  --fs-row-token:12px; --lh-row-token:18px;
+  --fs-hero:27px; --lh-hero:31px;
+  --fs-cume:36px; --lh-cume:36px;
+  --fs-dialog-title:16px; --lh-dialog-title:22px;
+  --fs-btn:12px; --lh-btn:18px;
+
+  /* 间距 / 密度（v5：更通透） */
+  --sp-page-x:16px;
+  --sp-block-gap:12px;
+  --sp-block-inner-sm:6px;
+  --sp-block-inner-lg:8px;
+  --item-indent:12px;
+
+  /* 行高区间（用于组件与测试断言） */
+  --row-h-item-min:38px; --row-h-item-max:44px;
+  --row-h-action-min:42px; --row-h-action-max:48px;
+  --row-h-settings-min:42px; --row-h-settings-max:44px;
+  --row-h-log-min:34px; --row-h-log-max:40px;
+
+  /* 点击区与控件尺寸 */
+  --hit-icon-btn-min:32px;
+  --size-checkbox:16px;
+
+  /* 滚动条（v5：主题化浅紫，替换灰色） */
+  --scrollbar-w:7px;
+  --scrollbar-thumb:#C6BDF2;
+  --scrollbar-thumb-hover:#A99AEC;
+}

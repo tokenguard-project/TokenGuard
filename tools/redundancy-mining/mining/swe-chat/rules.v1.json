@@ -1,0 +1,267 @@
+{
+  "rules": [
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "prompt_pushback"
+      ],
+      "literals": [
+        "correction"
+      ],
+      "match": "pushback_literal",
+      "rule_id": "R1.correction",
+      "signal_origin": "dataset_llm_annotation"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "prompt_pushback"
+      ],
+      "literals": [
+        "failure_report"
+      ],
+      "match": "pushback_literal",
+      "rule_id": "R1.failure_report",
+      "signal_origin": "dataset_llm_annotation"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "prompt_pushback"
+      ],
+      "literals": [
+        "rejection"
+      ],
+      "match": "pushback_literal",
+      "rule_id": "R1.rejection",
+      "signal_origin": "dataset_llm_annotation"
+    },
+    {
+      "enabled_by_default": true,
+      "excluded_literals": [
+        "non_pushback"
+      ],
+      "fields": [
+        "prompt_pushback"
+      ],
+      "literals": [
+        "correction",
+        "rejection",
+        "failure_report"
+      ],
+      "match": "pushback_unknown_nonempty",
+      "rule_id": "R1.unknown_nonempty",
+      "signal_origin": "dataset_llm_annotation"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "match": "user_text_patterns",
+      "patterns": [
+        "redundant",
+        "unnecessary",
+        "no need",
+        "not needed",
+        "revert",
+        "undo",
+        "roll back",
+        "撤销",
+        "redo",
+        "start over",
+        "do it again",
+        "still not",
+        "still broken",
+        "still failing",
+        "does not work",
+        "doesn't work",
+        "not working",
+        "not what i",
+        "that is not what",
+        "i said",
+        "you already",
+        "you keep",
+        "wrong approach",
+        "不对",
+        "错了",
+        "stop doing",
+        "don't do that",
+        "停止",
+        "too slow",
+        "took too long",
+        "let me do",
+        "i'll do it",
+        "forget it",
+        "冗余",
+        "多余",
+        "不需要",
+        "已经",
+        "重复",
+        "やり直",
+        "変更して",
+        "不要",
+        "다시 해",
+        "변경해",
+        "改成",
+        "重新",
+        "换成",
+        "不用"
+      ],
+      "rule_id": "R2.user_prompt_text",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "literals": [
+        "[Request interrupted by user]"
+      ],
+      "match": "content_literal",
+      "rule_id": "R3.interrupt_user",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "literals": [
+        "[Request interrupted by user for tool use]"
+      ],
+      "match": "content_literal",
+      "rule_id": "R3.interrupt_user_for_tool_use",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "queue_op_subtype"
+      ],
+      "literals": [
+        "user_prompt_discarded"
+      ],
+      "match": "queue_literal",
+      "rule_id": "R3.queue_user_prompt_discarded",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "match": "assistant_text_patterns",
+      "patterns": [
+        "try again",
+        "try a different",
+        "let me re-read",
+        "already read",
+        "doesn't work",
+        "didn't work",
+        "still failing",
+        "that's wrong",
+        "that was wrong",
+        "i was wrong",
+        "unnecessary",
+        "not needed",
+        "no need to",
+        "i already",
+        "already did",
+        "wait, i",
+        "redo",
+        "let me redo",
+        "revert",
+        "oops",
+        "my mistake",
+        "let me correct",
+        "i need to revise",
+        "i shouldn't have"
+      ],
+      "rule_id": "R4.self_correction",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "command"
+      ],
+      "literals": [
+        "adjacent normalized command"
+      ],
+      "match": "repeated_normalized_command",
+      "rule_id": "R5.repeated_normalized_command",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "command"
+      ],
+      "match": "command_patterns",
+      "patterns": [
+        "git revert",
+        "revert",
+        "rollback",
+        "git reset --hard",
+        "git checkout --"
+      ],
+      "rule_id": "R5.rollback_command",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "content"
+      ],
+      "match": "tool_result_error",
+      "patterns": [
+        "<tool_use_error>",
+        "command not found",
+        "no such file or directory",
+        "traceback (most recent call last)",
+        "permission denied"
+      ],
+      "rule_id": "R5.tool_error",
+      "signal_origin": "independent_script"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "file_path"
+      ],
+      "literals": [
+        "human_only"
+      ],
+      "match": "artifact_file_path",
+      "rule_id": "R6.agent_change_overwritten",
+      "signal_origin": "artifact"
+    },
+    {
+      "enabled_by_default": true,
+      "fields": [
+        "file_path"
+      ],
+      "literals": [
+        "absent_from_file_attribution"
+      ],
+      "match": "artifact_file_path",
+      "rule_id": "R6.agent_change_uncommitted",
+      "signal_origin": "artifact"
+    },
+    {
+      "enabled_by_default": false,
+      "fields": [
+        "cross_session"
+      ],
+      "literals": [
+        "cross_session_evidence"
+      ],
+      "match": "disabled",
+      "rule_id": "R7.cross_session_evidence",
+      "signal_origin": "cross_session"
+    }
+  ],
+  "schema_version": "rules-v1"
+}

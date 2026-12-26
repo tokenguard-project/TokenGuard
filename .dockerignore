@@ -1,0 +1,41 @@
+# Git
+.git/
+.gitattributes
+.gitignore
+.gitmodules
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Node
+node_modules/
+.cache/
+.next/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+*.egg-info/
+
+# Build artifacts
+dist/
+dist-package/
+src/app/desktop/dist/
+
+# Runtime logs
+**/telemetry.json
+
+# Not needed in runtime image (docs/utils/dev-agents)
+docs/
+utils/
+src/agents/
+*.md
+
+# Tests
+**/__tests__/
+**/tests/

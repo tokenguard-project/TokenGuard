@@ -1,0 +1,23 @@
+{
+  "name": "openclaw-tokenreduce-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TokenReduce typed plugin for OpenClaw: authenticated action correlation (phase 8A).",
+  "license": "UNLICENSED",
+  "type": "module",
+  "engines": {
+    "node": ">=24.16.0"
+  },
+  "compatibility": {
+    "openclaw": ">=2026.9.2 <2027"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "openclaw": {
+    "extensions": ["./src/index.ts"]
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.30.1"
+  }
+}

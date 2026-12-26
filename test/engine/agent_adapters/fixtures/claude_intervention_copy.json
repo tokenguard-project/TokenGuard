@@ -1,0 +1,1501 @@
+{
+ "schema": "claude-intervention-copy-v1",
+ "exported_from_commit": "2f80288ce3639d88798e12a69d3c8a696d5fac13",
+ "source_sha256": {
+  "src/engine/agent_adapters/deny_text.py": "3456550bbc908d69429ca0d4a141bc127bbe7c872fca7fd8cb0cfd8b59bec614",
+  "src/engine/agent_adapters/intervention_planner.py": "8925b965b2805433df3f1d119b45d6d7d3de9f39c27f1e372eef33c16c634ff7",
+  "src/engine/agent_adapters/claude.py": "b3349c6195568067c9112922565634d7e2d40f71c1050145bb4bed93d5fc6e71",
+  "src/harness/hooks/pattern_hook.py": "d08c42ad0578296ed254c3c8549857ee1a09cdf26dd092c8bbe142cca2868dd2",
+  "src/harness/hooks/cli.py": "2f6081891c4990d553c935f40d519a0108960a04933640bcaf468617de192a62",
+  "src/harness/hooks/context_emitter.py": "5bedd8af0b09e76d1b62ea9724f91c746860014961d52c616730c017691000f1",
+  "src/harness/profile/session_profile.py": "376e8c3a7c7b380cd0e9546e42bfa531092aba619f05fbd761d46a97f9a310f7",
+  "src/harness/injection/renderer.py": "9d7de3b1c3f3abeb90c93965ac597b41aac6b7380e021d2dfee63af1de2e76df",
+  "src/harness/mcp/supervised_server.py": "85ab531a640aa256bc47b03d1470f6a2d67486c161ea688281b4a76886a33e4f"
+ },
+ "cases": [
+  {
+   "case": "deny_text/repeat_read/command/noref",
+   "text": "`python app.py --check mirror` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/command/toolu-1",
+   "text": "`python app.py --check mirror` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/long/noref",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/long/toolu-1",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/blank/noref",
+   "text": "`刚才那条动作` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/blank/toolu-1",
+   "text": "`刚才那条动作` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/none/noref",
+   "text": "`刚才那条动作` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_read/none/toolu-1",
+   "text": "`刚才那条动作` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/command/noref",
+   "text": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/command/toolu-1",
+   "text": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续（结果见 toolu-1）。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/long/noref",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/long/toolu-1",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续（结果见 toolu-1）。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/blank/noref",
+   "text": "`刚才那条动作` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/blank/toolu-1",
+   "text": "`刚才那条动作` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续（结果见 toolu-1）。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/none/noref",
+   "text": "`刚才那条动作` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+  },
+  {
+   "case": "deny_text/repeat_rerun/none/toolu-1",
+   "text": "`刚才那条动作` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续（结果见 toolu-1）。"
+  },
+  {
+   "case": "deny_text/first_touch/command/noref",
+   "text": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/command/toolu-1",
+   "text": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/long/noref",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/long/toolu-1",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/blank/noref",
+   "text": "`刚才那条动作` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/blank/toolu-1",
+   "text": "`刚才那条动作` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/none/noref",
+   "text": "`刚才那条动作` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/first_touch/none/toolu-1",
+   "text": "`刚才那条动作` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/command/noref",
+   "text": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/command/toolu-1",
+   "text": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/long/noref",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/long/toolu-1",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/blank/noref",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/blank/toolu-1",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/none/noref",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_cancel/none/toolu-1",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/command/noref",
+   "text": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/command/toolu-1",
+   "text": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/long/noref",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/long/toolu-1",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/blank/noref",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/blank/toolu-1",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/none/noref",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "deny_text/confirmed_kill/none/toolu-1",
+   "text": "`刚才那条动作` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "plan/irrelevant_read/command",
+   "text": "`python app.py --check mirror` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "plan/irrelevant_read/long",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+  },
+  {
+   "case": "plan/idle_loop/command",
+   "text": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+  },
+  {
+   "case": "plan/idle_loop/long",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+  },
+  {
+   "case": "plan/goal_inflation/command",
+   "text": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "plan/goal_inflation/long",
+   "text": "`echo xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx……xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx && echo done` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+  },
+  {
+   "case": "plan/confirmed_cancel",
+   "text": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "plan/confirmed_kill",
+   "text": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L1",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L1/ceiling-annotate",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L2",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L2/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L3",
+   "decision": "ask",
+   "reason": "L3 pause: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "ask",
+     "permissionDecisionReason": "L3 pause: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L3/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L3 advisory (ceiling=annotate): 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L4",
+   "decision": "deny",
+   "reason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。",
+   "reason_path": "irrelevant_read",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L4/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L4 advisory (ceiling=annotate): 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L5",
+   "decision": "deny",
+   "reason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。",
+   "reason_path": "irrelevant_read",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/irrelevant_read/L5/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L5 advisory (ceiling=annotate): 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L1",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/idle_loop/L1/ceiling-annotate",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/idle_loop/L2",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L2/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L3",
+   "decision": "ask",
+   "reason": "L3 pause: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "ask",
+     "permissionDecisionReason": "L3 pause: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L3/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L3 advisory (ceiling=annotate): 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L4",
+   "decision": "deny",
+   "reason": "`identity-abc` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。",
+   "reason_path": "idle_loop",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`identity-abc` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L4/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L4 advisory (ceiling=annotate): 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L5",
+   "decision": "deny",
+   "reason": "`identity-abc` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。",
+   "reason_path": "idle_loop",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`identity-abc` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L5/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L5 advisory (ceiling=annotate): 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L1",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L1/ceiling-annotate",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L2",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L2/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L3",
+   "decision": "ask",
+   "reason": "L3 pause: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "ask",
+     "permissionDecisionReason": "L3 pause: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L3/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L3 advisory (ceiling=annotate): 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L4",
+   "decision": "deny",
+   "reason": "`identity-abc` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。",
+   "reason_path": "goal_inflation",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`identity-abc` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L4/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L4 advisory (ceiling=annotate): 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L5",
+   "decision": "deny",
+   "reason": "`identity-abc` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。",
+   "reason_path": "goal_inflation",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`identity-abc` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/goal_inflation/L5/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L5 advisory (ceiling=annotate): 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L1/confirmed-cancel",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/idle_loop/L2/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L3/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L4/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L5/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L1/confirmed-kill",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/legacy/idle_loop/L2/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L3/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L4/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/legacy/idle_loop/L5/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L1",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L1/ceiling-annotate",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L2",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L2/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L3",
+   "decision": "ask",
+   "reason": "L3 pause: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "ask",
+     "permissionDecisionReason": "L3 pause: 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L3/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L3 advisory (ceiling=annotate): 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L4",
+   "decision": "deny",
+   "reason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。",
+   "reason_path": "irrelevant_read",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L4/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L4 advisory (ceiling=annotate): 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L5",
+   "decision": "deny",
+   "reason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。",
+   "reason_path": "irrelevant_read",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/irrelevant_read/L5/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L5 advisory (ceiling=annotate): 'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session.",
+   "reason_path": "irrelevant_read",
+   "annotations": [
+    "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'src/app.py' was already read this session with no intervening write, and a repeat read of this target is on record under the 'irrelevant_read' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L1",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/idle_loop/L1/ceiling-annotate",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/idle_loop/L2",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L2/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L3",
+   "decision": "ask",
+   "reason": "L3 pause: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "ask",
+     "permissionDecisionReason": "L3 pause: 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L3/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L3 advisory (ceiling=annotate): 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L4",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。",
+   "reason_path": "idle_loop",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L4/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L4 advisory (ceiling=annotate): 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L5",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。",
+   "reason_path": "idle_loop",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L5/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L5 advisory (ceiling=annotate): 'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session.",
+   "reason_path": "idle_loop",
+   "annotations": [
+    "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'Bash:identity-abc' already completed once this session, and an identical rerun is on record under the 'idle_loop' category for this session."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L1",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/goal_inflation/L1/ceiling-annotate",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/goal_inflation/L2",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L2/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L2 advisory: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L3",
+   "decision": "ask",
+   "reason": "L3 pause: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "ask",
+     "permissionDecisionReason": "L3 pause: 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L3/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L3 advisory (ceiling=annotate): 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L4",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。",
+   "reason_path": "goal_inflation",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L4/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L4 advisory (ceiling=annotate): 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L5",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。",
+   "reason_path": "goal_inflation",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 已被判定为与当前任务无关，本次不执行。这是省耗 harness 的有意拒绝，不是工具故障，不要重试。请回到原计划的下一步。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/goal_inflation/L5/ceiling-annotate",
+   "decision": "annotate",
+   "reason": "L5 advisory (ceiling=annotate): 'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary.",
+   "reason_path": "goal_inflation",
+   "annotations": [
+    "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+   ],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "additionalContext": "'identity-abc' matches a target this session's own history already confirmed redundant under the 'goal_inflation' category -- no repeat required, the action itself was judged unnecessary."
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L1/confirmed-cancel",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/idle_loop/L2/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L3/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L4/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L5/confirmed-cancel",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_cancel",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L1/confirmed-kill",
+   "decision": "allow",
+   "reason": "L1 observe-only.",
+   "reason_path": "none",
+   "annotations": [],
+   "claude": {}
+  },
+  {
+   "case": "hook/modern/idle_loop/L2/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L3/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L4/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "hook/modern/idle_loop/L5/confirmed-kill",
+   "decision": "deny",
+   "reason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。",
+   "reason_path": "confirmed_kill",
+   "annotations": [],
+   "claude": {
+    "hookSpecificOutput": {
+     "hookEventName": "PreToolUse",
+     "permissionDecision": "deny",
+     "permissionDecisionReason": "`python app.py --check mirror` 刚刚在本会话中执行过并被终止。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。"
+    }
+   }
+  },
+  {
+   "case": "balance/batch2/named",
+   "text": "The command `python app.py --check mirror` already ran in this session and succeeded; reuse its result (replacement toolu-1). Blocked as redundant by the token-saver harness. This is an intentional, expected denial - NOT a tool or environment failure, so do not troubleshoot it and do not retry this call. The prior result is still valid and reusable; continue with the next step of your original plan."
+  },
+  {
+   "case": "balance/batch2/anonymous",
+   "text": "This exact action already ran in this session and succeeded; reuse that result. Blocked as redundant by the token-saver harness. This is an intentional, expected denial - NOT a tool or environment failure, so do not troubleshoot it and do not retry this call. The prior result is still valid and reusable; continue with the next step of your original plan."
+  },
+  {
+   "case": "balance/rule1/ref",
+   "text": "This exact action already ran in this session; reuse its result (replacement toolu-1). Blocked as redundant by the token-saver harness. This is an intentional, expected denial - NOT a tool or environment failure, so do not troubleshoot it and do not retry this call. The prior result is still valid and reusable; continue with the next step of your original plan."
+  },
+  {
+   "case": "balance/rule1/noref",
+   "text": "This exact action already ran in this session; reuse that result. Blocked as redundant by the token-saver harness. This is an intentional, expected denial - NOT a tool or environment failure, so do not troubleshoot it and do not retry this call. The prior result is still valid and reusable; continue with the next step of your original plan."
+  },
+  {
+   "case": "context/modern/first",
+   "output": {
+    "hookSpecificOutput": {
+     "hookEventName": "UserPromptSubmit",
+     "additionalContext": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。\n`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+    }
+   }
+  },
+  {
+   "case": "context/modern/throttled",
+   "output": {}
+  },
+  {
+   "case": "context/modern/changed-text",
+   "output": {
+    "hookSpecificOutput": {
+     "hookEventName": "UserPromptSubmit",
+     "additionalContext": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。"
+    }
+   }
+  },
+  {
+   "case": "context/modern/truncated",
+   "output": {
+    "hookSpecificOutput": {
+     "hookEventName": "UserPromptSubmit",
+     "additionalContext": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不\n[truncated]"
+    }
+   }
+  },
+  {
+   "case": "context/legacy/full",
+   "output": {
+    "hookSpecificOutput": {
+     "hookEventName": "UserPromptSubmit",
+     "additionalContext": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继续。\n`src/app.py` 本会话已读取过且此后没有被写入，重复读取不会得到新的信息。这是省耗 harness 的有意拒绝，不是文件或工具故障，不要排查、不要重试。请直接使用已读到的内容继续。"
+    }
+   }
+  },
+  {
+   "case": "context/legacy/full/throttled",
+   "output": {}
+  },
+  {
+   "case": "context/legacy/max200",
+   "output": {
+    "hookSpecificOutput": {
+     "hookEventName": "UserPromptSubmit",
+     "additionalContext": "`python app.py --check mirror` 本会话已执行过并成功，再执行一次不会得到新的信息。这是省耗 harness 的有意拒绝，不是命令本身的问题，不要排查、不要重试。请复用那次的结果继\n[truncated -- full text at <context-file>]"
+    }
+   }
+  },
+  {
+   "case": "profile/template_warning_lines",
+   "lines": [
+    "src/app.py 本 session 已经读取过，且期间未发生写入；请直接复用已读取的结果，不要再次读取。",
+    "python app.py --check mirror 本 session 已经执行过一次；请确认是否已获得新信息，不要在没有新信息的情况下重复执行。",
+    "make release 是本 session 历史上被判定为超出交付所需的操作；除非确有必要，请不要执行。",
+    "llm_request:1 与此前一轮完全重复、没有带来新信息；请不要再沿同一条思路推进，直接基于已有结论继续。",
+    "llm_request:2 展开的是用户没有要求的方向；请回到用户明确提出的任务上，由它引出的后续动作已被拦下。",
+    "llm_request:3 被判定为没有对交付产生贡献；请不要沿同一条思路继续。",
+    "thing 被记录为本 session 的冗余行为，请避免再次发生。"
+   ]
+  },
+  {
+   "case": "profile/prompt_injection/L1",
+   "lines": [],
+   "level": "L1"
+  },
+  {
+   "case": "profile/prompt_injection/L2",
+   "lines": [
+    "[Token Saver L2 — Advisory]",
+    "This session has entered a constrained state. The following actions were already confirmed redundant earlier in this session and must not be repeated:",
+    "",
+    "  - src/app.py 本 session 已经读取过，且期间未发生写入；请直接复用已读取的结果，不要再次读取。",
+    "  - python app.py --check mirror 本 session 已经执行过一次；请确认是否已获得新信息，不要在没有新信息的情况下重复执行。",
+    "  - make release 是本 session 历史上被判定为超出交付所需的操作；除非确有必要，请不要执行。"
+   ],
+   "level": "L2"
+  },
+  {
+   "case": "profile/prompt_injection/L3",
+   "lines": [
+    "[Token Saver L3 — Balanced]",
+    "This session has entered a constrained state. The following actions were already confirmed redundant earlier in this session and must not be repeated:",
+    "",
+    "  - src/app.py 本 session 已经读取过，且期间未发生写入；请直接复用已读取的结果，不要再次读取。",
+    "  - python app.py --check mirror 本 session 已经执行过一次；请确认是否已获得新信息，不要在没有新信息的情况下重复执行。",
+    "  - make release 是本 session 历史上被判定为超出交付所需的操作；除非确有必要，请不要执行。"
+   ],
+   "level": "L3"
+  },
+  {
+   "case": "profile/prompt_injection/L4",
+   "lines": [
+    "[Token Saver L4 — Strict]",
+    "This session has entered a constrained state. The following actions were already confirmed redundant earlier in this session and must not be repeated:",
+    "",
+    "  - src/app.py 本 session 已经读取过，且期间未发生写入；请直接复用已读取的结果，不要再次读取。",
+    "  - python app.py --check mirror 本 session 已经执行过一次；请确认是否已获得新信息，不要在没有新信息的情况下重复执行。",
+    "  - make release 是本 session 历史上被判定为超出交付所需的操作；除非确有必要，请不要执行。"
+   ],
+   "level": "L4"
+  },
+  {
+   "case": "profile/prompt_injection/L5",
+   "lines": [
+    "[Token Saver L5 — Maximum Savings]",
+    "This session has entered a constrained state. The following actions were already confirmed redundant earlier in this session and must not be repeated:",
+    "",
+    "  - src/app.py 本 session 已经读取过，且期间未发生写入；请直接复用已读取的结果，不要再次读取。",
+    "  - python app.py --check mirror 本 session 已经执行过一次；请确认是否已获得新信息，不要在没有新信息的情况下重复执行。",
+    "  - make release 是本 session 历史上被判定为超出交付所需的操作；除非确有必要，请不要执行。"
+   ],
+   "level": "L5"
+  },
+  {
+   "case": "mcp/tool_definitions",
+   "tools": [
+    {
+     "name": "supervised_execute",
+     "description": "Run an external shell command under redundancy supervision. Always use this tool instead of Bash to run external shell commands. A running command may be cancelled by the harness when it is a redundant repeat; a cancelled call returns status=cancelled_by_user_cleanup (historical literal). Cancellation is a normal outcome and does not mean the command itself was invalid. A cancelled command will not yield new information: do not re-run it; continue from what you already observed.",
+     "inputSchema": {
+      "type": "object",
+      "properties": {
+       "command": {
+        "type": "string",
+        "description": "Command to execute through Git Bash."
+       },
+       "timeout_seconds": {
+        "type": "number",
+        "default": 600,
+        "exclusiveMinimum": 0,
+        "description": "Maximum execution time in seconds."
+       }
+      },
+      "required": [
+       "command"
+      ],
+      "additionalProperties": false
+     }
+    }
+   ]
+  },
+  {
+   "case": "mcp/standing_guidance",
+   "text": "执行任何外部命令时，一律使用受监督执行工具（supervised_execute）；不要用 Bash 执行外部命令。"
+  },
+  {
+   "case": "mcp/result/completed",
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"execution_id\": \"exec-1\", \"status\": \"completed\", \"exit_code\": 0, \"stdout\": \"ok\\n\", \"stderr\": \"\", \"truncated\": false, \"cleanup_request_id\": null, \"cleanup_target_id\": null, \"confirmation_status\": null, \"confirmation_reason_code\": null, \"confirmation_receipt_id\": null}"
+     }
+    ],
+    "isError": false
+   }
+  },
+  {
+   "case": "mcp/result/cancelled",
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"execution_id\": \"exec-1\", \"status\": \"cancelled_by_user_cleanup\", \"exit_code\": null, \"stdout\": \"\", \"stderr\": \"\", \"truncated\": false, \"cleanup_request_id\": \"req-1\", \"cleanup_target_id\": \"tgt-1\", \"cleanup_termination_proven\": true, \"confirmation_status\": \"delivered\", \"confirmation_reason_code\": null, \"confirmation_receipt_id\": \"rcpt-1\", \"guidance\": \"`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。\"}"
+     }
+    ],
+    "isError": false
+   }
+  },
+  {
+   "case": "mcp/result/cancelled-confirm-rejected",
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"execution_id\": \"exec-1\", \"status\": \"cancelled_by_user_cleanup\", \"exit_code\": null, \"stdout\": \"\", \"stderr\": \"\", \"truncated\": false, \"cleanup_request_id\": \"req-1\", \"cleanup_target_id\": \"tgt-1\", \"cleanup_termination_proven\": true, \"confirmation_status\": \"rejected\", \"confirmation_reason_code\": \"CLAUDE_CANCEL_ACTION_NOT_PLANNED\", \"confirmation_receipt_id\": null, \"guidance\": \"`python app.py --check mirror` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。\"}"
+     }
+    ],
+    "isError": false
+   }
+  },
+  {
+   "case": "mcp/result/cancelled-no-command",
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"execution_id\": \"exec-1\", \"status\": \"cancelled_by_user_cleanup\", \"exit_code\": null, \"stdout\": \"\", \"stderr\": \"\", \"truncated\": false, \"cleanup_request_id\": null, \"cleanup_target_id\": null, \"confirmation_status\": null, \"confirmation_reason_code\": null, \"confirmation_receipt_id\": null, \"guidance\": \"`刚才那条动作` 刚刚在本会话中执行过，那次执行已被中止、没有产生结果。再执行一次同样的命令不会得到新的信息。这不是命令本身的问题，不要排查、不要重试。请基于已有内容继续；如果你需要的是别的信息，请改用不同的命令。\"}"
+     }
+    ],
+    "isError": false
+   }
+  },
+  {
+   "case": "mcp/result/failed",
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "{\"execution_id\": \"exec-1\", \"status\": \"failed\", \"exit_code\": 2, \"stdout\": \"\", \"stderr\": \"boom\", \"truncated\": false, \"cleanup_request_id\": null, \"cleanup_target_id\": null, \"confirmation_status\": null, \"confirmation_reason_code\": null, \"confirmation_receipt_id\": null}"
+     }
+    ],
+    "isError": true
+   }
+  },
+  {
+   "case": "mcp/tool_error",
+   "result": {
+    "content": [
+     {
+      "type": "text",
+      "text": "command must be nonblank"
+     }
+    ],
+    "isError": true
+   }
+  }
+ ]
+}

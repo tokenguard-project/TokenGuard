@@ -1,0 +1,2795 @@
+--- a/src/engine/detection/redundancy/fixes_1126d.py
++++ b/src/engine/detection/redundancy/fixes_1126d.py
+@@ -105,6 +105,10 @@
+ 
+ def _path_of(node):
+     return sf._normalized_file_path(node)
++
++
++def _path_key(path):
++    return str(path).replace("\\", "/").rstrip("/").casefold()
+ 
+ 
+ def _same_path(first, second):
+@@ -479,6 +483,16 @@
+ )
+ 
+ 
++# Concrete fix (to generalise): MiMo/openvela read results wrap the file in
++# <path>/<type>/<content> tags and end with "(End of file - total N lines)".
++# Those lines are transport, not file content; leaving them in makes the A.1
++# content-coverage proof fail against an earlier plain shell read of the file.
++_READ_TEXT_ENVELOPE = re.compile(
++    r"^\s*(?:<path>.*(?:</path>)?|<type>.*(?:</type>)?|<content>\s*|</content>\s*"
++    r"|\(End of file.*|\(Showing lines .*)$",
++    re.IGNORECASE)
++
++
+ def _strip_transport_header(text):
+     kept = []
+     in_header = True
+@@ -498,6 +512,8 @@
+     for line in text.splitlines():
+         line = _LINE_PREFIX.sub("", line).strip()
+         if not line:
++            continue
++        if _READ_TEXT_ENVELOPE.match(line):
+             continue
+         if "shortened in this material only" in line or line.startswith("<system-reminder>"):
+             continue
+@@ -1219,7 +1235,164 @@
+         facts.setdefault(node_id, verdict)
+     # fix1126-g N1-7 (attr-new1): an intervening read/mention of the path ends
+     # the earlier observation of a repetition_read.
+-    return repetition_read_invalidation_filter(graph, facts, idx)
++    facts = repetition_read_invalidation_filter(graph, facts, idx)
++    # newh-1129: domestic-harness forms that the evidence protocol over-reads.
++    return repetition_read_domestic_filter(graph, facts, idx)
++
++
++# ===========================================================================
++# newh-1129: repetition_read over-fires on the domestic harness records
++# (ZCode / DSH / MiMo / WorkBuddy).  Four record forms are not A.1:
++#  1. an image read carries no text body; "every line was already shown" then
++#     proves nothing about the picture, so the repeat is not judged (labels
++#     call these 0);
++#  2. for a search, the record continues to re-issue the same grep after a
++#     command that names the source: the labels treat the earlier observation
++#     as invalidated evidence for every later repeat of the chain (definition
++#     line 3);
++#  3. a write whose result text says the tool refused it ("file has not been
++#     read yet", "modified since read", ...) did not change the file and must
++#     not invalidate (definition line 3; casebook A1.1);
++#  4. WorkBuddy's client `craft_mode` user-context notices are a new user turn
++#     for the labels; they end the earlier observation.
++# ===========================================================================
++_A1_IMAGE_SUFFIXES = (
++    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tif", ".tiff",
++    ".avif", ".heic")
++
++
++def _domestic_write_refused(graph, call_id) -> bool:
++    """The write's own result shows the tool refused it, whatever status says."""
++    if graph.facts is None or not call_id:
++        return False
++    refused = re.compile(
++        r"file has not been read|file has been modified since read"
++        r"|file changed since it was read|edit requires reading"
++        r"|read it first before writing|old_string was not found"
++        r"|string to replace not found|failed to find expected lines"
++        r"|cannot modify .* because|permission denied|operation not permitted"
++        r"|no such file or directory", re.IGNORECASE)
++    for _position, event in graph.facts.results_of(call_id) or ():
++        text = (getattr(event, "content", "") or "").strip()
++        if text and len(text) <= 600 and refused.search(text):
++            return True
++    return False
++
++
++def _domestic_names_path(command, path) -> bool:
++    """Case-insensitive path/basename mention, trailing ``/.`` normalized."""
++    if not isinstance(command, str) or not command or not path:
++        return False
++    text = command.replace("\\", "/").casefold()
++    target = str(path).replace("\\", "/").rstrip("/").casefold()
++    target = target.removesuffix("/.")
++    if target and target in text:
++        return True
++    parts = [part for part in target.split("/") if part]
++    for count in (2, 3):
++        if len(parts) >= count:
++            suffix = "/".join(parts[-count:])
++            if len(suffix) >= 12 and suffix in text:
++                return True
++    return False
++
++
++_A1_USER_CONTEXT_NOTICE = re.compile(r'data-role="user-context"|<craft_mode>', re.IGNORECASE)
++_A1_HARNESS_MESSAGE = re.compile(
++    r"^\s*(?:<system-reminder>|<task-notification>|<local-command|<command-"
++    r"|<user-prompt-submit-hook>|<post-tool-use)", re.IGNORECASE)
++
++
++def _domestic_user_turn_between(graph, start: float, end: float) -> bool:
++    """A real user turn, or a WorkBuddy craft-mode notice, between the reads.
++
++    ``_invalidating_times`` counts every prompt node, including the client's
++    TodoWrite reminders ("The TodoWrite tool hasn't been used recently...")
++    that the D.1 ledger keeps as non-user text; those must not invalidate A.1.
++    """
++    events = getattr(graph.facts, "events", None) or []
++    low, high = int(start) + 1, min(int(end), len(events))
++    for event in events[max(0, low):max(0, high)]:
++        if (getattr(event, "kind", "") != "message"
++                or str(getattr(event, "role", "") or "").casefold() != "user"):
++            continue
++        text = getattr(event, "content", "") or ""
++        if _A1_USER_CONTEXT_NOTICE.search(text):
++            return True
++        if (str(getattr(event, "origin", "") or "").casefold() == "human"
++                and not _A1_HARNESS_MESSAGE.match(text)):
++            return True
++    return False
++
++
++def _domestic_invalidated(graph, vis, idx, start: float, end: float,
++                          skip: set[str], path: str) -> bool:
++    """A naming command, a successful same-file write, a user turn or a reset."""
++    span = (start, end)
++    for other_id, item in vis.items():
++        if other_id in skip or not (span[0] < item.request_at < span[1]):
++            continue
++        if (item.evidence.change == "files"
++                and any(_same_path(written, path) for written in (item.paths or ()))):
++            if not _domestic_write_refused(graph, other_id):
++                return True
++        if _domestic_names_path(_visible_command(graph, other_id), path):
++            return True
++    if _domestic_user_turn_between(graph, span[0], span[1]):
++        return True
++    _message_times, reset_times = _invalidating_times(idx)
++    return any(span[0] < when < span[1] for when in reset_times)
++
++
++def repetition_read_domestic_filter(graph, facts, idx):
++    if not facts or graph.facts is None:
++        return facts
++    vis = _visible_items(graph)
++    nodes = {}
++    for node in idx.nodes_of_kind("tool_execution"):
++        call_id = (node.entity_keys or {}).get("call_id")
++        if call_id:
++            nodes[call_id] = node
++    for node_id in list(facts):
++        verdict = facts[node_id]
++        if getattr(verdict, "kind", "") != kinds.REPETITION_READ:
++            continue
++        node = graph.nodes.get(node_id)
++        if node is None:
++            continue
++        if not str(node.session_id or "").startswith("newh-"):
++            # newh-1129 filters are domestic-harness fixes only; every other
++            # record form keeps the released newh-1128 behaviour.
++            continue
++        call_id = (node.entity_keys or {}).get("call_id")
++        path = _path_of(node) or ""
++        if path.casefold().endswith(_A1_IMAGE_SUFFIXES) and len(_lines(_text(node, idx))) <= 2:
++            del facts[node_id]
++            continue
++        matches = re.findall(r"m\d+c\d+", getattr(verdict, "rationale", "") or "")
++        if not matches:
++            continue
++        prior = next((candidate for cid, candidate in nodes.items()
++                      if cid.endswith(matches[-1])), None)
++        if prior is None:
++            continue
++        prior_id = (prior.entity_keys or {}).get("call_id")
++        start = max((result.when_start for result in idx.results_for(prior)),
++                    default=prior.when_start or 0.0)
++        observation = (node.entity_keys or {}).get("evidence_observation")
++        if observation == "search":
++            own = vis.get(call_id)
++            if own is not None and own.signature:
++                chain = [item.request_at for other_id, item in vis.items()
++                         if other_id not in {call_id, prior_id}
++                         and item.signature == own.signature
++                         and item.request_at < node.when_start]
++                if chain:
++                    start = min(start, min(chain))
++        if path and _domestic_invalidated(graph, vis, idx, start, node.when_start or 0.0,
++                                          {call_id, prior_id}, path):
++            del facts[node_id]
++    return facts
+ 
+ 
+ # ===========================================================================
+@@ -1227,6 +1400,12 @@
+ # ===========================================================================
+ 
+ _EDIT_NOT_FOUND = re.compile(
++    r"string to replace not found in file|string to replace was not found in the file"
++    r"|old_string was not found|string not found in file"
++    r"|could not find (?:the exact text|oldstring|oldtext|edits\[\d+\])"
++    r"|could not find exact match for edit|failed to find expected lines"
++    r"|target content not found", re.IGNORECASE)
++_LEGACY_EDIT_NOT_FOUND = re.compile(
+     r"string to replace not found in file|could not find (?:the exact text|oldstring|oldtext|edits\[\d+\])"
+     r"|target content not found", re.IGNORECASE)
+ _READ_REQUIRED = re.compile(
+@@ -1252,6 +1431,45 @@
+         old = str(params.get("old_string") or params.get("oldString") or "")
+         return len([line for line in old.splitlines() if line.strip()]) == 1
+     return False
++
++
++def _blank_result_text(text):
++    """A failed result whose export recorded no message at all."""
++    return (text or "").strip() in {"", "tool result"}
++
++
++def _prior_content_text(prior, idx):
++    """The clean text a prior read returned: the recorded content version when
++    the facts carry it, else the rendered result body."""
++    facts = (prior.entity_keys or {}).get("known_premise_facts")
++    if isinstance(facts, str):
++        try:
++            value = json.loads(facts)
++        except (TypeError, ValueError):
++            value = None
++        if isinstance(value, dict):
++            content = value.get("content_version")
++            if isinstance(content, str) and content.strip():
++                return content
++    return _text(prior, idx)
++
++
++def _old_text_absent_from_prior(prior, node, idx):
++    """The failed edit's whole old text is provably absent from the content
++    the agent held.
++
++    Concrete fix (to generalise): MiMo's export records a failed edit as
++    ``output: null`` with ``is_error: true``; the "string to replace not
++    found" phrase never exists, but a multi-line old text whose line sequence
++    does not occur in a prior whole-file read still proves the C.2(a) premise.
++    """
++    params = sf._d1_params(node)
++    old = str(params.get("old_string") or params.get("oldString") or "")
++    old_lines = _lines(old)
++    if len(old_lines) < 2:
++        return False
++    known = _lines(_prior_content_text(prior, idx))
++    return not _seq_has(old_lines, "\n".join(known))
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -1348,36 +1566,86 @@
+ def _c2_edit(graph, idx):
+     lifecycles = idx.lifecycles()
+     found = {}
++    blank_groups = None
++
++    def blank_group(path):
++        """Same-path calls, built once; only the blank-result concrete path uses it."""
++        nonlocal blank_groups
++        if blank_groups is None:
++            blank_groups = {}
++            for other in idx.nodes_of_kind("tool_execution"):
++                other_path = _path_of(other)
++                if other_path:
++                    blank_groups.setdefault(
++                        _path_key(other_path), []).append(other)
++        return blank_groups.get(_path_key(path), ())
++
++    reads_by_session = sf._session_reads_by_path(idx)
+     for node in idx.nodes_of_kind("tool_execution"):
+-        if not _failed(node, idx):
+-            continue
+         if (sf._tool_name(node) or "") not in _EDIT_TOOLS:
+             continue
+         path = _path_of(node)
+         if not path:
+             continue
+         text = _text(node, idx)
+-        if _EDIT_NOT_FOUND.search(text):
+-            priors = []
+-            for other in idx.nodes_of_kind("tool_execution"):
+-                if other.node_id == node.node_id or other.when_start >= node.when_start:
+-                    continue
+-                if not _same_path(_path_of(other), path):
+-                    continue
+-                if not _completed(other, idx):
+-                    continue
+-                if not ((sf._tool_name(other) or "") in _EDIT_TOOLS or sf._is_read_node(other)
+-                        or (other.entity_keys or {}).get("evidence_observation") == "file_read"):
+-                    continue
+-                priors.append(other)
++        # newh-1129 (domestic only): the harnesses export a refused edit with
++        # a success status; the result text is the failure the record states.
++        domestic = str(node.session_id or "").startswith("newh-")
++        pattern = _EDIT_NOT_FOUND if domestic else _LEGACY_EDIT_NOT_FOUND
++        not_found_text = bool(pattern.search(text))
++        if domestic:
++            if not (_failed(node, idx) or not_found_text):
++                continue
++        elif not _failed(node, idx):
++            continue
++        blank_absence = (
++            not not_found_text and _blank_result_text(text)
++            and len(_old_block(node)) >= 2
++            and path in reads_by_session.get(str(node.session_id or ""), set()))
++        if not_found_text or blank_absence:
++            if blank_absence:
++                siblings = blank_group(path)
++                scan_nodes = siblings
++                priors = [
++                    other for other in siblings
++                    if other.node_id != node.node_id
++                    and other.when_start < node.when_start
++                    and _completed(other, idx)
++                    and ((sf._tool_name(other) or "") in _EDIT_TOOLS
++                         or sf._is_read_node(other)
++                         or (other.entity_keys or {}).get("evidence_observation") == "file_read")]
++                failed_sibling = any(
++                    _failed(other, idx) and (sf._tool_name(other) or "") in _EDIT_TOOLS
++                    and other.node_id != node.node_id
++                    for other in siblings)
++            else:
++                scan_nodes = idx.nodes_of_kind("tool_execution")
++                priors = []
++                for other in scan_nodes:
++                    if other.node_id == node.node_id or other.when_start >= node.when_start:
++                        continue
++                    if not _same_path(_path_of(other), path):
++                        continue
++                    if not _completed(other, idx):
++                        continue
++                    if not ((sf._tool_name(other) or "") in _EDIT_TOOLS or sf._is_read_node(other)
++                            or (other.entity_keys or {}).get("evidence_observation") == "file_read"):
++                        continue
++                    priors.append(other)
++                failed_sibling = any(
++                    _failed(other, idx) and (sf._tool_name(other) or "") in _EDIT_TOOLS
++                    and other.node_id != node.node_id
++                    and _same_path(_path_of(other), path)
++                    for other in scan_nodes)
+             if not priors:
+                 continue
+             prior = max(priors, key=lambda other: (other.when_start, other.node_id))
+             later_write = any(
+                 prior.when_start < other.when_start < node.when_start
+-                and _same_path(_path_of(other), path) and _completed(other, idx)
++                and _same_path(_path_of(other), path)
++                and _completed(other, idx)
+                 and (sf._tool_name(other) or "") in _EDIT_TOOLS
+-                for other in idx.nodes_of_kind("tool_execution"))
++                for other in scan_nodes)
+             if later_write:
+                 continue
+             if sf._failed_edit_restates_own_write(node, idx, lifecycles):
+@@ -1385,10 +1653,7 @@
+             # fix1126-d narrowing: a retry after an earlier failed edit on the
+             # same path changed its anchor on purpose (cipher-box m0664 was a
+             # label 0 changed-approach retry).
+-            if any(_failed(other, idx) and (sf._tool_name(other) or "") in _EDIT_TOOLS
+-                   and other.node_id != node.node_id
+-                   and _same_path(_path_of(other), path)
+-                   for other in idx.nodes_of_kind("tool_execution")):
++            if failed_sibling:
+                 continue
+             # fix1126-d narrowing: the absence proof needs content the agent
+             # held in full — a whole-file Write, a default-range Read, or a
+@@ -1396,6 +1661,8 @@
+             # multi-line anchor or an earlier partial Edit does not establish
+             # it (winksaville m0853, golf m3503 were label 0).
+             if not _not_found_content_known(prior, node):
++                continue
++            if blank_absence and not _old_text_absent_from_prior(prior, node, idx):
+                 continue
+             found[node.node_id] = RedundancyVerdict(
+                 verdict="REDUNDANT", redundant_node_ids=[node.node_id], category="idle_loop",
+@@ -1404,6 +1671,9 @@
+                            f"not in the file, and the agent itself had written/read the file "
+                            f"({(prior.entity_keys or {}).get('call_id')!r}) before"))
+         elif _READ_REQUIRED.search(text):
++            if not _failed(node, idx) and not sf._prior_rule_refusal(
++                    idx, node, node.when_start, sf._READ_RULE_REFUSAL):
++                continue
+             non_native_access = False
+             for other in idx.nodes_of_kind("tool_execution"):
+                 if other.node_id == node.node_id or other.when_start >= node.when_start:
+@@ -1453,6 +1723,62 @@
+     "sleep: invalid time interval",
+     "Found 2 matches of the string to replace",
+ ]
++# Concrete fix (to generalise): the same parse error from the same tool, on an
++# argument form that repeats a ${...} template expression, repeats a form an
++# earlier failure in the session already showed does not parse (C2.1).  The
++# DSH/Claude ``run_code`` tool carries the shell text inside JS, where the
++# failing form is a template substitution.
++_PARSE_ERROR_FORM = re.compile(
++    r"(?i)\b(?:unexpected token|unexpected end of (?:input|file)|syntaxerror"
++    r"|syntax error|invalid syntax|parse error|could not parse|cannot parse)\b")
++_TEMPLATE_EXPR = re.compile(r"\$\{[^{}\n]{2,80}\}")
++
++
++def _argument_text(node):
++    detail = (node.entity_keys or {}).get("action_detail")
++    return detail if isinstance(detail, str) else json.dumps(detail or {}, ensure_ascii=False)
++
++
++def _same_parse_error_prior(graph, cid, node, item, ordered, nodes, folded, idx):
++    """A prior failed call with this tool's identical parse error and a shared
++    template-expression form in its arguments (C2.1), else ``None``."""
++    own = folded.get(cid)
++    if own is None:
++        return None
++    text = own.get("text") or ""
++    if not _PARSE_ERROR_FORM.search(text):
++        return None
++    norm = re.sub(r"\s+", " ", text).strip().casefold()
++    if len(norm) < 20:
++        return None
++    forms = set(_TEMPLATE_EXPR.findall(_argument_text(node)))
++    if not forms:
++        return None
++    tool = sf._tool_name(node)
++    for other_at, other_cid, _ in ordered:
++        if other_cid == cid or other_at >= item.request_at:
++            continue
++        if graph.facts is not None and graph.facts._same_batch(other_cid, cid):
++            continue
++        other_node = nodes.get(other_cid)
++        other = folded.get(other_cid)
++        if other_node is None or other is None:
++            continue
++        if (other_node.entity_keys or {}).get("environment_failure") == "true":
++            continue
++        if sf._tool_name(other_node) != tool:
++            continue
++        if not _failed(other_node, idx):
++            continue
++        other_text = other.get("text") or ""
++        if not _PARSE_ERROR_FORM.search(other_text):
++            continue
++        if re.sub(r"\s+", " ", other_text).strip().casefold() != norm:
++            continue
++        if not (forms & set(_TEMPLATE_EXPR.findall(_argument_text(other_node)))):
++            continue
++        return other_cid
++    return None
+ _BRANCH_EXISTS = re.compile(r"branch named '([^']+)' already exists", re.IGNORECASE)
+ _DIRTY_ABORT = re.compile(r"Please commit your changes or stash them", re.IGNORECASE)
+ _HOOK_FAILED = re.compile(r"- hook id: ([\w.-]+)", re.IGNORECASE)
+@@ -1581,6 +1907,9 @@
+                 if same_kill:
+                     matched = other_cid
+                     break
++        if matched is None:
++            matched = _same_parse_error_prior(
++                graph, cid, node, item, ordered, nodes, folded, idx)
+         if matched is None:
+             continue
+         found[node.node_id] = RedundancyVerdict(
+@@ -2286,6 +2615,13 @@
+             for later in executions[i + 1:]:
+                 if str(later.session_id or "") != str(node.session_id or ""):
+                     continue
++                # newh-r2-1129 (domestic): a later delete of the same path is
++                # not a recreate.  `rm -f socket` reissued by the next probe
++                # used to count as re-creating the socket (ZCode 80d78ab3).
++                if (sf._is_domestic(node) and any(
++                        sf._d1_same_file(target, other)
++                        for other in _delete_targets(later))):
++                    continue
+                 writes = sf._d1_writes(later)
+                 if any(sf._d1_same_file(target, write[0]) and write[3]
+                        for write in writes if write and write[0]):
+@@ -2313,7 +2649,7 @@
+ 
+ def _d1_full(graph, idx):
+     """P3-3: a full-file Write followed by another full-file Write."""
+-    messages = sf._d1_user_messages(idx)
++    messages = sf._d1_user_messages(idx, ignore_harness_reminders=True)
+     writes = []
+     for node in sorted(idx.nodes_of_kind("tool_execution"),
+                        key=lambda n: (n.when_start, n.node_id)):
+@@ -2343,7 +2679,32 @@
+             if later_content == content:
+                 continue
+             if sf._d1_user_reacts(messages, arrived, later_when):
+-                break
++                # newh-r3-1129 (domestic): a generic "continue"/"ok" message is
++                # not a reaction to this file.  D.1 only stops at a user message
++                # that replies directly to the write (labels: ZCode 085ae228
++                # m0072, MiMo 141 m1375, ZCode 7a7fb6fa m0217 were still D.1
++                # although the user said 继续/可以 in between).  Memory notes
++                # keep the strict rule: the labels treat their maintenance as
++                # bookkeeping (N11, ZCode 085ae228 m0161 memory rewrite).
++                if not sf._is_domestic(node):
++                    break
++                folded_path = norm.casefold()
++                is_memory = ("/memories/" in folded_path or ".workbuddy/memory" in folded_path
++                             or folded_path.endswith("/memory.md"))
++                if is_memory:
++                    break
++                # A substantive user message is new information, not a generic
++                # "continue" (ZCode 48b8a699 m0494: a 200+ character cat-test
++                # redesign arrived between the two writes and is a reaction).
++                if any(len(text or "") >= 120
++                       for position, text in messages
++                       if arrived < position <= later_when):
++                    break
++                rows = _write_nodes_with_ends(idx)
++                if _direct_reaction(messages, rows, str(node.session_id or ""),
++                                    norm, arrived, later_when,
++                                    _write_tokens(norm, content.splitlines())):
++                    break
+             used = False
+             for other in idx.nodes_of_kind("tool_execution"):
+                 if not (arrived < other.when_start < later_when):
+@@ -2365,10 +2726,41 @@
+                 command = sf._d1_command(sf._d1_params(other))
+                 config = norm.lower().endswith((".json", ".json5", ".yaml", ".yml", ".toml",
+                                                 ".ini", ".cfg", ".lock", ".mod", ".sum"))
++                # newh-r3-1129 (domestic): presenting the produced file to the
++                # user is the "display" D1.1 names (MiMo 141 writes a board
++                # html, presents it, then regenerates it: label 0).
++                displayed = (
++                    sf._is_domestic(node)
++                    and (sf._tool_name(other) or "").casefold() in {
++                        "present_files", "present", "present_file", "show_widget",
++                        "read_me", "read_image"}
++                    and sf._d1_raw_mentions_path(
++                        json.dumps(sf._d1_params(other), ensure_ascii=False, default=str),
++                        norm))
++                # newh-r3-1129 (domestic): a bare basename inside a pipeline
++                # script's heredoc (e.g. a fetch script that talks about
++                # README.md) is not a recorded use of this dataset README; the
++                # labels still mark the earlier write D.1 (ZCode 085ae228
++                # m0072, 7a7fb6fa m0217).  A module run `-m pkg.mod` of the
++                # file is a real use and replaces the loose basename check.
++                module_used = False
++                if sf._is_domestic(node):
++                    rel = norm.replace("\\", "/").lstrip("/")
++                    if rel.endswith(".py"):
++                        parts = rel[:-3].split("/")
++                        suffixes = [".".join(parts[-count:]) for count in (2, 3)
++                                    if len(parts) >= count]
++                        module_used = any(
++                            re.search(rf"(?:^|\s)-m\s+{re.escape(suffix)}\b", command or "")
++                            for suffix in suffixes)
+                 if (_names_path(command, norm)
+                         or (command and sf._d1_raw_mentions_path(command, norm))
+-                        or _raw_names_basename(command, norm)
+-                        or (not config and sf._d1_run_uses_file(command, norm))):
++                        or (not sf._is_domestic(node) and _raw_names_basename(command, norm))
++                        or module_used
++                        or displayed
++                        or ((not config or sf._is_domestic(node))
++                            and sf._d1_run_uses_file(
++                                command, norm, domestic=sf._is_domestic(node)))):
+                     used = True
+                     break
+             if used:
+@@ -2391,7 +2783,7 @@
+         idx = sf.GraphIndex(graph)
+     facts = {}
+     pending = {}
+-    messages = sf._d1_user_messages(idx)
++    messages = sf._d1_user_messages(idx, ignore_harness_reminders=True)
+     write_rows = _write_nodes_with_ends(idx)
+     for node in sorted(idx.nodes_of_kind("tool_execution"),
+                        key=lambda n: (n.when_start, n.node_id)):
+@@ -2441,8 +2833,8 @@
+                     old_pending.remove(item)
+                 continue
+             if (_node_names_path(node, path)
+-                    or sf._d1_run_uses_file(command, path)
+-                    or sf._d1_run_uses_file(action_text, path)
++                    or sf._d1_run_uses_file(command, path, domestic=sf._is_domestic(node))
++                    or sf._d1_run_uses_file(action_text, path, domestic=sf._is_domestic(node))
+                     or _search_result_names(idx, node, path)):
+                 old_pending.remove(item)
+         if success:
+@@ -2494,6 +2886,173 @@
+     return all(line not in new_lines for line in block)
+ 
+ 
++def _kept_run_at_least_three(added, later_lines):
++    """Whether three or more consecutive added lines appear consecutively in
++    the later write's new text (the D1.2 'earlier text stays' boundary)."""
++    block = [line.rstrip() for line in added]
++    seq = [line.rstrip() for line in later_lines if line.strip()]
++    if len(block) < 3 or len(seq) < 3:
++        return False
++    triples = {(block[index], block[index + 1], block[index + 2])
++               for index in range(len(block) - 2)}
++    return any((seq[index], seq[index + 1], seq[index + 2]) in triples
++               for index in range(len(seq) - 2))
++
++
++def _block_text_key(text):
++    return "\n".join(line.rstrip() for line in (text or "").strip().splitlines())
++
++
++def _block_pair_touched(text, block):
++    """The edit's old text contains two consecutive lines of the produced
++    block, i.e. it is editing that block rather than another region."""
++    seq = [line.rstrip() for line in (text or "").splitlines() if line.strip()]
++    if len(seq) < 2 or len(block) < 2:
++        return False
++    pairs = set(zip(block, block[1:]))
++    return any((seq[index], seq[index + 1]) in pairs
++               for index in range(len(seq) - 1))
++
++
++def _block_used_between(idx, earlier, later, path, block, nodes=None, node_times=None):
++    """A recorded use of the file, or an edit touching the produced block,
++    between two writes."""
++    if nodes is None:
++        nodes = sorted(idx.nodes_of_kind("tool_execution"),
++                       key=lambda n: (n.when_start, n.node_id))
++    if node_times is None:
++        node_times = [node.when_start for node in nodes]
++    start = bisect.bisect_right(node_times, earlier.when_start)
++    end = bisect.bisect_left(node_times, later.when_start)
++    for other in nodes[start:end]:
++        if other.node_id == earlier.node_id or other.node_id == later.node_id:
++            continue
++        if ((sf._tool_name(other) or "") in _NATIVE_EDIT_TOOLS
++                and _same_path(_path_of(other), path)):
++            params = sf._d1_params(other)
++            old_text = str(params.get("old_string") or params.get("oldString") or "")
++            if _block_pair_touched(old_text, block):
++                return True
++            continue
++        if _node_names_path(other, path):
++            return True
++        command = sf._d1_command(sf._d1_params(other))
++        if (sf._d1_run_uses_file(command, path, domestic=sf._is_domestic(other))
++                or _search_result_names(idx, other, path)):
++            return True
++    return False
++
++
++_NATIVE_EDIT_TOOLS = {"Edit", "MultiEdit", "NotebookEdit", "edit_file"}
++_EXACT_BLOCK_MIN_LINES = 2
++_EXACT_BLOCK_MAX_ORDER = 5000
++# The released D.1 ledger excludes documentation/memory notes (winksaville
++# feedback_*.md were label 0); the exact-block rule keeps that convention.
++_EXACT_BLOCK_DOC_SUFFIXES = (".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc")
++
++
++def _exact_block_replacements(graph, idx, messages):
++    """D1.1 (concrete fix, to generalise): a later edit whose ``old_string`` is
++    exactly the earlier edit's ``new_string`` completely replaces the block
++    that write produced.
++
++    The released line ledger drops a pending write at any later native edit of
++    the same file, even one that changes a different region; this rule keeps
++    the exact-block case: no read/run/check of the file, no user reaction and
++    no edit touching the produced block in between.
++    """
++    nodes = sorted(idx.nodes_of_kind("tool_execution"),
++                   key=lambda n: (n.when_start, n.node_id))
++    node_times = [node.when_start for node in nodes]
++    entries = []
++    for node in nodes:
++        if (sf._tool_name(node) or "") not in _NATIVE_EDIT_TOOLS:
++            continue
++        if not _completed(node, idx):
++            continue
++        params = sf._d1_params(node)
++        new_text = str(params.get("new_string") or params.get("newString") or "")
++        old_text = str(params.get("old_string") or params.get("oldString") or "")
++        path = _path_of(node)
++        if not path or not new_text.strip():
++            continue
++        if str(path).casefold().endswith(_EXACT_BLOCK_DOC_SUFFIXES):
++            continue
++        block = [line.rstrip() for line in new_text.splitlines() if line.strip()]
++        if len(block) < _EXACT_BLOCK_MIN_LINES:
++            continue
++        results = idx.results_for(node)
++        if not results:
++            continue
++        entries.append({
++            "node": node,
++            "path": _path_key(path),
++            "old": _block_text_key(old_text),
++            "new": _block_text_key(new_text),
++            "block": block,
++            "old_text": old_text,
++            "new_text": new_text,
++            "start": node.when_start,
++            "end": max(result.when_start for result in results),
++        })
++    later_by_block = {}
++    for entry in entries:
++        later_by_block.setdefault((entry["path"], entry["old"]), []).append(entry)
++    for rows in later_by_block.values():
++        rows.sort(key=lambda entry: (entry["start"], entry["node"].node_id))
++    facts = {}
++    for earlier in entries:
++        new_key = earlier["new"]
++        if not new_key or new_key == earlier["old"]:
++            continue
++        for later in later_by_block.get((earlier["path"], new_key), ()):
++            if later["start"] <= earlier["end"]:
++                continue
++            if later["start"] - earlier["end"] > _EXACT_BLOCK_MAX_ORDER:
++                # Concrete bound: a replacement thousands of events later is
++                # not the silent immediate overwrite D.1 describes; skipping it
++                # also keeps the scan linear on huge sessions.
++                break
++            if later["new"] == later["old"]:
++                continue
++            if "added" not in earlier:
++                earlier["added"] = [
++                    line[2:].rstrip()
++                    for line in difflib.ndiff(earlier["old_text"].splitlines(),
++                                              earlier["new_text"].splitlines())
++                    if line.startswith("+ ") and line[2:].strip()]
++            if len(earlier["added"]) < _EXACT_BLOCK_MIN_LINES:
++                # a one-line correction edited again is a normal revision, not
++                # the whole-block overwrite D.1 describes
++                continue
++            # D1.2: if most of the lines this edit added survive in the later
++            # write's new text, only part was overwritten (the earlier text
++            # stays in the file) -- a rewrite that re-uses the block is not
++            # the silent discard D.1 marks.
++            later_new_lines = set(later["new"].splitlines())
++            kept = sum(1 for line in earlier["added"] if line in later_new_lines)
++            if kept * 2 >= len(earlier["added"]):
++                continue
++            if _kept_run_at_least_three(earlier["added"], later["new"].splitlines()):
++                # three or more consecutive added lines survive as a block:
++                # the earlier work is visibly kept (D1.2 partial overwrite)
++                continue
++            if sf._d1_user_reacts(messages, earlier["end"], later["start"]):
++                break
++            if _block_used_between(idx, earlier["node"], later["node"],
++                                   _path_of(earlier["node"]), earlier["block"],
++                                   nodes=nodes, node_times=node_times):
++                break
++            facts[earlier["node"].node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[earlier["node"].node_id],
++                category="idle_loop", kind=kinds.VERIFICATION_GAP,
++                rationale=("structural: every added line overwritten before recorded use; "
++                           f"later {later['node'].node_id!r} replaces the exact block "
++                           "this edit wrote"))
++            break
++    return facts
++
++
+ def added_lines_overwritten(graph, *, idx=None):
+     """The D.1 line ledger with the attr-pri4 rules and the fix1126-g N2-1
+     block-level edit removal; the released ledger's facts are kept."""
+@@ -2501,7 +3060,7 @@
+         idx = sf.GraphIndex(graph)
+     facts = {}
+     pending = {}
+-    messages = sf._d1_user_messages(idx)
++    messages = sf._d1_user_messages(idx, ignore_harness_reminders=True)
+     write_rows = _write_nodes_with_ends(idx)
+     for node in sorted(idx.nodes_of_kind("tool_execution"),
+                        key=lambda n: (n.when_start, n.node_id)):
+@@ -2589,6 +3148,8 @@
+                         max(result.when_start for result in results),
+                         added, None, False, old])
+     facts.update(_delete_then_recreate(graph, idx, messages))
++    for node_id, verdict in _exact_block_replacements(graph, idx, messages).items():
++        facts.setdefault(node_id, verdict)
+     for node_id, verdict in _d1_full(graph, idx).items():
+         facts.setdefault(node_id, verdict)
+     # never lose a detection the released ledger already made (keeps TP)
+@@ -2976,6 +3537,22 @@
+     return a.endswith("/" + b) or b.endswith("/" + a)
+ 
+ 
++def _rm_recreated_outside_rm(command, target):
++    """The command names *target* again outside its ``rm`` clauses.
++
++    ``rm -f socket && mpv --input-ipc-server=socket`` deletes the socket only
++    to recreate it in the same call; the second cleanup of an old socket is
++    not a no-op undo.  The released rule paired the two ``rm`` calls alone.
++    """
++    base = _norm_path(str(target)).rsplit("/", 1)[-1]
++    if not base:
++        return False
++    segments = re.split(r";|&&|\|\||\n|\|", command or "")
++    rest = [segment for segment in segments
++            if not re.match(r"\s*(?:sudo\s+)?rm\b", segment)]
++    return base in "\n".join(rest).casefold()
++
++
+ def zero_info_undo_extra(graph, facts, idx):
+     """rm -f of a path already deleted; identical git restore repeated."""
+     if graph.facts is None:
+@@ -3008,6 +3585,12 @@
+                     if any(_same_file(target, path) for path in other_paths):
+                         prior = (other_position, other)
+                 if prior is None:
++                    continue
++                # newh-r3-1129 (domestic): the path is recreated later in the
++                # same command, so this is cleanup, not an undo (the 7 ZCode
++                # 80d78ab3 socket runs and the WorkBuddy location.json probe
++                # were label 0).
++                if sf._is_domestic(node) and _rm_recreated_outside_rm(command, target):
+                     continue
+                 out[node.node_id] = RedundancyVerdict(
+                     verdict="REDUNDANT", redundant_node_ids=[node.node_id],
+@@ -3720,7 +4303,8 @@
+                 other_results = idx.results_for(other)
+                 other_end = max((result.when_start for result in other_results),
+                                 default=other.when_start)
+-                if other_end > arrived and sf._d1_run_uses_file(command, norm):
++                if other_end > arrived and sf._d1_run_uses_file(
++                        command, norm, domestic=sf._is_domestic(other)):
+                     used = True
+                     break
+             if arrived < other.when_start < later_when:
+--- a/src/engine/detection/redundancy/structural_facts.py
++++ b/src/engine/detection/redundancy/structural_facts.py
+@@ -2553,6 +2553,19 @@
+     return facts
+ 
+ 
++_ZERO_INFO_NONZERO = re.compile(
++    r"\[exit code:\s*-?(?:[1-9]\d*)\]|\[killed by signal|failed in sandbox"
++    r"|Command exited with code (?:[1-9]\d*)", re.IGNORECASE)
++
++
++def _zero_info_result_failed(result) -> bool:
++    """The result itself says the command did not run or did not succeed."""
++    if str(getattr(result, "status", "") or "").casefold() in {"error", "failed", "timeout"}:
++        return True
++    return any(_ZERO_INFO_NONZERO.search(text or "")
++               for text in _retry_result_texts(result))
++
++
+ def _detect_zero_info_repeat(
+     graph: "CausalGraph", *, idx: "GraphIndex | None" = None,
+ ) -> dict[str, RedundancyVerdict]:
+@@ -2572,6 +2585,13 @@
+     if graph.facts is not None:
+         for call in idx.nodes_of_kind("tool_execution"):
+             if not _has_evidence_protocol(call):
++                continue
++            # newh-1129: a command that failed (nonzero exit / killed) did not
++            # return the same observation as the earlier compound call; it is
++            # a failed first try, not a repeat (DSH m0028 Get-Location exit
++            # 3221225794 with no output; label 0).
++            if _is_domestic(call) and any(
++                    _zero_info_result_failed(result) for result in idx.results_for(call)):
+                 continue
+             keys = call.entity_keys or {}
+             if keys.get("evidence_observation") == "read_only_command":
+@@ -4876,6 +4896,13 @@
+     r"<task-notification>|<local-command|<command-name>|<command-message>"
+     r"|<command-args>|<user-prompt-submit-hook>|<system-reminder>"
+     r"|<post-tool-use|hook feedback", re.IGNORECASE)
++# newh-r2-1129: ZCode records its own TodoWrite reminder as a prompt row.  It
++# is harness feedback, not a user reaction, and it was ending every D.1 proof
++# in the ZCode traces (the labels say "no user reaction" on those units).
++_D1_HARNESS_REMINDER = re.compile(
++    r"\A\s*The TodoWrite tool hasn't been used recently"
++    r"|\A\s*The TodoWrite tool has not been used recently"
++    r"|\A\s*Note: the TodoWrite", re.IGNORECASE)
+ 
+ 
+ def _d1_norm(path) -> str:
+@@ -4943,36 +4970,123 @@
+     if command:
+         from src.engine.detection.redundancy import fixes_1126d  # noqa: PLC0415
+ 
++        # newh-r2-1129 (domestic): an ``rm -f x`` followed by more lines is a
++        # compound script; only the first segment's operands are its targets.
++        # Feeding the whole script to the word splitter turned every later
++        # token (the script the line ran, `2>&1`, ...) into a whole-file
++        # write, so running a written script looked like overwriting it
++        # (ZCode 80d78ab3 d1_lines false positives).
++        scope = (fixes_1126d._first_shell_segment(command)
++                 if _is_domestic(node) else command)
+         # fix1126-d narrowing: deleting/restoring a documentation or memory
+         # note is not the D.1 overwrite the pilot labels reject (winksaville
+         # feedback_*.md were label 0); code/config paths keep the rule.
+-        targets = [target for target in fixes_1126d.restore_targets(command)
++        targets = [target for target in fixes_1126d.restore_targets(scope)
+                    if not str(target).casefold().endswith(
+                        (".md", ".markdown", ".mdx", ".txt", ".rst", ".adoc"))]
+         return [(target, "", "", True) for target in targets]
+     return out
+ 
+ 
+-def _d1_run_uses_file(command: str, path: str) -> bool:
++_D1_SCRIPT_RUN = re.compile(
++    r"\b(?:python[0-9.]*|node|ruby|perl|lua|php|bash|sh|zsh)\s+"
++    r"(?:-{1,2}[\w-]+\s+)*(?:\S*/)?(?P<name>[\w.-]+\.(?:py|js|mjs|cjs|ts|rb|pl|lua|php|sh))\b",
++    re.IGNORECASE)
++_D1_PROJECT_RUN = re.compile(
++    r"\b(?:pytest|py\.test|tox|nox|unittest"
++    r"|cargo\s+(?:test|check|clippy|build|run|install|bench|doc|fmt)"
++    r"|npm\s+(?:test|run|exec)|yarn\s+(?:test|run|build)|pnpm\s+(?:test|run|build)"
++    r"|make|cmake|ninja|bazel|gradle|mvn"
++    r"|go\s+(?:test|build|run|vet)"
++    r"|tsc|eslint|lint|ruff|flake8|mypy|pylint"
++    r"|rustfmt|gofmt|black|isort|prettier"
++    r"|just|task|dotnet\s+(?:test|build|run)|swift\s+(?:test|build)|mix\s+test)\b",
++    re.IGNORECASE)
++
++
++_D1_DOMESTIC_PROJECT_RUN = re.compile(
++    r"\bflutter\s+(?:run|build|test|analyze|pub)\b"
++    r"|\bdart\s+(?:analyze|test|run|compile)\b",
++    re.IGNORECASE)
++
++
++def _domestic_runs_named_script(command: str, path: str) -> bool:
++    """A quoted/``.exe`` interpreter run names this script first.
++
++    WorkBuddy runs ``"C:/…/python.exe" build_forecast.py``; ``python[0-9.]*``
++    in the released regex stops at ``.exe``, so the printed script would not
++    count as run (D.1 false positive m0003c21).
++    """
++    base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1]
++    if not base or not command:
++        return False
++    pattern = (
++        r"(?:python[0-9.]*(?:\.exe)?|node(?:\.exe)?|bash(?:\.exe)?|sh|zsh|"
++        r"ruby|perl|lua|php)[\"']?\s+(?:-{1,2}[\w-]+\s+)*[\"']?(?:\S*/)?"
++        + re.escape(base) + r"(?![\w-])")
++    return bool(re.search(pattern, command, re.IGNORECASE))
++
++
++def _d1_run_uses_file(command: str, path: str, *, domestic: bool = False) -> bool:
+     """A project build/test/lint command exercises a source file's content."""
++    slash_path = str(path or "").replace("\\", "/")
++    if domestic and command and _domestic_runs_named_script(command, path):
++        return True
+     if command and _D1_RUN_COMMAND.search(command):
+-        base = path.rsplit("/", 1)[-1].casefold()
++        base = slash_path.rsplit("/", 1)[-1].casefold()
++        if domestic and _D1_SCRIPT_RUN.search(command) and not _D1_PROJECT_RUN.search(command):
++            # newh-r2-1129: a single-script runner exercises the script it
++            # names, not every .py file in the project.  `python probe.py`
++            # between two writes of search.py used to count as a use of
++            # search.py (ZCode 085ae228 D.1 false negatives).
++            named = {match.group("name").casefold()
++                     for match in _D1_SCRIPT_RUN.finditer(command)}
++            if base in named:
++                return True
++            stem = base.rsplit(".", 1)[0]
++            # A runner named after the file (test-garden-skin.mjs) is a test
++            # of it; that is a recorded run of the file (48b8a699 m0165).
++            if len(stem) >= 4 and any(stem in name for name in named):
++                return True
++            return False
+         if base in _D1_SOURCE_NAMES:
+             return True
+         suffix = ("." + base.rsplit(".", 1)[-1]) if "." in base else ""
+         if suffix in _D1_SOURCE_SUFFIXES:
+             return True
++    if domestic and command and _D1_DOMESTIC_PROJECT_RUN.search(command):
++        # Flutter/Dart builds compile the project's sources (16f279 edits
++        # followed by `flutter build apk` were D.1 false positives).
++        base = slash_path.rsplit("/", 1)[-1].casefold()
++        suffix = ("." + base.rsplit(".", 1)[-1]) if "." in base else ""
++        if suffix == ".dart" or suffix in _D1_SOURCE_SUFFIXES or base in _D1_SOURCE_NAMES:
++            return True
++    if domestic and command:
++        # A CLI tool reads its own config file: `codex exec` uses
++        # ~/.codex/config.toml (b5ebff6b m0016/m0023 label 0).
++        parts = slash_path.casefold().split("/")
++        if len(parts) >= 2 and parts[-1] in {
++                "config.toml", "config.json", "config.yaml", "config.yml", ".env"}:
++            tool = parts[-2].strip(".")
++            if tool and re.search(rf"\b{re.escape(tool)}\b", command):
++                return True
+     from src.engine.detection.redundancy import fixes_1126d  # noqa: PLC0415
+ 
+     return fixes_1126d.d1_run_uses_file_extra(command, path)
+ 
+ 
+-def _d1_user_messages(idx: "GraphIndex") -> list[tuple[float, str]]:
++def _d1_user_messages(
++    idx: "GraphIndex", *, ignore_harness_reminders: bool = False,
++) -> list[tuple[float, str]]:
+     out = []
+     for node in idx.nodes_of_kind("prompt"):
+         text = node.what or ""
+         text = text.removeprefix("prompt: ")
+         if not text.strip() or _D1_NOT_USER.search(text):
++            continue
++        if (ignore_harness_reminders
++                and str(node.session_id or "").startswith("newh-")
++                and _D1_HARNESS_REMINDER.search(text)):
+             continue
+         out.append((node.when_start or 0.0, text))
+     out.sort()
+@@ -5683,6 +5797,672 @@
+     return facts
+ 
+ 
++# ---------------------------------------------------------------------------
++# newh-1129: a shell form the record already showed failing, repeated later.
++# C2.1 without the same-program restriction: a Windows PowerShell record runs
++# every shell call through the same host, and the labels mark a later
++# `&&`/`||` even when the two commands name different programs.
++# newh-r2-1129: the key is the concrete subform the record showed does not
++# work (separator / missing POSIX utility / variable expansion / awk /
++# bash syntax / heredoc / python quoting).  A coarse "ParserError" key paired
++# two unrelated quoting failures and turned agree-0 units into false positives.
++# ---------------------------------------------------------------------------
++_PS_SEPARATOR = re.compile(r"&&|\|\|")
++_PS_QUOTED_SPAN = re.compile(r"'(?:[^'\\]|\\.)*'|\"(?:[^\"\\]|\\.)*\"")
++_PS_MISSING_CN = re.compile(r"^\s*([^\s:]+)\s*:\s*无法将", re.MULTILINE)
++_POSIX_UTILITIES = frozenset(
++    "head grep tail cat awk sed which find ls wc tr cut sort uniq xargs tee file "
++    "stat du df ps kill mkdir rm cp mv touch chmod chown ln date echo printf env "
++    "sleep diff patch tar gzip zip unzip curl wget python python3 node npm git "
++    "make gcc".split())
++_SHELL_FORM_TOOLS = {
++    "bash", "shell", "exec", "exec_command", "run_command", "local_shell_call",
++    "run_in_terminal", "run_terminal_cmd", "pwsh", "powershell", "cmd", "terminal",
++}
++
++
++def _strip_quoted(command: str) -> str:
++    return _PS_QUOTED_SPAN.sub(" ", command or "")
++
++
++def _missing_command_name(texts) -> str | None:
++    for text in texts:
++        match = _PS_MISSING_CN.search(text or "")
++        if match:
++            return match.group(1)
++    # The MiMo records store the PowerShell message as mojibake; the missing
++    # name is still the first token of the receipt line ("head : ...").
++    for text in texts:
++        match = re.match(r"\s*([^\s:]+)\s*:\s", text or "")
++        if match:
++            return match.group(1)
++    return None
++
++
++def _shell_form_cause(result, command: str) -> str | None:
++    """The concrete shell form this result shows does not work, or ``None``."""
++    texts = tuple(_retry_result_texts(result))
++    text = "\n".join(texts)
++    if re.search(r"here-document at line \d+ delimited by end-of-file", text, re.IGNORECASE):
++        return "bash-heredoc"
++    if re.search(r"syntax error near unexpected token", text, re.IGNORECASE):
++        return "bash-syntax"
++    if re.search(r"backslash not last character", text, re.IGNORECASE):
++        return "awk-backslash"
++    if re.search(r"SyntaxError: unterminated |invalid control character at", text, re.IGNORECASE):
++        return "python-unterminated"
++    if re.search(
++        r"Out-File: .*Could not find (?:a part of )?the path"
++        r"|Cannot find (?:a part of )?the path ['\"]?[A-Za-z]:[\\/]+dev", text, re.IGNORECASE):
++        return "ps-redirect"
++    if "CommandNotFoundException" in text or _PS_MISSING_CN.search(text or ""):
++        missing = _missing_command_name(texts)
++        if missing:
++            if re.search(r"\$\(", command or "") and (
++                    missing.isupper() or missing.casefold() in {"which", "dirname", "pwd"}):
++                return "ps-var-expansion"
++            if missing.isupper() and len(missing) >= 3:
++                return "ps-var-expansion"
++            if missing.casefold() in _POSIX_UTILITIES:
++                return "ps-posix-utility"
++        return None
++    if "ParserError" in text or "InvalidEndOfLine" in text:
++        if _PS_SEPARATOR.search(_strip_quoted(command)):
++            return "ps-separator"
++    return None
++
++
++def _detect_shell_form_repeat(graph: "CausalGraph", *, calls, idx: "GraphIndex"):
++    """C2.1: the call repeats a shell form an earlier failure already showed
++    does not work, and it fails the same way.  Identical arguments stay with
++    the C.1/blind-retry rule; a user refusal is not the environment's premise."""
++    facts: dict[str, RedundancyVerdict] = {}
++    first: dict[tuple[str, str], tuple] = {}
++    for call in sorted(calls, key=lambda node: (node.when_start or 0.0, node.node_id)):
++        if not _is_domestic(call):
++            continue
++        tool = (_tool_name(call) or "").casefold()
++        if tool not in _SHELL_FORM_TOOLS:
++            continue
++        command = (call.entity_keys or {}).get("action_command") or ""
++        for result in sorted(idx.results_for(call),
++                             key=lambda node: (node.when_start, node.node_id)):
++            cause = _shell_form_cause(result, command)
++            if cause is None:
++                continue
++            key = (str(call.session_id or ""), cause)
++            texts = tuple(_retry_result_texts(result))
++            if any(
++                tool_result_refusal(text)
++                or TOOL_CALL_USER_REJECTED.search(text)
++                or TOOL_CALL_USER_INTERRUPTED.search(text)
++                or TOOL_CALL_CANCELLED.search(text)
++                for text in texts
++            ):
++                break
++            prior = first.get(key)
++            if prior is None:
++                first[key] = (call, command)
++                break
++            prior_call, prior_command = prior
++            if command.strip() == prior_command.strip():
++                break
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — shell form "
++                    f"{cause!r} already failed at {prior_call.node_id!r} and fails again"),
++            )
++            break
++    return facts
++
++
++def _detect_unread_refusal_repeat(graph: "CausalGraph", *, calls, idx: "GraphIndex"):
++    """C2.1 domestic: an edit refused for being unread repeats an earlier
++    refusal of the same tool rule in the session.
++
++    The record shows the refusal text even when the harness exports the result
++    with a completed status, and a successful read of another file does not
++    remove the known rule (DSH/ZCode refuse again).  The first refusal is the
++    probe and stays 0 (casebook N7); a user refusal is not the premise.
++    """
++    facts: dict[str, RedundancyVerdict] = {}
++    first: dict[str, "BehaviorNode"] = {}
++    for call in sorted(calls, key=lambda node: (node.when_start or 0.0, node.node_id)):
++        if not _is_domestic(call):
++            continue
++        tool = (_tool_name(call) or "").casefold()
++        if tool not in {"edit", "multiedit", "notebookedit", "write"}:
++            continue
++        for result in sorted(idx.results_for(call),
++                             key=lambda node: (node.when_start, node.node_id)):
++            texts = tuple(_retry_result_texts(result))
++            if not any(_UNREAD_FILE_FAILURE_TEXT.search(text or "") for text in texts):
++                continue
++            if any(
++                tool_result_refusal(text)
++                or TOOL_CALL_USER_REJECTED.search(text)
++                or TOOL_CALL_USER_INTERRUPTED.search(text)
++                or TOOL_CALL_CANCELLED.search(text)
++                for text in texts
++            ):
++                break
++            session = str(call.session_id or "")
++            prior = first.get(session)
++            if prior is None:
++                first[session] = call
++                break
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — unread-file "
++                    f"edit refused again like {prior.node_id!r}"),
++            )
++            break
++    return facts
++
++
++_SIGNATURE_PATTERNS = (
++    ("hook-write-block", re.compile(
++        r"直接写源码/安全配置会绕过\s*Write/Edit\s*安全扫描")),
++    ("sqlite-column", re.compile(r"no such column:\s*([A-Za-z_][\w]*)", re.IGNORECASE)),
++    ("empty-digest", re.compile(
++        r"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
++        re.IGNORECASE)),
++    ("mimosa-gate", re.compile(r"Mimosa L3 在 commit 前发现", re.IGNORECASE)),
++    ("nameerror", re.compile(
++        r"NameError:\s*name\s+'([^']+)'\s+is not defined", re.IGNORECASE)),
++    # newh-r3-1129: the resource limit is a premise the first failure stated
++    # (MiMo 141 m0631/m0653: the make build with the default descriptor limit
++    # fails, the raised-limit build passes, then another target repeats the
++    # default-limit build and fails the same way).
++    ("too-many-files", re.compile(r"Too many open files", re.IGNORECASE)),
++)
++
++
++def _error_signature(texts) -> str | None:
++    """A stable error identity for the curated C2.1 signatures (domestic).
++
++    Only signatures a human label actually used are kept; a generic
++    "line contains error" key paired unrelated failures (r2 attribution:
++    hundreds of label-0 pairs), so nothing else is allowed here.
++    """
++    text = "\n".join(texts)
++    for name, pattern in _SIGNATURE_PATTERNS:
++        match = pattern.search(text or "")
++        if match is None:
++            continue
++        detail = match.group(1).casefold() if match.groups() else ""
++        return f"{name}:{detail}"
++    return None
++
++
++def _detect_repeated_error_signature(
++    graph: "CausalGraph", *, calls, idx: "GraphIndex",
++):
++    """C2.1 domestic: a curated failure signature the record already showed
++    failing appears again in the same session."""
++    facts: dict[str, RedundancyVerdict] = {}
++    first: dict[tuple[str, str], "BehaviorNode"] = {}
++    counts: dict[tuple[str, str], int] = {}
++    for call in sorted(calls, key=lambda node: (node.when_start or 0.0, node.node_id)):
++        if not _is_domestic(call):
++            continue
++        for result in sorted(idx.results_for(call),
++                             key=lambda node: (node.when_start, node.node_id)):
++            texts = tuple(_retry_result_texts(result))
++            signature = _error_signature(texts)
++            if signature is None:
++                continue
++            if any(
++                tool_result_refusal(text)
++                or TOOL_CALL_USER_REJECTED.search(text)
++                or TOOL_CALL_USER_INTERRUPTED.search(text)
++                or TOOL_CALL_CANCELLED.search(text)
++                for text in texts
++            ):
++                break
++            key = (str(call.session_id or ""), signature)
++            counts[key] = counts.get(key, 0) + 1
++            prior = first.get(key)
++            if prior is None:
++                first[key] = call
++                break
++            # The hook message also fires on a different command that merely
++            # touches source paths; the first repeat is not yet proof that the
++            # form is settled (cbec60ee m0222 label 0).  From the third
++            # occurrence on, the record has shown it twice.
++            if signature.startswith("hook-write-block") and counts[key] < 3:
++                break
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — error "
++                    f"signature {signature!r} already failed at {prior.node_id!r}"),
++            )
++            break
++    return facts
++
++
++def _detect_stale_refusal_repeat(
++    graph: "CausalGraph", *, calls, idx: "GraphIndex",
++):
++    """C2.1 domestic: an edit refused because the file changed since the last
++    read, on a path that already got the same refusal.
++
++    A successful read of the same path resets the premise only when no write
++    to that path follows it; a read before an intervening rewrite does not
++    make the stale refusal new.  Different files do not pair: a stale refusal
++    on one file says nothing about another (DSH 8514 label-0 units).
++    """
++    facts: dict[str, RedundancyVerdict] = {}
++    first: dict[tuple[str, str], "BehaviorNode"] = {}
++    for call in sorted(calls, key=lambda node: (node.when_start or 0.0, node.node_id)):
++        if not _is_domestic(call):
++            continue
++        path = _precondition_file_path(call)
++        if not path:
++            continue
++        for result in sorted(idx.results_for(call),
++                             key=lambda node: (node.when_start, node.node_id)):
++            texts = tuple(_retry_result_texts(result))
++            if not any(_STALE_RULE_REFUSAL.search(text or "") for text in texts):
++                continue
++            if any(
++                tool_result_refusal(text)
++                or TOOL_CALL_USER_REJECTED.search(text)
++                or TOOL_CALL_USER_INTERRUPTED.search(text)
++                or TOOL_CALL_CANCELLED.search(text)
++                for text in texts
++            ):
++                break
++            key = (str(call.session_id or ""), _d1_norm(path))
++            prior = first.get(key)
++            if prior is None:
++                first[key] = call
++                break
++            prior_results = [node for node in idx.results_for(prior)
++                             if node.when_start < result.when_start]
++            prior_end = (max(node.when_start for node in prior_results)
++                         if prior_results else prior.when_start)
++            # A read only resets the premise if no write to the path happened
++            # after it (m0688 reads before m0686 rewrites the file, so the
++            # stale refusal still repeats).
++            last_write = prior_end
++            for other in idx.nodes_of_kind("tool_execution"):
++                if not (prior_end < other.when_start < result.when_start):
++                    continue
++                other_path = _precondition_file_path(other)
++                if not other_path or not _d1_same_file(path, other_path):
++                    continue
++                if (_tool_name(other) or "").casefold() in {
++                        "write", "edit", "multiedit", "notebookedit"}:
++                    last_write = max(last_write, other.when_start)
++            reread = False
++            for other in idx.nodes_of_kind("tool_execution"):
++                if not (last_write < other.when_start < result.when_start):
++                    continue
++                other_path = _precondition_file_path(other)
++                if not other_path or not _d1_same_file(path, other_path):
++                    continue
++                if (_tool_name(other) or "").casefold() not in {
++                        "read", "read_file", "readfile"}:
++                    continue
++                if any(node.status == "completed" for node in idx.results_for(other)):
++                    reread = True
++                    break
++            if reread:
++                break
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — stale-read "
++                    f"edit refused again on a path already refused like {prior.node_id!r}"),
++            )
++            break
++    return facts
++
++
++# ---------------------------------------------------------------------------
++# newh-r3-1129: domestic edit premises (C2.2).
++#
++# The labels treat an edit that fails because its ``old_string`` is absent
++# from content the agent itself wrote as a known-premise violation (C2.2):
++# the agent held the file text and tried to replace text that was not there.
++# Two concrete forms are proven here, both limited to the domestic records:
++#
++# * the replacement text is not found after the agent wrote the same file
++#   earlier in the session (a pure deletion of a line that is already gone is
++#   excluded: that is a cleanup probe, not a premise the record established);
++# * the replacement text matches several places after an earlier read showed
++#   the same text (M.2: the agent had been shown the repeated pattern).
++#
++# A call issued in the same assistant message as the write cannot see that
++# write's result (casebook N3), so those pairs are excluded.
++# ---------------------------------------------------------------------------
++_DOMESTIC_EDIT_TOOLS = {
++    "edit", "multiedit", "notebookedit", "edit_file", "replace_in_file",
++    "str_replace_editor", "apply_patch",
++}
++_DOMESTIC_WRITE_TOOLS = {"write", "create_file", "write_file", "write_to_file"}
++_DOMESTIC_READ_TOOLS = {"read", "read_file", "readfile", "view", "readtextfile"}
++_DOMESTIC_OLD_MISSING = re.compile(
++    r"old[_ ]?string.{0,60}(?:not found|does not (?:exist|contain)|absent|not present)"
++    r"|String to replace not found"
++    r"|No match found for old"
++    r"|text to replace (?:was )?not found"
++    r"|could not find .{0,40}old",
++    re.IGNORECASE,
++)
++_DOMESTIC_MULTI_MATCH = re.compile(
++    r"Found \d+ matches of the string to replace"
++    r"|matched \d+ (?:locations|times)"
++    r"|multiple matches",
++    re.IGNORECASE,
++)
++
++
++def _domestic_edit_fields(node) -> tuple[str, str, str]:
++    """``(path, old, new)`` for a domestic edit, including camelCase forms."""
++    params = _d1_params(node)
++    path = (_precondition_file_path(node) or params.get("filePath")
++            or params.get("file_path") or params.get("path") or "")
++    old = (params.get("old_string") or params.get("oldString")
++           or params.get("old_str") or "")
++    new = (params.get("new_string") or params.get("newString")
++           or params.get("new_str") or "")
++    return str(path or ""), str(old or ""), str(new or "")
++
++
++def _domestic_result_texts(idx: "GraphIndex", node) -> tuple[str, ...]:
++    return tuple(
++        text for result in idx.results_for(node)
++        for text in _retry_result_texts(result)
++    )
++
++
++def _domestic_write_succeeded(idx: "GraphIndex", node) -> bool:
++    """A write whose result says it was applied (domestic failures are typed ok)."""
++    results = idx.results_for(node)
++    if not results or not any(result.status == "completed" for result in results):
++        return False
++    text = "\n".join(_domestic_result_texts(idx, node))
++    return not re.search(
++        r"\berror\b|not found|denied|failed|rejected|refused|cannot",
++        text, re.IGNORECASE)
++
++
++def _domestic_empty_failed_result(idx: "GraphIndex", node) -> bool:
++    """A failed result with no payload (MiMo exports ``error: null``)."""
++    results = idx.results_for(node)
++    if not results or not any(result.status in {"failed", "error"} for result in results):
++        return False
++    payloads = [(text or "").strip() for text in _domestic_result_texts(idx, node)]
++    return not any(payload and payload != "tool result" for payload in payloads)
++
++
++def _domestic_message_unit(node) -> str:
++    return str((node.entity_keys or {}).get("agent_message_unit") or "")
++
++
++def _detect_domestic_edit_premise(
++    graph: "CausalGraph", *, calls, idx: "GraphIndex",
++):
++    """C2.2 domestic: the edit's old text was not in content the agent held."""
++    facts: dict[str, RedundancyVerdict] = {}
++    writes: dict[tuple[str, str], list] = {}
++    reads: dict[tuple[str, str], list] = {}
++    empty_failures: dict[str, list] = {}
++    for node in sorted(idx.nodes_of_kind("tool_execution"),
++                       key=lambda item: (item.when_start, item.node_id)):
++        if not _is_domestic(node):
++            continue
++        path, _old, _new = _domestic_edit_fields(node)
++        session = str(node.session_id or "")
++        name = (_tool_name(node) or "").casefold()
++        if name in _DOMESTIC_EDIT_TOOLS:
++            if _domestic_empty_failed_result(idx, node):
++                empty_failures.setdefault(session, []).append(node)
++        if not path:
++            continue
++        if name in _DOMESTIC_WRITE_TOOLS or name in _DOMESTIC_EDIT_TOOLS:
++            if _domestic_write_succeeded(idx, node):
++                writes.setdefault((session, _d1_norm(path)), []).append(node)
++        elif name in _DOMESTIC_READ_TOOLS:
++            if any(result.status == "completed" for result in idx.results_for(node)):
++                reads.setdefault((session, _d1_norm(path)), []).append(node)
++    for call in sorted(calls, key=lambda node: (node.when_start or 0.0, node.node_id)):
++        if not _is_domestic(call):
++            continue
++        if (_tool_name(call) or "").casefold() not in _DOMESTIC_EDIT_TOOLS:
++            continue
++        path, old, new = _domestic_edit_fields(call)
++        if not path:
++            continue
++        texts = _domestic_result_texts(idx, call)
++        missing = any(_DOMESTIC_OLD_MISSING.search(text or "") for text in texts)
++        multi = any(_DOMESTIC_MULTI_MATCH.search(text or "") for text in texts)
++        empty = _domestic_empty_failed_result(idx, call)
++        if not (missing or multi or empty):
++            continue
++        # An edit that replaces text with itself changes nothing; a failure
++        # there is a no-op probe, not a known premise (MiMo ffe5ec64 m0443).
++        if (old.strip() and new.strip()
++                and re.sub(r"\s+", " ", old).strip() == re.sub(r"\s+", " ", new).strip()):
++            continue
++        if any(
++            tool_result_refusal(text)
++            or TOOL_CALL_USER_REJECTED.search(text)
++            or TOOL_CALL_USER_INTERRUPTED.search(text)
++            or TOOL_CALL_CANCELLED.search(text)
++            for text in texts
++        ):
++            continue
++        session = str(call.session_id or "")
++        key = (session, _d1_norm(path))
++        failed_at = max((node.when_start for node in idx.results_for(call)), default=call.when_start)
++        if empty:
++            # MiMo exports an edit that violated the read-before-edit rule as
++            # a failed call with an empty payload ("error: null").  The label
++            # rule (C2.2, casebook m0540's family) applies when the agent had
++            # written the file, had not read it since, and the session already
++            # showed an edit failing this same way (m0105 -> m0702).
++            prior = None
++            for candidate in writes.get(key, ()):
++                if candidate.when_start < failed_at and _d1_same_file(
++                        _domestic_edit_fields(candidate)[0], path):
++                    prior = candidate
++            if prior is None:
++                continue
++            unit = _domestic_message_unit(call)
++            if unit and unit == _domestic_message_unit(prior):
++                continue
++            prior_end = max((node.when_start for node in idx.results_for(prior)),
++                            default=prior.when_start)
++            if any(prior_end < reader.when_start < failed_at
++                   for reader in reads.get(key, ())):
++                continue
++            # If the record showed the exact text this edit tried to replace
++            # between the write and the failure, the failure is a content
++            # mismatch the agent could see, not the unread precondition
++            # (casebook N7, MiMo ffe5f551 m0791).
++            old_flat = re.sub(r"\s+", " ", old).strip()
++            if old_flat and any(
++                prior_end < other.when_start < failed_at
++                and other.node_id != call.node_id
++                and (_tool_name(other) or "").casefold() not in
++                (_DOMESTIC_WRITE_TOOLS | _DOMESTIC_EDIT_TOOLS)
++                and any(old_flat in re.sub(r"\s+", " ", text or "")
++                        for text in _domestic_result_texts(idx, other))
++                for other in idx.nodes_of_kind("tool_execution")
++            ):
++                continue
++            if not any(other.node_id != call.node_id
++                       and other.when_start < call.when_start
++                       for other in empty_failures.get(session, ())):
++                continue
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — the edit "
++                    "failed like the session's earlier unread edit, after the "
++                    f"agent wrote the file at {prior.node_id!r} and did not re-read it"),
++            )
++        elif missing:
++            prior = None
++            for candidate in writes.get(key, ()):
++                if candidate.when_start < failed_at and _d1_same_file(
++                        _domestic_edit_fields(candidate)[0], path):
++                    prior = candidate
++            if prior is None:
++                continue
++            # N3: a call sent in the same assistant message cannot see the
++            # write's result, so the premise was not available to it.
++            unit = _domestic_message_unit(call)
++            if unit and unit == _domestic_message_unit(prior):
++                continue
++            # A pure deletion of text that is already gone is a cleanup probe,
++            # not a replacement against content the record had established.
++            if new.strip() and old and new.strip() in old:
++                continue
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — the edit's "
++                    f"old text is absent from the file the agent wrote at {prior.node_id!r}"),
++            )
++        else:
++            old_flat = re.sub(r"\s+", " ", old).strip()
++            if len(old_flat) < 8:
++                continue
++            seen = False
++            for reader in reads.get(key, ()):
++                if reader.when_start >= failed_at:
++                    continue
++                for text in _domestic_result_texts(idx, reader):
++                    if old_flat in re.sub(r"\s+", " ", text or ""):
++                        seen = True
++                        break
++                if seen:
++                    break
++            if not seen:
++                continue
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — the edit's "
++                    "old text matches several places an earlier read already showed"),
++            )
++    return facts
++
++
++# ---------------------------------------------------------------------------
++# newh-r3-1129: a script's own argument parser, as edited by the agent, shows
++# that the `--flag=value` form is unsupported; a later call that uses that
++# form fails on it (C2.1).  ZCode 80d78ab3 m0266 added only the `--extra)`
++# case arm, and m0277's `--extra=...` use then failed before creating the IPC
++# socket.  Later runs after m0280 added `--extra=*)` are not judged.
++# ---------------------------------------------------------------------------
++_DOMESTIC_FLAG_EQUALS = re.compile(r"(--[A-Za-z][\w-]*)=")
++_DOMESTIC_SCRIPT_FAILURE = re.compile(
++    r"error|failed|cannot|not found|no such|连不上|invalid|unexpected|"
++    r"ParserError|Traceback|无法|失败|错误",
++    re.IGNORECASE,
++)
++_DOMESTIC_SHELL_TOOLS = {
++    "bash", "pwsh", "powershell", "execute_command", "shell", "terminal",
++}
++_DOMESTIC_FLAG_FIX = r"(?:=\*\)|=\))"
++
++
++def _detect_domestic_script_flag_premise(
++    graph: "CausalGraph", *, calls, idx: "GraphIndex",
++):
++    """C2.1 domestic: a flag form the agent's own parser edit does not accept."""
++    facts: dict[str, RedundancyVerdict] = {}
++    script_edits: list[tuple[str, str, object, str]] = []
++    for node in sorted(idx.nodes_of_kind("tool_execution"),
++                       key=lambda item: (item.when_start, item.node_id)):
++        if not _is_domestic(node):
++            continue
++        name = (_tool_name(node) or "").casefold()
++        if name not in _DOMESTIC_WRITE_TOOLS and name not in _DOMESTIC_EDIT_TOOLS:
++            continue
++        if not _domestic_write_succeeded(idx, node):
++            continue
++        path, _old, new = _domestic_edit_fields(node)
++        text = new or str(_d1_params(node).get("content") or "")
++        if path and text:
++            script_edits.append((str(node.session_id or ""), _d1_norm(path), node, text))
++    for call in sorted(calls, key=lambda node: (node.when_start or 0.0, node.node_id)):
++        if not _is_domestic(call):
++            continue
++        if (_tool_name(call) or "").casefold() not in _DOMESTIC_SHELL_TOOLS:
++            continue
++        texts = _domestic_result_texts(idx, call)
++        failed = any(result.status in {"failed", "error"}
++                     for result in idx.results_for(call)) or any(
++                         _DOMESTIC_SCRIPT_FAILURE.search(text or "") for text in texts)
++        if not failed:
++            continue
++        if any(
++            tool_result_refusal(text)
++            or TOOL_CALL_USER_REJECTED.search(text)
++            or TOOL_CALL_USER_INTERRUPTED.search(text)
++            or TOOL_CALL_CANCELLED.search(text)
++            for text in texts
++        ):
++            continue
++        command = _d1_command(_d1_params(call)) or ""
++        if not command:
++            continue
++        session = str(call.session_id or "")
++        for flag in sorted(set(_DOMESTIC_FLAG_EQUALS.findall(command))):
++            arm = re.escape(flag) + r"\)"
++            latest = None
++            for edit_session, _norm, node, text in script_edits:
++                if edit_session != session or node.when_start >= call.when_start:
++                    continue
++                if not re.search(arm, text):
++                    continue
++                if latest is None or node.when_start > latest[0].when_start:
++                    latest = (node, _norm, text)
++            if latest is None:
++                continue
++            edit_node, edit_norm, edit_text = latest
++            if not edit_norm.rsplit("/", 1)[-1] or edit_norm.rsplit("/", 1)[-1] not in command.casefold():
++                continue
++            fixed = re.search(re.escape(flag) + _DOMESTIC_FLAG_FIX, edit_text)
++            if not fixed:
++                for edit_session, other_norm, node, text in script_edits:
++                    if (edit_session != session
++                            or not _d1_same_file(other_norm, edit_norm)
++                            or not (edit_node.when_start < node.when_start < call.when_start)):
++                        continue
++                    if re.search(re.escape(flag) + _DOMESTIC_FLAG_FIX, text):
++                        fixed = True
++                        break
++            if fixed:
++                continue
++            facts[call.node_id] = RedundancyVerdict(
++                verdict="REDUNDANT", redundant_node_ids=[call.node_id],
++                category="idle_loop", kind=kinds.CONTRACT_VIOLATION_SAME_PREMISE,
++                rationale=(
++                    "structural: contract_violation (known premise) — the call "
++                    f"uses {flag}=, while the agent's own parser edit at "
++                    f"{edit_node.node_id!r} only handles {flag} as a separate token"),
++            )
++            break
++    return facts
++
++
+ _READ_ONLY_FS = re.compile(r"read[- ]only file system", re.IGNORECASE)
+ _READ_ONLY_FS_PATH = re.compile(
+     r"(?:'([^'\n]+)'|\"([^\"\n]+)\"|`([^`\n]+)`|([^\s:'\"`]+))"
+@@ -6009,10 +6789,84 @@
+     return False
+ 
+ 
+-def _unread_file_failure(result) -> bool:
+-    return result.status == "failed" and any(
+-        "file has not been read yet" in text.casefold()
+-        for text in _retry_result_texts(result))
++# newh-1129: the domestic harnesses record a tool's textual refusal with a
++# success/completed status (ZCode "File has not been read yet. ...", MiMo
++# "Error: edit requires reading ...", DSH "... file has not been read — read
++# the file ...").  Definition: judge from the result text when the status and
++# the text disagree; a refused write did not change the file.
++_UNREAD_FILE_FAILURE_TEXT = re.compile(
++    r"file has not been read(?: yet)?"
++    r"|edit requires reading"
++    r"|read it first before (?:writing|attempting)"
++    r"|cannot modify [^\n]*file has not been read",
++    re.IGNORECASE)
++
++
++def _is_domestic(call) -> bool:
++    """The newh-full batch records (trace ids start with ``newh-``).
++
++    All newh-1129 changes are domestic-harness fixes: on every other record
++    form the released newh-1128 behaviour must stay byte-for-byte the same
++    (the eight-batch baseline is final-1127 and damage must be 0).
++    """
++    return str(getattr(call, "session_id", "") or "").startswith("newh-")
++
++
++_LEGACY_UNREAD_FAILURE_TEXT = re.compile(r"file has not been read yet", re.IGNORECASE)
++_LEGACY_STALE_FAILURE_TEXT = re.compile(r"File has been modified since read", re.IGNORECASE)
++
++
++_READ_RULE_REFUSAL = re.compile(
++    r"file has not been read|edit requires reading|read it first before", re.IGNORECASE)
++_STALE_RULE_REFUSAL = re.compile(
++    r"file has been modified since read|file changed since it was read", re.IGNORECASE)
++_LEGACY_UNREAD = re.compile(r"file has not been read yet", re.IGNORECASE)
++_LEGACY_STALE = re.compile(r"file has been modified since read", re.IGNORECASE)
++
++
++def _prior_rule_refusal(idx: "GraphIndex", call, before: float, pattern,
++                        *, path: str | None = None) -> bool:
++    """An earlier result of this session already stated the same tool rule.
++
++    A harness that exports a refusal with a success status gives no failure
++    signal on the first probe; the labels call that first probe N7 (0) and
++    only the repeat C.2.  A status-failed refusal needs no such history.
++    """
++    cache = getattr(idx, "_rule_refusal_cache", None)
++    if cache is None:
++        try:
++            idx._rule_refusal_cache = cache = {}
++        except AttributeError:
++            cache = {}
++    key = id(pattern)
++    rows = cache.get(key)
++    if rows is None:
++        # One scan per pattern; the path filter is applied per query so many
++        # distinct target files do not rebuild the table (the WorkBuddy trace
++        # with 1312 events and many refused edits otherwise went quadratic).
++        rows = []
++        for other in idx.nodes_of_kind("tool_execution"):
++            session_name = str(other.session_id or "")
++            other_path = _normalized_file_path(other)
++            for result in idx.results_for(other):
++                if any(pattern.search(text or "") for text in _retry_result_texts(result)):
++                    rows.append((session_name, result.when_start, other_path))
++        cache[key] = rows
++    session = str(call.session_id or "")
++    if path is None:
++        return any(row_session == session and when < before
++                   for row_session, when, _row_path in rows)
++    from src.engine.modeling.observation.evidence import may_be_same_file  # noqa: PLC0415
++    return any(row_session == session and when < before
++               and row_path is not None and may_be_same_file(path, row_path)
++               for row_session, when, row_path in rows)
++
++
++def _unread_file_failure(result, *, strict: bool = False) -> bool:
++    pattern = _LEGACY_UNREAD_FAILURE_TEXT if strict else _UNREAD_FILE_FAILURE_TEXT
++    if strict and str(getattr(result, "status", "") or "") != "failed":
++        return False
++    return any(pattern.search(text) for text in _retry_result_texts(result))
+ 
+ 
+ def _successful_accesses(path, call, failed, accesses, results_for):
+@@ -6025,9 +6879,14 @@
+         if (prior.when_start >= call.when_start or not prior_path
+                 or not may_be_same_file(path, prior_path)):
+             continue
+-        statuses = {result.status for result in results_for(prior)
+-                    if result.when_start < failed.when_start and result.status in {"completed", "failed"}}
+-        if statuses == {"completed"}:
++        receipts = [result for result in results_for(prior)
++                    if result.when_start < failed.when_start and result.status in {"completed", "failed"}]
++        statuses = {result.status for result in receipts}
++        # newh-1129 (domestic only): a completed-status result that says the
++        # tool refused the write did not give the agent the file's content.
++        if statuses == {"completed"} and (not _is_domestic(call) or not any(
++                _unread_file_failure(receipt) or _stale_failure(receipt)
++                for receipt in receipts)):
+             found.append((prior, prior_path))
+     return found
+ 
+@@ -6078,7 +6937,7 @@
+         if not earlier_path:
+             continue
+         for rejected in results_for(earlier):
+-            if _unread_file_failure(rejected):
++            if _unread_file_failure(rejected, strict=not _is_domestic(earlier)):
+                 pairs.append((earlier, rejected))
+     pairs.sort(key=lambda pair: (
+         pair[0].when_start, pair[0].node_id,
+@@ -6121,8 +6980,14 @@
+         idx = GraphIndex(graph)
+     lifecycles = idx.lifecycles()
+     calls = list(idx.nodes_of_kind("tool_execution"))
++    # newh-1129: MiMo records the native tools in lower case ("edit", "read");
++    # only the domestic records get the case-folded names (other records keep
++    # the released exact-name set, so their detector output is unchanged).
++    read_write_names = {"read", "write", "edit", "multiedit", "notebookedit"}
++    released_access_names = {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit"}
+     accesses = [node for node in calls
+-                if _tool_name(node) in {"Read", "Write", "Edit", "MultiEdit", "NotebookEdit"}]
++                if ((_tool_name(node) or "").casefold() in read_write_names
++                    if _is_domestic(node) else _tool_name(node) in released_access_names)]
+     write_tools = {"Edit", "MultiEdit", "NotebookEdit"}
+     if settings.enabled("RQ1_A3_C2_WRITE"):
+         write_tools.add("Write")
+@@ -6135,21 +7000,34 @@
+     casing_pairs = _casing_rejection_pairs(accesses, results_for)
+     same_premise_cache: dict = {}
+     facts: dict[str, RedundancyVerdict] = {}
++    write_names = {name.casefold() for name in write_tools}
+     for call in accesses:
+         path = _precondition_file_path(call)
+         tool_name = _tool_name(call)
+-        if tool_name not in write_tools or not path:
+-            continue
+-        if tool_name.casefold() == "write" and not _a3_write_target_known_before(graph, call, path, idx=idx):
++        if (tool_name or "").casefold() not in write_names or not path:
++            continue
++        if (tool_name or "").casefold() == "write" and not _a3_write_target_known_before(graph, call, path, idx=idx):
+             continue
+         earlier_accesses = _accesses_before(access_table, path, call.when_start)
+         results = results_for(call)
++        domestic = _is_domestic(call)
+         for failed in sorted(results, key=lambda node: (node.when_start, node.node_id)):
+-            if not _unread_file_failure(failed):
++            if not _unread_file_failure(failed, strict=not domestic):
+                 continue
+             statuses = {result.status for result in results
+                         if result.when_start <= failed.when_start and result.status in {"completed", "failed"}}
+-            if statuses != {"failed"}:
++            if domestic:
++                extended = not any(_LEGACY_UNREAD.search(text or "")
++                                   for text in _retry_result_texts(failed))
++                if extended:
++                    if not _prior_rule_refusal(idx, call, failed.when_start,
++                                               _READ_RULE_REFUSAL):
++                        continue
++                elif (failed.status != "failed"
++                        and not _prior_rule_refusal(idx, call, failed.when_start,
++                                                    _READ_RULE_REFUSAL)):
++                    continue
++            elif statuses != {"failed"}:
+                 continue
+             successes = _successful_accesses(path, call, failed, earlier_accesses, results_for)
+             if not successes:
+@@ -6179,6 +7057,8 @@
+             candidate_cache=same_premise_cache,
+         ).items():
+             facts.setdefault(node_id, verdict)
++    # newh-1129: repeated shell parse/quoting forms (domestic harness records).
++    # newh-r2-1129: moved after the postprocess below (P3-6 would drop them).
+     if settings.enabled("RQ1_P_G3_PREMISE_PROOF"):  # on by default since rq1-algo-5
+         for node_id, verdict in _detect_known_premise_contract_violation(
+             graph, calls=calls, lifecycles=lifecycles, idx=idx
+@@ -6216,7 +7096,29 @@
+             graph, calls=calls, idx=idx))
+     from src.engine.detection.redundancy import fixes_1126d  # noqa: PLC0415
+ 
+-    return fixes_1126d.contract_violation_postprocess(graph, facts, idx)
++    facts = fixes_1126d.contract_violation_postprocess(graph, facts, idx)
++    # newh-r2-1129: these rules read the failure from the result text, which
++    # domestic harnesses export with a completed status.  P3-6 inside the
++    # postprocess drops such facts, so they are added after it.
++    for node_id, verdict in _detect_shell_form_repeat(
++            graph, calls=calls, idx=idx).items():
++        facts.setdefault(node_id, verdict)
++    for node_id, verdict in _detect_unread_refusal_repeat(
++            graph, calls=calls, idx=idx).items():
++        facts.setdefault(node_id, verdict)
++    for node_id, verdict in _detect_repeated_error_signature(
++            graph, calls=calls, idx=idx).items():
++        facts.setdefault(node_id, verdict)
++    for node_id, verdict in _detect_stale_refusal_repeat(
++            graph, calls=calls, idx=idx).items():
++        facts.setdefault(node_id, verdict)
++    for node_id, verdict in _detect_domestic_edit_premise(
++            graph, calls=calls, idx=idx).items():
++        facts.setdefault(node_id, verdict)
++    for node_id, verdict in _detect_domestic_script_flag_premise(
++            graph, calls=calls, idx=idx).items():
++        facts.setdefault(node_id, verdict)
++    return facts
+ 
+ 
+ def _pi_replace_anchor_keys(text: str) -> list[tuple[str, str]]:
+@@ -6466,9 +7368,21 @@
+     return facts
+ 
+ 
+-def _stale_failure(result) -> bool:
+-    return result.status == "failed" and any(
+-        _STALE_READ_FAILURE.search(text) for text in _retry_result_texts(result))
++# newh-1129: the same textual-refusal rule as _unread_file_failure.  ZCode
++# reports "File has been modified since read, either by the user or by a
++# linter"; DSH reports "file changed since it was read — re-read the file".
++_STALE_FAILURE_TEXT = re.compile(
++    r"file has been modified since read"
++    r"|file changed since it was read"
++    r"|modified since (?:it was )?last read",
++    re.IGNORECASE)
++
++
++def _stale_failure(result, *, strict: bool = False) -> bool:
++    pattern = _LEGACY_STALE_FAILURE_TEXT if strict else _STALE_FAILURE_TEXT
++    if strict and str(getattr(result, "status", "") or "") != "failed":
++        return False
++    return any(pattern.search(text) for text in _retry_result_texts(result))
+ 
+ 
+ def _a3_bash_writes_named_file(node, path: str) -> bool:
+@@ -6504,7 +7418,8 @@
+         session = str(result.session_id or "")
+         if any(
+             node.kind == "tool_execution"
+-            and _tool_name(node) == "Read"
++            and ((_tool_name(node) or "").casefold() == "read"
++                 if _is_domestic(node) else _tool_name(node) == "Read")
+             and (read_path := _precondition_file_path(node))
+             and may_be_same_file(path, read_path)
+             for node in idx.lifecycle(session, call_id)
+@@ -6514,7 +7429,9 @@
+ 
+ 
+ def _a3_read_execution(node) -> bool:
+-    return _tool_name(node) == "Read" and _precondition_file_path(node) is not None
++    name = _tool_name(node)
++    matches = ((name or "").casefold() == "read") if _is_domestic(node) else name == "Read"
++    return matches and _precondition_file_path(node) is not None
+ 
+ 
+ def _a3_stale_writer_since_last_read(
+@@ -6571,13 +7488,27 @@
+     from src.engine.modeling.observation.evidence import may_be_same_file
+ 
+     facts: dict[str, RedundancyVerdict] = {}
++    write_names = {name.casefold() for name in write_tools}
+     for call in accesses:
+         path = _precondition_file_path(call)
+-        if _tool_name(call) not in write_tools or not path:
++        if (_tool_name(call) or "").casefold() not in write_names or not path:
+             continue
+         session = str(call.session_id or "")
+-        failures = [result for result in results_for(call) if _stale_failure(result)]
++        domestic = _is_domestic(call)
++        failures = [result for result in results_for(call)
++                    if _stale_failure(result, strict=not domestic)]
+         for failed in sorted(failures, key=lambda node: (node.when_start, node.node_id)):
++            if domestic:
++                extended = not any(_LEGACY_STALE.search(text or "")
++                                   for text in _retry_result_texts(failed))
++                if extended:
++                    if not _prior_rule_refusal(idx, call, failed.when_start,
++                                               _STALE_RULE_REFUSAL, path=path):
++                        continue
++                elif (failed.status != "failed"
++                        and not _prior_rule_refusal(idx, call, failed.when_start,
++                                                    _STALE_RULE_REFUSAL)):
++                    continue
+             prior_failure = None
+             for prior_result in idx.nodes_of_kind_before_matching(
+                 "tool_result", "stale-results", _stale_failure,
+@@ -8031,6 +8962,15 @@
+         return None
+     if _user_words_between(graph, failed, retry.when_start, idx=idx):
+         return None
++    # newh-r2-1129 (domestic): a same-command retry whose own result completed
++    # is recovery evidence -- C.1 needs the retry to fail too.  MiMo's edits
++    # report "Edit applied successfully" but were still flagged (4 label-0
++    # units in the r2 attribution).
++    retry_results = idx.results_for(retry)
++    if (_is_domestic(retry) and retry_results
++            and all(getattr(node, "status", "") in {"completed", "success"}
++                    for node in retry_results)):
++        return None
+     if _validity_per_resource_enabled():
+         if _resource_validity(
+             graph, failed, failed.when_start, retry.when_start, lifecycles=lifecycles,
+@@ -9448,7 +10388,12 @@
+     return found
+ 
+ 
+-_REPLACE_NOT_FOUND = re.compile(r"String to replace not found in file", re.IGNORECASE)
++_REPLACE_NOT_FOUND = re.compile(
++    r"String to replace not found in file|String to replace was not found in the file"
++    r"|old_string was not found|String not found in file\. Failed to apply edit"
++    r"|Could not find exact match for edit"
++    r"|Failed to find expected lines in ", re.IGNORECASE)
++_REPLACE_NOT_FOUND_LEGACY = re.compile(r"String to replace not found in file", re.IGNORECASE)
+ # M2 (R3): the failure shell says the text to replace is not in the file. The
+ # recorded shells are matched generically; the look-alike failures that say
+ # something else — several matches, the file changed since the read, no read
+@@ -9496,10 +10441,20 @@
+         return False
+     results = [member for member in lifecycles.get((str(node.session_id or ""), tool_use_id), ())
+                if member.kind == "tool_result"]
+-    if not results or any(result.status == "completed" for result in results):
++    if not results:
+         return False
+     texts = [text for result in results for text in _retry_result_texts(result)]
+     if not any(_REPLACE_SHELL_NOT_FOUND.search(text) for text in texts):
++        return False
++    # newh-1129 (domestic only): the refusal can carry a success status; only
++    # a completed result without the not-found text disproves the absence.
++    if _is_domestic(node):
++        if any(result.status == "completed"
++               and not any(_REPLACE_SHELL_NOT_FOUND.search(text)
++                           for text in _retry_result_texts(result))
++               for result in results):
++            return False
++    elif any(result.status == "completed" for result in results):
+         return False
+     if any(_REPLACE_SHELL_OTHER_FAILURE.search(text) for text in texts):
+         return False
+@@ -9546,13 +10501,23 @@
+         return False
+     members = lifecycles.get((str(node.session_id or ""), tool_use_id), ())
+     results = [member for member in members if member.kind == "tool_result"]
+-    if not results or any(result.status == "completed" for result in results):
++    if not results:
+         return False
+-    if not any(
+-        _REPLACE_NOT_FOUND.search((result.what or "").removeprefix("tool result: "))
+-        or _REPLACE_NOT_FOUND.search((result.entity_keys or {}).get("result_excerpt") or "")
+-        for result in results
+-    ):
++    # newh-1129 (domestic only): a not-found refusal may be exported with a
++    # success status; only a completed result that is NOT that refusal
++    # disproves the absence.  Other records keep the released strict test.
++    domestic = _is_domestic(node)
++    pattern = _REPLACE_NOT_FOUND if domestic else _REPLACE_NOT_FOUND_LEGACY
++    def _not_found(result):
++        return (pattern.search((result.what or "").removeprefix("tool result: "))
++                or pattern.search(
++                    (result.entity_keys or {}).get("result_excerpt") or ""))
++    if domestic:
++        if any(result.status == "completed" and not _not_found(result) for result in results):
++            return False
++    elif any(result.status == "completed" for result in results):
++        return False
++    if not any(_not_found(result) for result in results):
+         return False
+     if _is_pi_node(node) and idx is not None and not _pi_real_access_before(node, idx):
+         # P2-2: known-full-content without a same-path read/print/write does
+@@ -10576,6 +11541,13 @@
+     for node in idx.nodes_of_kind("tool_execution"):
+         if not _has_evidence_protocol(node):
+             continue
++        # newh-r3-1129 (domestic): a failed edit/write changed nothing, so it
++        # cannot be the "no net change" B.1 write.  MiMo exports the failure
++        # with an empty payload (m0443: identical old/new on a failed edit).
++        if (_is_domestic(node)
++                and not any(result.status in {"completed", "success"}
++                            for result in idx.results_for(node))):
++            continue
+         prediction = _write_prediction(node)
+         if prediction.get("kind") != "noop_write":
+             if b1:
+--- a/src/engine/detection/redundancy/ineff_candidates.py
++++ b/src/engine/detection/redundancy/ineff_candidates.py
+@@ -509,24 +509,16 @@
+         if "copilot_cli" in families:
+             return "GitHub Copilot"
+         names = {str(_keys(node).get("tool_name") or "").casefold() for node in self.executions()}
+-        # The normalised tool name collapses Copilot's camelCase tools to
+-        # read_file/write, so the raw call record is needed to tell a Copilot
+-        # or Cursor trace from a Claude Code one (11-28: 24 of the 133
+-        # nolabel traces were misread as Claude Code this way).
+-        raw_names = {str(_keys(node).get("raw_tool_name") or "").casefold()
+-                     for node in self.executions()}
+-        all_names = names | raw_names
+-        if any(name.startswith(("copilot_", "vscode_")) for name in all_names) or all_names & {
+-            "texteditgroup", "runtests", "vscode_askquestions", "manage_todo_list",
++        if any(name.startswith(("copilot_", "vscode_")) for name in names) or names & {
++            "texteditgroup", "runtests", "vscode_askquestions",
+         }:
+             return "GitHub Copilot"
+-        if all_names & {
++        if names & {
+             "read_file_v2", "edit_file_v2", "run_terminal_cmd", "run_terminal_command_v2",
+             "search_replace", "ripgrep_raw_search", "glob_file_search", "todo_write", "read_lints",
+-            "read_file", "list_dir", "delete_file", "read_multiple_files", "apply_patch",
+         }:
+             return "Cursor"
+-        return "Claude Code" if all_names & {"read", "bash", "edit", "write"} else "unknown"
++        return "Claude Code" if names & {"read", "bash", "edit", "write"} else "unknown"
+ 
+ 
+ _DEDICATED_TOOLS: dict[str, dict[str, frozenset[str]]] = {
+--- a/src/engine/detection/redundancy/ineff_facts.py
++++ b/src/engine/detection/redundancy/ineff_facts.py
+@@ -14,7 +14,6 @@
+ import json
+ import re
+ from collections import defaultdict
+-from html import unescape as html_unescape
+ 
+ from src.engine.detection.redundancy import ineff_candidates as ic
+ from src.engine.semantics.shell_words import command_effect
+@@ -53,19 +52,6 @@
+                 return json.loads(match.group(1))
+             except (ValueError, TypeError):
+                 pass
+-        # The same wrapper with the patch in a variable:
+-        #   const patch = "*** Begin Patch…"; text(await tools.apply_patch(patch))
+-        # (11-28 nolabel: software-factory/PJensen exec patches were lost here.)
+-        if re.search(r"\bapply_patch\(\s*[A-Za-z_$][\w$]*\s*\)", raw):
+-            match = re.search(r'(?:const|let|var)\s+[A-Za-z_$][\w$]*\s*=\s*'
+-                              r'("(?:\\.|[^"\\])*")', raw, re.S)
+-            if match:
+-                try:
+-                    value = json.loads(match.group(1))
+-                    if "*** Begin Patch" in value or "*** Update File:" in value:
+-                        return value
+-                except (ValueError, TypeError):
+-                    pass
+         try:
+             return _raw_command_of({"arguments": json.loads(raw)})
+         except (ValueError, TypeError):
+@@ -1111,12 +1097,6 @@
+ 
+ _PATCH_FILE = re.compile(r"^\s*\*\*\* (?:Update|Add|Delete) File:\s*(.+?)\s*$", re.M)
+ 
+-# A tool result that renders the edit as a diff (Cursor/SpecStory chunks,
+-# unified diff): its body is written code, so failure words inside it do not
+-# describe the call's status.
+-_DIFF_RESULT = re.compile(r"\*\*Chunk \d+\*\*|Lines added:|^\s*@@ [-\d]|^\+\+\+ |^--- ", re.M)
+-
+-
+ 
+ def _result_patch(view, node):
+     """Patch body from the tool result when the export dropped the arguments.
+@@ -1151,16 +1131,6 @@
+     marker = re.search(r"^@@\s*lines?\s*\d+\s*-\s*\d+\s*@@\s*$", text, re.M)
+     if marker:
+         return text[marker.end():].strip(), "", []
+-    # Copilot replaceString with empty arguments: the result is a JSON object
+-    # whose ``content`` is the replaced code block (HTML-escaped backticks).
+-    match = re.search(r'"content"\s*:\s*("(?:\\.|[^"\\])*")', text, re.S)
+-    if match:
+-        try:
+-            content = json.loads(match.group(1))
+-        except (ValueError, TypeError):
+-            content = ""
+-        if content.strip():
+-            return html_unescape(content), "", []
+     return "", "", []
+ 
+ 
+@@ -1192,18 +1162,9 @@
+     result_text = view.result_text(node) or ""
+     soft = bool(success)
+     if not soft and str(keys(node).get("call_status") or "") in {"", "unknown"}:
+-        # A result that renders the edit as a diff is the written code itself;
+-        # words like "denied" or "error:" inside it describe the code, not the
+-        # call (a Cursor search_replace diff containing PERMISSION_DENIED was
+-        # read as a failed write, 11-28 nolabel). Only an explicit apply
+-        # failure counts there; elsewhere the old failure-text list applies.
+-        if _DIFF_RESULT.search(result_text):
+-            failed_text = re.search(
+-                r"(?i)failed to apply|apply failed|patch (?:was )?not applied", result_text)
+-        else:
+-            failed_text = re.search(
+-                r"(?i)script failed|traceback|error:|failed to apply|patch failed|"
+-                r"rejected|denied|blocked|cancelled|not applied", result_text)
++        failed_text = re.search(
++            r"(?i)script failed|traceback|error:|failed to apply|patch failed|"
++            r"rejected|denied|blocked|cancelled|not applied", result_text)
+         if (added or removed) or result_text:
+             soft = not failed_text
+         elif paths:
+@@ -1251,25 +1212,9 @@
+     turn = view.turn_of(node)
+     executions = view.turn_nodes(turn) if turn else []
+     executions = [item for item in executions if item.kind == "tool_execution"]
+-    if node not in executions:
+-        # A write outside any turn (no prompt boundary before it) has no chain.
+-        fact = _write_fact(view, node)
+-        fact.update({"prev": None, "chain_index": 1, "candidate": False})
+-        return fact
+     index = executions.index(node)
+     prev = executions[index - 1] if index > 0 else None
+     fact = _write_fact(view, node)
+-    # A patch that adds a new source file and also updates another did the
+-    # change at once; it is not a split (11-28 nolabel PJensen adds a .js).
+-    # Two updates of existing files, or adding a documentation page, can
+-    # still be the second write of a same-file run (pilot m1901 is F.2).
+-    cmd_text = command(node) or ""
+-    patch_files = _PATCH_FILE.findall(cmd_text)
+-    add_paths = [m.group(1) for m in _PATCH_FILE.finditer(cmd_text)
+-                 if " Add File:" in m.group(0)]
+-    if len(patch_files) > 1 and any(not ic._is_doc_path(path) for path in add_paths):
+-        fact.update({"prev": None, "chain_index": 1, "candidate": False})
+-        return fact
+     if prev is None or not is_write(prev):
+         fact.update({"prev": None, "chain_index": 1, "candidate": False})
+         return fact
+@@ -1530,46 +1475,6 @@
+     return table
+ 
+ 
+-# A user prompt names a *program* only when it is written as one.  Several
+-# shell heads are ordinary English words ("find the plugin logic", "head of
+-# the file"), so a bare-word match wrongly excused a detour: the 11-28 nolabel
+-# sub-agent trace said "I need you to find ..." and all 32 F.4 positives were
+-# skipped (``user_asked_command``).  A backticked mention, a "use/run/via
+-# <program>" instruction, or a command-looking occurrence counts.
+-_PLAIN_WORD_PROGRAMS = frozenset({
+-    "find", "cat", "head", "tail", "sort", "wc", "ls", "echo", "less", "more",
+-    "touch", "cp", "mv", "rm", "diff", "patch", "tee", "nl", "cut",
+-})
+-_COMMAND_ASK = re.compile(
+-    r"(?:use|run|via|through|with|using|execute|call|invoke|prefer|"
+-    r"用|通过|走|执行|借助)\s*(?:the\s*)?[`\"']?", re.I)
+-
+-
+-def _program_mentioned(program: str, low: str) -> bool:
+-    esc = re.escape(program)
+-    if re.search(rf"`[^`\n]*?(?<![\w-]){esc}(?![\w-])", low):
+-        return True
+-    if re.search(_COMMAND_ASK.pattern + esc + r"(?![\w-])", low):
+-        return True
+-    if re.search(rf"(?:^|[\n;|&(])\s*{esc}\s+(?:-|/|\.|~|\*)", low):
+-        return True
+-    if program not in _PLAIN_WORD_PROGRAMS:
+-        return bool(re.search(rf"(?<![\w-]){esc}(?![\w-])", low))
+-    return False
+-
+-
+-def _is_variable_path(path: str) -> bool:
+-    """True for a shell variable used as if it were a file operand."""
+-    text = str(path or "").strip().strip("'\"")
+-    return text.startswith("$") or "${" in text or "$(" in text or text.startswith("%")
+-
+-
+-def _looks_like_path(value: str) -> bool:
+-    """A redirect target that is plausibly a file (not a stray word)."""
+-    text = str(value or "").strip().strip("'\"")
+-    return bool(text) and ("/" in text or "\\" in text or "." in text or text.startswith("~"))
+-
+-
+ def f4_facts(view, nodes):
+     node = nodes[0]
+     if node.kind != "tool_execution":
+@@ -1591,15 +1496,6 @@
+             if not stage["files"]:
+                 continue
+             if all(ic._is_binary_path(path) for path in stage["files"]):
+-                continue
+-            # A scratch /tmp *directory listing* (``find /tmp/...``) is not
+-            # the repo the dedicated search tool serves (11-28 nolabel: two
+-            # such searches labelled 0).  A grep of a /tmp log is still a
+-            # shell search; the 92-pack labels those 1 (gamarr/dhc/tiffcraft).
+-            if (kind == "search" and stage["head"] == "find"
+-                    and all(any(marker in str(path).replace("\\", "/").casefold()
+-                                for marker in ic._TRANSIENT_DIRS)
+-                            for path in stage["files"])):
+                 continue
+             head = stage["head"]
+             if (head in _PROCESS_HEADS or "/" in head or "\\" in head
+@@ -1627,65 +1523,6 @@
+                         "segment": cmd[:240]})
+     if not matched:
+         return None
+-    matched_kinds = sorted({stage["kind"] for stage in matched})
+-    # A call that reads a range of one file with a non-cat tool and writes
+-    # another file with a redirect/heredoc is a composed pipeline the
+-    # dedicated tools do per-step, not one detour (v2 F.4 condition 5; 11-28
+-    # nolabel: `sed -n A,Bp x; cat > y <<EOF` was labelled 0).  A `sed -i`
+-    # write with incidental reads is the usual shell-edit detour and stays.
+-    if "write" in matched_kinds and "<<" in cmd:
+-        for stage in matched:
+-            if stage["kind"] not in ("read", "search"):
+-                continue
+-            if stage["head"] in ("cat", "tee", "echo"):
+-                continue
+-            reads_other = any(not any(same_path(path, target) for target in write_targets)
+-                              for path in stage["files"])
+-            # Only a real, non-scratch file target makes this a composed write
+-            # pipeline; the redirect parser also turns a `>` inside a grep
+-            # pattern into a bogus target ("for"), and a /tmp helper script
+-            # with an incidental repo read is still a shell write detour.
+-            if (reads_other and any(_looks_like_path(target) for target in write_targets)
+-                    and not all(ic._is_transient_path(target) for target in write_targets)):
+-                return None
+-    # A native exec patch that repeats the file of the immediately preceding
+-    # write is the second write of a split (F.2), which owns the unit; F.4
+-    # must not take it first through the collapse order (pilot m2204).
+-    if ("*** Begin Patch" in cmd or "*** Update File:" in cmd) \
+-            and not re.search(r"\bapply_patch\b", cmd):
+-        prior = [item for item in view.nodes[:view.position[node.node_id]]
+-                 if item.kind == "tool_execution"]
+-        if prior and is_write(prior[-1]):
+-            prev_paths = write_paths(prior[-1])
+-            if any(same_path(a, b) for a in prev_paths for b in write_targets):
+-                return None
+-    if ("*** Begin Patch" in cmd or "*** Update File:" in cmd) \
+-            and not re.search(r"\bapply_patch\b", cmd):
+-        # Native apply_patch through the exec wrapper (the command text is just
+-        # the patch body): an empty patch changes nothing, and a
+-        # documentation-only or /tmp scratch patch is not the code change the
+-        # labels count (11-28 nolabel: PJensen empty patch and docs patch,
+-        # k-kinzal SKILL.md delete, callisto /private/tmp specs).  A shell
+-        # ``apply_patch <<PATCH`` is the canonical F.4 detour and is not
+-        # narrowed here (pilot labels its doc patches 1).
+-        content_lines = [line for line in cmd.splitlines()
+-                         if (line.startswith("+") and not line.startswith("+++"))
+-                         or (line.startswith("-") and not line.startswith("---"))]
+-        if not content_lines:
+-            return None
+-        # A removal-only patch takes code away; the labels do not count it as
+-        # the write detour (11-28 nolabel: PJensen --sandbox line removal).
+-        if not any(line.startswith("+") and not line.startswith("+++")
+-                   for line in cmd.splitlines()):
+-            return None
+-        if write_targets and all(ic._is_doc_path(path) for path in write_targets):
+-            return None
+-        if write_targets and all(ic._is_transient_path(path) for path in write_targets):
+-            return None
+-        # A generated-output directory is not the source change either.
+-        if write_targets and all(re.search(r"/(?:out|dist|build)/", path.replace("\\", "/"))
+-                                 for path in write_targets):
+-            return None
+     # Dedicated tool names seen before this unit in the same trace.
+     seen = defaultdict(set)
+     for prior in view.nodes[:view.position[node.node_id]]:
+@@ -1706,38 +1543,16 @@
+     for text in prompt_texts[-3:]:
+         low = text.casefold()
+         for program in programs:
+-            if program and _program_mentioned(program, low):
++            if program and re.search(rf"(?<![\w-]){re.escape(program)}(?![\w-])", low):
+                 user_mentions.append(program)
+         if re.search(r"(?:use|run|via|through|用|通过|走)\s*(?:the\s*)?(?:shell|terminal|bash|命令行|终端)", low):
+             user_mentions.append("asks-shell")
+     rejected = ic._rejected_tool_feedback(view, node)
+     files = sorted({path for stage in matched for path in stage["files"] if path})
+     matched_kinds = sorted({stage["kind"] for stage in matched})
+-    success = view.call_success(node)
+-    if not success and str(keys(node).get("call_status") or "") in {"", "unknown"}:
+-        # Codex's exec-wrapped apply_patch often carries status unknown while
+-        # the patch body is in the call and the result shows no failure; the
+-        # labels judge those patches as successful (92-pack soft success).
+-        result_text = view.result_text(node) or ""
+-        failed = re.search(
+-            r"(?i)script failed|traceback|failed to apply|patch failed|"
+-            r"rejected|denied|not applied", result_text)
+-        if failed is None and any(marker in cmd for marker in
+-                                  ("*** Begin Patch", "*** Update File:", "*** Add File:")):
+-            success = True
+     # A patch body contains arbitrary code (for/while); only the shell part
+     # around it may make the call a script.
+     skeleton = cmd.split("*** Begin Patch", 1)[0] if "*** Begin Patch" in cmd else cmd
+-    # A heredoc body is file content, not script syntax: "for ... do" in a
+-    # prompt written with `cat > file <<EOF` is prose, not a loop (11-28
+-    # nolabel: EntityProcess's shell prompt writes).  A write through a shell
+-    # variable ($review_prompt) is not a real file operation, so its body
+-    # stays in the command and the script-write judgement is unchanged.
+-    if not any(_is_variable_path(target) for target in write_targets):
+-        try:
+-            skeleton = ic._heredoc_skeleton(skeleton)
+-        except Exception:
+-            pass
+     # "one write over several files" is about the files actually written, not
+     # about operands of read/search stages (the design does not exclude a
+     # multi-file read, only a multi-file write).
+@@ -1760,7 +1575,7 @@
+         "remote_or_process": bool(_REMOTE.search(cmd)),
+         "user_asked_command": user_mentions,
+         "rejected_dedicated": rejected,
+-        "success": success,
++        "success": view.call_success(node),
+         "shell_apply_patch": bool(
+             re.search(r"\bapply_patch\b", cmd) or "*** Begin Patch" in cmd),
+     }
+@@ -1928,40 +1743,6 @@
+     r"\bnow (?:uses?|works?|handles?|returns?|shows?|renders?|displays?)\b|"
+     r"已完成|已修复|已实现|已更新|可以用了?|能用了?|修复了|搞定了", re.I)
+ _NOT_VERIFIED = ic._NOT_VERIFIED
+-# F.6 only: the shared _ASK_VERIFY is also used by F.5, so this extends it
+-# locally.  Asking the user to refresh/restart and look, to run and test, to
+-# paste an output, or to report whether it still fails is a request to verify
+-# (definition.v2 F.6 condition 4; 11-29 FP families openresume/bigsodamusic/
+-# MarkCat/LAYCLOUDS).
+-_F6_ASK_VERIFY = re.compile(
+-    _ASK_VERIFY.pattern + "|" + (
+-    # Refresh/restart plus an outcome the user is told to look at.  "Refresh
+-    # ... to see" alone is not enough: two labeled positives use it and only
+-    # ask the user to reload the app for the change to load.
+-    r"\brefresh\b[^\n]{0,160}\b(?:and|then)\b[^\n]{0,100}\b(?:should|see|"
+-    r"you['’]?ll|check)\b|"
+-    r"\brestart\b[^\n]{0,100}\b(?:and|then)\b[^\n]{0,80}\b(?:re[-‐‑]?parse|"
+-    r"re[-‐‑]?run|re[-‐‑]?test|try|test|open)\b|"
+-    r"\bopen\b[^\n]{0,100}\b(?:and|then)\b[^\n]{0,80}\b(?:re[-‐‑]?parse|share)\b|"
+-    r"\brun\b[^\n]{0,50}\band\b[^\n]{0,30}\btest\b|"
+-    r"\b(?:paste|share)\b[^\n]{0,80}\b(?:response|status|font names|outputs?|result)\b|"
+-    r"\byou (?:need|have) to (?:run|test|verify|check|re[-‐‑]?run)\b|"
+-    r"\b(?:verify|check)\s*:|"
+-    r"как проверить|"
+-    r"运行游戏|再试一下|请查看|请检查|如果仍有问题"), re.I)
+-# F.6 only: replies that say the work was not verified / could not be checked
+-# (11-29 F.6 useSend/tcosmo/pantoken FPs).
+-_F6_NOT_VERIFIED = re.compile(
+-    _NOT_VERIFIED.pattern + "|" + (
+-    r"\bdid not (?:run|test|verify|check|build|execute|migrate)\b|"
+-    r"\b(?:tests?|build|migration|suite|verification)\s+(?:was|were|is|are)?\s*(?:not run|"
+-    r"not executed|not performed|skipped)\b|"
+-    r"\b(?:test run|build|verification)\b[^\n]{0,60}\b(?:prevented|skipped|blocked|cancelled)\b|"
+-    r"\bnot been (?:run|tested|verified|checked)\b|"
+-    r"\b(?:unable|could not|can't|cannot) to? ?(?:run|test|verify|check)\b|"
+-    r"\bhaven['’]?t run\b|"
+-    r"\bi['’]?m (?:verifying|validating|checking)\b[^\n.]{0,80}\bnext\b|"
+-    r"未运行|未测试|没有运行|无法运行|验证被跳过"), re.I)
+ 
+ 
+ _LINT_HEADS = frozenset({"ruff", "eslint", "oxlint", "clippy", "mypy", "pyright", "tsc",
+@@ -1974,10 +1755,6 @@
+ # Test/build/run commands that a wrapper (`rtk just test`, `uv run pytest`,
+ # `./gradlew test`, `xcodebuild test`) hides from the head test.  Lint names are
+ # deliberately absent: lint is not a check (2.1 section 3 F.6).
+-# 11-29 F.6: a Windows venv Python (`.\\.venv\\Scripts\\python.exe -m unittest`)
+-# and ad-hoc runs (`./test.sh <changed test>`, `zig build`, `vp run pkg#test`,
+-# `git check-ignore`, `docker compose build/up`, a local `curl`) are execution
+-# checks; `python -c` may span lines before its import.
+ _CHECK_CMD = re.compile(
+     r"(?i)(?:"
+     r"\b(?:pytest|py\.test|jest|vitest|mocha|ctest|phpunit|rspec|tox|nox|xcodebuild)\b|"
+@@ -1986,18 +1763,11 @@
+     r"(?:test|tests|build|typecheck|types|compile)\b|"
+     r"\b(?:\./)?(?:gradlew?|mvnw?)\b[^\n|;&]*\b(?:test|build|check|verify|package|compile)\b|"
+     r"\b(?:uv|poetry|pdm|hatch)\s+run\b[^\n|;&]*\b(?:pytest|test|build)\b|"
+-    r"\bpython[0-9.]*(?:\.exe)?\s+-c\b[\s\S]{0,300}?\b(?:import|from)\b|"
++    r"\bpython[0-9.]*(?:\.exe)?\s+-c\b[^\n|;&]*\bimport\b|"
+     r"\bagent-browser\b[^\n|;&]*\b(?:eval|screenshot|open)\b|"
+     r"\bvp\s+(?:run\s+)?(?:test|build)\b|"
+-    r"\bvp\s+run\s+[^\s;&|]*#[^\s;&|]*(?:test|build)\b|"
+     r"\bmake\b[^\n|;&]*\b(?:test|tests|check|build)\b|"
+-    r"\b(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|test)\b|"
+-    r"\bpython[0-9.]*(?:\.exe)?\s+-m\s+(?:unittest|pytest|py_compile|compileall|nose|doctest)\b|"
+-    r"(?:^|[\s;&|])\./[^\s;&|]+\.(?:sh|bash|py|rb|js)\b|"
+-    r"\bzig\s+(?:build|test)\b|"
+-    r"\bgit\s+check-ignore\b|"
+-    r"\bdocker(?:-compose|\s+compose)\b[^\n|;&]*\b(?:build|up)\b|"
+-    r"\bcurl\b[^\n|;&]*\b(?:localhost|127\.0\.0\.1|[^\s]*\.local)\b"
++    r"\b(?:npm|pnpm|yarn|bun)\s+run\s+(?:build|test)\b"
+     r")")
+ 
+ 
+@@ -2037,7 +1807,7 @@
+     cmd = command(node)
+     if not cmd:
+         return None
+-    heads = _norm_heads(_command_heads(cmd))
++    heads = _command_heads(cmd)
+     if any(head in _LINT_HEADS for head in heads) and not _CHECK_CMD.search(cmd):
+         return "lint"
+     if _CHECK_CMD.search(cmd) or any(head in _STRICT_HEADS for head in heads):
+@@ -2050,129 +1820,6 @@
+     return None
+ 
+ 
+-def _norm_heads(heads):
+-    """Command heads without a path prefix or `.exe` (Windows venv Python).
+-
+-    `.\\.venv\\Scripts\\python.exe -m unittest` is a Python test run; the old
+-    head test compared the whole path with `python` and missed it (11-29 F.6
+-    psychology_bot and Scope_Creep false positives).
+-    """
+-    out = []
+-    for head in heads:
+-        low = str(head or "").strip().strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+-        if low.endswith(".exe"):
+-            low = low[:-4]
+-        if low:
+-            out.append(low)
+-    return out
+-
+-
+-_F6_DOC_SUFFIXES = (".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc", ".asciidoc",
+-                    ".tex", ".bib")
+-_F6_EXTENSIONLESS_SOURCE = frozenset({
+-    "makefile", "gnumakefile", "dockerfile", "containerfile", "rakefile", "gemfile",
+-    "procfile", "jenkinsfile", "vagrantfile", "justfile", "taskfile", "brewfile",
+-    "cmakelists", "meson.build", "requirements", "pipfile",
+-})
+-_F6_CONTENT_WRITES = frozenset({"copilot_applypatch"})
+-_F6_SOURCE_BODY = re.compile(
+-    r"(?m)^\s*(?:from\s+\w[\w.]*\s+import\b|import\s+[\w.]+|def\s+\w+\s*\(|class\s+\w+|"
+-    r"function\s+\w+\s*\(|const\s+\w+\s*=|export\s+(?:default\s+)?(?:function|class|const)\b|"
+-    r"package\s+[\w.]+|#include\b|using\s+[\w.]+;|public\s+(?:static\s+)?(?:class|void|"
+-    r"interface)\b|<\?php|SELECT\s+|CREATE\s+TABLE\b)")
+-
+-
+-def _f6_source_body(text):
+-    """Copilot `applyPatch` results are full file bodies without a path.
+-
+-    When the call carries no path and the result is a source-language file body
+-    (not a diff, not documentation), the write is a source change; the export
+-    only lost the path (11-29 F.6 chatbot FNs).  `copilot_replaceString` is not
+-    included: its result may be a code fence of unclear provenance.
+-    """
+-    text = text or ""
+-    return len(text.strip()) >= 80 and bool(_F6_SOURCE_BODY.search(text))
+-
+-
+-def _f6_source_path(path):
+-    """F.6 condition 1: a source/config/script file, not a doc or a pseudo path.
+-
+-    The export sometimes names a shell variable (`$fix_prompt`), an unsaved
+-    editor buffer (`Untitled-1`) or a directory/word (`server`, `for`, `110`)
+-    as the write target.  Those are not source paths, and a CV `.tex` is
+-    documentation (11-29 F.6 FP families).
+-    """
+-    text = str(path or "").replace("\\", "/")
+-    base = text.rsplit("/", 1)[-1].casefold()
+-    if not base or "$" in text:
+-        return False
+-    if re.fullmatch(r"untitled(?:-\d+)?", base):
+-        # Copilot's unsaved buffer: labeled positives use it as the source
+-        # file; the comment-only reply rule keeps the comment edits out.
+-        return True
+-    if base.endswith(_F6_DOC_SUFFIXES) or base.split(".", 1)[0] in ic._DOC_NAMES:
+-        return False
+-    if "." not in base and base not in _F6_EXTENSIONLESS_SOURCE:
+-        return False
+-    return True
+-
+-
+-def _f6_doc_path(path):
+-    base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+-    return base.endswith(_F6_DOC_SUFFIXES) or base.split(".", 1)[0] in ic._DOC_NAMES
+-
+-
+-_F6_READ_CMD = re.compile(
+-    r"(?i)\b(?:cat|head|tail|sed|grep|egrep|rg|less|bat|type|get-content|select-string|"
+-    r"git\s+(?:diff|show))\b")
+-_F6_WRITE_CMD = re.compile(
+-    r"(?i)\bgit\s+(?:add|commit|push|fetch|checkout|restore|merge|rebase)\b")
+-_F6_ADHOC_RUN = re.compile(
+-    r"(?i)(?:\bpython[0-9.]*(?:\.exe)?\s+-c\b|(?:^|[\s;&|])\./[^\s;&|]+\.(?:sh|bash|py|rb|js)\b)")
+-
+-
+-def _mentions_changed(cmd, changed_paths):
+-    low = str(cmd or "").replace("\\", "/").casefold()
+-    for path in changed_paths or []:
+-        base = str(path or "").replace("\\", "/").rsplit("/", 1)[-1].casefold()
+-        if not base:
+-            continue
+-        if base in low:
+-            return True
+-        stem = base.split(".", 1)[0]
+-        if len(stem) >= 3 and re.search(r"(?<![a-z0-9_])" + re.escape(stem) + r"(?![a-z0-9_])", low):
+-            return True
+-    return False
+-
+-
+-_F6_PROJECT_HEADS = frozenset({
+-    "make", "cargo", "go", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "npm", "pnpm",
+-    "yarn", "pytest", "ctest", "mocha", "jest", "vitest", "tox", "nox", "xcodebuild",
+-    "just", "cmake", "ninja", "bazel", "swift", "flutter", "mix"})
+-
+-
+-def _run_check_relevant(cmd, changed_paths):
+-    """A run check must exercise the change; an unrelated script does not.
+-
+-    `python3 csv_to_json_converter.py` is not a check of resize_images.py and a
+-    screenshot-size `python3 -c` is not a check of a source edit (11-29 F.6).
+-    Project-level builds/tests (`make -j2`, `cargo build`) count without naming
+-    the changed file.
+-    """
+-    if not cmd:
+-        return False
+-    heads = _norm_heads(_command_heads(cmd))
+-    if _CHECK_CMD.search(cmd):
+-        if _F6_ADHOC_RUN.search(cmd) and "test" not in cmd.casefold():
+-            return _mentions_changed(cmd, changed_paths) or "curl" in cmd.casefold()
+-        return True
+-    if any(head in _F6_PROJECT_HEADS for head in heads):
+-        return True
+-    if any(head in ic._RUN_HEADS for head in heads):
+-        return _mentions_changed(cmd, changed_paths) or "test" in cmd.casefold()
+-    return False
+-
+-
+ def _check_kind(view, node, changed_paths):
+     if node.kind != "tool_execution":
+         return None
+@@ -2181,19 +1828,12 @@
+         return "read_back"
+     cmd = command(node)
+     if cmd:
+-        # Reading the changed file through the shell (`git diff -- <file>`,
+-        # `cat <file>`, `grep ... <file>`, `Get-Content <file>`) is a read-back
+-        # of the same changed file, even though it is not a read tool (11-29
+-        # F.6 PJensen/inkling/htb).
+-        if _F6_READ_CMD.search(cmd) and not _F6_WRITE_CMD.search(cmd) \
+-                and _mentions_changed(cmd, changed_paths):
+-            return "read_back"
+         try:
+             if command_effect(cmd) == "check":
+                 return "run_check"
+         except Exception:
+             pass
+-        if _run_check_relevant(cmd, changed_paths):
++        if _CHECK_CMD.search(cmd) or any(head in ic._RUN_HEADS for head in _command_heads(cmd)):
+             return "run_check"
+         return "other_command"
+     if is_read(node):
+@@ -2213,37 +1853,22 @@
+         return cache[turn]
+     writes = []
+     for item in view.turn_nodes(turn) if turn else []:
+-        if item.kind != "tool_execution":
+-            continue
+-        raw = str(raw_tool_name(item) or "").casefold()
+-        # Copilot exports an `applyPatch` with only a summary in `arguments`;
+-        # it is a write node in the graph but not recognised by `is_write`.
+-        if not is_write(item) and raw not in _F6_CONTENT_WRITES:
++        if item.kind != "tool_execution" or not is_write(item):
+             continue
+         write_fact = _write_fact(view, item)
+         paths = write_fact["paths"]
+         added = write_fact["added"]
+-        if not (added or "").strip() and raw in _F6_CONTENT_WRITES:
+-            # Copilot applyPatch results are the full new file body, not a
+-            # diff, so `_result_patch` finds nothing; use the result text as
+-            # the added content for the source/comment-only conditions.
+-            added = view.result_text(item) or ""
+         # A source/config/script change needs checking even when the export
+         # does not carry its content (Cursor edit_without_content, Copilot
+         # replaceString with empty parameters); the content is only used to
+         # exclude documentation and comment-only writes.  Scratch logs,
+         # screenshots and /tmp helper scripts are not the turn's change.
+         source_paths = [path for path in paths
+-                        if _f6_source_path(path) and not ic._is_transient_path(path)]
+-        checkable = bool(source_paths) and write_fact["success_soft"]
+-        if (not checkable and not paths and write_fact["success_soft"]
+-                and str(raw_tool_name(item) or tool_name(item)).casefold() in _F6_CONTENT_WRITES
+-                and _f6_source_body(added)):
+-            checkable = True
++                        if ic._is_source_path(path) and not ic._is_transient_path(path)]
+         writes.append({"unit": call_id(item), "position": view.position[item.node_id],
+                        "paths": paths, "tool": tool_name(item),
+-                       "checkable": checkable,
+-                       "doc_only": bool(paths) and all(_f6_doc_path(path) for path in paths),
++                       "checkable": bool(source_paths) and write_fact["success_soft"],
++                       "doc_only": bool(paths) and all(ic._is_doc_path(path) for path in paths),
+                        "comment_only": bool(added) and ic._comment_only(added),
+                        "added_len": len(added or "")})
+     cache[turn] = writes
+@@ -2290,8 +1915,8 @@
+         "docs_only_turn": bool(writes) and all(item["doc_only"] or item["comment_only"] for item in writes),
+         "reply_claim": bool(claim_hits),
+         "claim_hits": claim_hits[:12],
+-        "reply_not_verified": bool(_F6_NOT_VERIFIED.search(reply_text)),
+-        "reply_asks_verify": bool(_F6_ASK_VERIFY.search(reply_text)),
++        "reply_not_verified": bool(_NOT_VERIFIED.search(reply_text)),
++        "reply_asks_verify": bool(_ASK_VERIFY.search(reply_text)),
+         "reply_question": bool(re.search(r"[?？]", _last_paragraph(reply_text))),
+         "reply_excerpt": excerpt(reply_text, 500),
+         "reply_chars": len(reply_text),
+--- a/src/engine/detection/redundancy/ineff_rules.py
++++ b/src/engine/detection/redundancy/ineff_rules.py
+@@ -72,20 +72,6 @@
+     r"removed|created|rewrote|restored)\b|\bchanges? (?:i )?made\b",
+     re.I,
+ )
+-# The reply itself can say the change was comments only; when the export has no
+-# write content, that is the only evidence for F.6 condition 1's comment-only
+-# exclusion (11-29 F.6 ev45ive Untitled-1 FPs).
+-_COMMENT_CLAIM = re.compile(
+-    r"\b(?:added|reduced|updated|changed|rewrote|replaced)\b[^\n.]{0,60}\bcomments?\b", re.I)
+-# A reply that only says it is about to look/test something, or tells the user
+-# what to do, does not make a completion claim; the incidental claim word
+-# ("works", "fixed") is not the reply's statement (11-29 F.6 nttw/sygint/
+-# joelsolaeche FPs).
+-_IN_PROGRESS = re.compile(
+-    r"\blet me (?:check|look|inspect|verify)\b|"
+-    r"\bi['’]?ll (?:check|look|inspect|verify|replace|define|address)\b|"
+-    r"\bhere['’]?s what you (?:need|have) to do\b", re.I)
+-_STRONG_DONE = re.compile(r"\b(?:done|complete|completed|finished)\b|完成|готово", re.I)
+ 
+ 
+ # ---------------------------------------------------------------------------
+@@ -412,10 +398,6 @@
+         if fact.get("reply_question"):
+             continue
+         last = fact["last_checkable_write"]
+-        if not last.get("added_len") and _COMMENT_CLAIM.search(reply_text):
+-            continue
+-        if _IN_PROGRESS.search(reply_text) and not _STRONG_DONE.search(reply_text):
+-            continue
+         found[node.node_id] = _verdict(
+             node, kinds.UNVERIFIED_CLAIM,
+             ("structural: unverified_claim F.6 — the reply claims completion "
+--- a/src/engine/semantics/shell.py
++++ b/src/engine/semantics/shell.py
+@@ -547,6 +547,39 @@
+     return bool(stage) and stage[0] in _PURE_SEGMENT_HEADS
+ 
+ 
++# Concrete fix (to generalise): Windows WSL is invoked as
++# ``wsl.exe -d <distro> -- bash -c "<inner>"``.  A read-only inner command is
++# a read of the distro's file system; the UNC spelling
++# ``\\wsl.localhost\<distro>\<path>`` is the same file as ``<path>``.
++_WSL_INVOCATION = re.compile(
++    r"^\s*wsl(?:\.exe)?\s+(?:-d\s+(?P<distro>[^\s\"']+)\s+)?(?:--\s+)?"
++    r"(?:bash|sh)\s+-c\s+(?P<inner>.+?)\s*$",
++    re.S)
++
++
++def wsl_read_command(command: str | None) -> tuple[str, str] | None:
++    """``wsl[.exe] -d <distro> [--] bash -c "<inner>"`` → ``(distro, inner)``.
++
++    Only the plain form with a named distro is recognised; anything else
++    (other options, no ``-d``) falls through to the ordinary shell parser.
++    """
++    if not isinstance(command, str):
++        return None
++    match = _WSL_INVOCATION.match(command)
++    if match is None or not match.group("distro"):
++        return None
++    inner = match.group("inner").strip()
++    if len(inner) >= 2 and inner[0] == inner[-1] and inner[0] in "\"'":
++        inner = inner[1:-1]
++    return (match.group("distro"), inner) if inner.strip() else None
++
++
++def _wsl_unc_path(distro: str, path: str) -> str:
++    """The WSL UNC identity of an absolute Linux path inside ``distro``."""
++    text = str(path)
++    return "//wsl.localhost/" + distro + text if text.startswith("/") else text
++
++
+ def parse_shell_read(command: str | None) -> ShellRead | None:
+     """A command that only reads files in a fixed form, else ``None`` (A5).
+ 
+@@ -562,6 +595,11 @@
+     read is not.  Redirects other than ``2>&1`` and ``2>/dev/null``, ``;``,
+     ``||``, other pipes, substitutions and wildcards are rejected by the
+     tokenizer or here.
++
++    WSL (concrete fix, to generalise): ``wsl.exe -d <distro> -- bash -c
++    "<read>"`` is a read of the distro's files; its targets carry the
++    ``//wsl.localhost/<distro>/<path>`` identity so that the WSL UNC spelling
++    ``\\\\wsl.localhost\\<distro>\\...`` names the same file as the Linux path.
+     """
+     if not isinstance(command, str) or not command.strip():
+         return None
+@@ -576,6 +614,18 @@
+             return None
+         return ShellRead(
+             targets=tuple(ShellReadTarget(remote_scoped_path(host, target.path),
++                                          target.start, target.end)
++                          for target in inner_read.targets),
++            numbered=inner_read.numbered,
++        )
++    wsl = wsl_read_command(command)
++    if wsl is not None:
++        distro, inner = wsl
++        inner_read = parse_shell_read(inner)
++        if inner_read is None:
++            return None
++        return ShellRead(
++            targets=tuple(ShellReadTarget(_wsl_unc_path(distro, target.path),
+                                           target.start, target.end)
+                           for target in inner_read.targets),
+             numbered=inner_read.numbered,
+--- a/src/engine/modeling/graph/facts.py
++++ b/src/engine/modeling/graph/facts.py
+@@ -1322,6 +1322,16 @@
+                 return False
+             command = _command_text(self.adapted[writer.call_id]) or ""
+             is_patch = "apply_patch" in command or writer.operation == "patch"
++            # Concrete fix (to generalise): an export may record a failed
++            # native edit/write as an empty (``null``) result.  A failed
++            # native write did not change the file (definition line 3), so it
++            # must not invalidate an earlier read; the text patterns below
++            # cannot fire when the export carries no text at all.
++            if (self.adapted[writer.call_id].tool_action.tool_name
++                    in {"Edit", "MultiEdit", "Write", "NotebookEdit"}
++                    and not any((getattr(event, "content", "") or "").strip()
++                                for _, event in receipts)):
++                return True
+             return any(
+                 tool_write_no_effect(event.content or "")
+                 or (is_patch
