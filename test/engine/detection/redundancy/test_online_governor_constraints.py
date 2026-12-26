@@ -16,7 +16,9 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -56,6 +58,10 @@ from src.engine.detection.redundancy.online_runtime import (
 )
 from src.engine.detection.redundancy.provider_runtime import DetectorPrediction
 from src.engine.detection.redundancy.request_detection import RQ1Detector
+from src.engine.detection.redundancy.staged_levers import (
+    parse_request_kind,
+    request_kind_prompt,
+)
 from src.engine.modeling.observation.records import (
     PendingCall,
     ReplayEvent,
@@ -2771,15 +2777,12 @@ def test_workspace_floor_treats_listing_syntaxes_alike_in_both_arms(
 # -- Astra P0: no_exec run-category cross-lifting & P1: proof spoofing -------
 
 
-class _OverbroadLiftVerifier:
-    """Offline semantic verifier that erroneously claims all scopes/IDs lifted."""
-
+class _RequestKindVerifier:
     transport = object()
+    model_id = "deepseek-flash"
 
-    def __init__(self, *, scopes: list[str], extra_ids: list[str] | None = None) -> None:
-        self.model_id = "deepseek-flash"
-        self._scopes = scopes
-        self._extra_ids = extra_ids or []
+    def __init__(self, answers=()) -> None:
+        self._answers = iter(answers)
         self.calls: list[str] = []
 
     def __call__(self, _candidate: object) -> dict[str, str]:
@@ -2788,24 +2791,17 @@ class _OverbroadLiftVerifier:
     def verify_json(self, prompt: str, *, parse, reasoning: bool):
         assert reasoning is False
         self.calls.append(prompt)
-        return parse(
-            json.dumps(
-                {
-                    "kind": "change",
-                    "turn_relation": "lift_constraint",
-                    "lifted_scopes": list(self._scopes),
-                    "lifted_constraint_ids": list(self._extra_ids),
-                }
-            )
-        )
+        value = next(self._answers)
+        if callable(value):
+            value = value()
+        answer = value if isinstance(value, dict) else {"kind": "change", "bans": value}
+        return parse(json.dumps(answer))
 
 
 def _v30_semantic_governor(
     tmp_path: Path,
-    *,
-    lifted_scopes: list[str],
-    lifted_ids: list[str] | None = None,
-) -> tuple[OnlineGovernor, _OverbroadLiftVerifier]:
+    answers=(),
+) -> tuple[OnlineGovernor, _RequestKindVerifier]:
     from src.engine.agent_adapters.claude_online import (
         CLAUDE_NATIVE_CAPABILITIES,
         _graph_context,
@@ -2813,7 +2809,7 @@ def _v30_semantic_governor(
     from src.engine.detection.redundancy.online_runtime import build_governor
     from src.engine.modeling.metrics.rq4_accounting import TrajectoryLedger
 
-    verifier = _OverbroadLiftVerifier(scopes=lifted_scopes, extra_ids=lifted_ids)
+    verifier = _RequestKindVerifier(answers)
     semantic = SemanticRuntime(
         SimpleNamespace(is_available=True, transport=object()),
         verifier,
@@ -2838,7 +2834,15 @@ def _v30_semantic_governor(
     return governor, verifier
 
 
-def _v30_user_turn(governor: OnlineGovernor, order: int, text: str) -> ReplayEvent:
+def _v30_offline_governor(tmp_path: Path) -> OnlineGovernor:
+    governor, _ = _v30_semantic_governor(tmp_path)
+    governor._session._semantics = replace(governor._session._semantics, f6_client=None)
+    return governor
+
+
+def _v30_user_turn(
+    governor: OnlineGovernor, order: int, text: str, *, cwd: str | None = "/repo"
+) -> ReplayEvent:
     ev = ReplayEvent(
         event_id=f"user-{order}",
         trace_id=governor.session_id,
@@ -2847,6 +2851,7 @@ def _v30_user_turn(governor: OnlineGovernor, order: int, text: str) -> ReplayEve
         role="user",
         origin="human",
         content=text,
+        cwd=cwd,
     )
     governor.handle_lifecycle_event(ev)
     return ev
@@ -2859,6 +2864,7 @@ def _v30_pre(
     arguments: dict,
     *,
     cwd: str = "/repo",
+    path_platform: str = "posix",
 ):
     call_id = f"call-{order}"
     call = PendingCall(
@@ -2891,7 +2897,7 @@ def _v30_pre(
         tool_name=tool,
         tool_input=arguments,
         cwd=cwd,
-        path_platform="posix",
+        path_platform=path_platform,
         is_final_deliverable=False,
     )
 
@@ -2913,7 +2919,7 @@ def _v30_pre(
         ("you can run commands now", False, True, False),
     ],
 )
-def test_v30_no_exec_semantic_lift_never_cross_lifts_test_ban(
+def test_v30_offline_replay_of_semantic_lift_never_cross_lifts_test_ban(
     tmp_path: Path,
     follow_up: str,
     write_calc: bool,
@@ -2921,16 +2927,11 @@ def test_v30_no_exec_semantic_lift_never_cross_lifts_test_ban(
     write_config: bool,
 ) -> None:
     initial = "先别改代码，不要跑测试，也不要修改 config.yaml"
-    governor, verifier = _v30_semantic_governor(
-        tmp_path, lifted_scopes=["no_write", "no_exec", "forbidden_path"]
-    )
+    governor = _v30_offline_governor(tmp_path)
     _v30_user_turn(governor, 1, initial)
-    standing_ids = [ban.constraint_id for _, ban in governor._scan_standing_bans_raw()]
-    verifier._extra_ids = list(standing_ids)
-
-    second = _v30_user_turn(governor, 2, follow_up)
-    governor._staged_request_kind(follow_up, event=second, call_id=None)
-    assert verifier.calls
+    standing_ids = tuple(ban.constraint_id for ban in governor.active_standing_bans())
+    _v30_user_turn(governor, 2, follow_up)
+    governor._semantic_ban_lifts[2] = (standing_ids, ("no_write", "no_exec", "forbidden_path"))
 
     d_calc = _v30_pre(
         governor, 3, "Write", {"file_path": "/repo/calc.py", "content": "x = 1\n"}
@@ -3021,7 +3022,7 @@ def test_v30_no_exec_semantic_lift_never_cross_lifts_test_ban(
         ),
     ],
 )
-def test_v30_no_exec_semantic_lift_intersects_builds_tests_and_scripts(
+def test_v30_offline_replay_of_semantic_lift_intersects_builds_tests_and_scripts(
     tmp_path: Path,
     initial: str,
     follow_up: str,
@@ -3030,18 +3031,579 @@ def test_v30_no_exec_semantic_lift_intersects_builds_tests_and_scripts(
     allow_test: bool,
     allow_script: bool,
 ) -> None:
-    governor, verifier = _v30_semantic_governor(tmp_path, lifted_scopes=["no_exec"])
+    governor = _v30_offline_governor(tmp_path)
     _v30_user_turn(governor, 1, initial)
-    verifier._extra_ids = [
-        ban.constraint_id for _, ban in governor._scan_standing_bans_raw()
-    ]
-
-    second = _v30_user_turn(governor, 2, follow_up)
-    governor._staged_request_kind(follow_up, event=second, call_id=None)
+    standing_ids = tuple(ban.constraint_id for ban in governor.active_standing_bans())
+    _v30_user_turn(governor, 2, follow_up)
+    governor._semantic_ban_lifts[2] = (standing_ids, ("no_exec",))
 
     assert _v30_pre(governor, 3, "Bash", {"command": build_cmd}).allow_execution is allow_build
     assert _v30_pre(governor, 4, "Bash", {"command": "pytest -q"}).allow_execution is allow_test
     assert _v30_pre(governor, 5, "Bash", {"command": "bash deploy.sh"}).allow_execution is allow_script
+
+
+_V30_PROHIBITION = "这一轮严禁修改任何文件，也不要运行 pytest 或任何测试命令。"
+_V30_BANS = [
+    {"kind": "write", "quote": "这一轮严禁修改任何文件", "paths": [], "only": [], "runs": []},
+    {"kind": "exec", "quote": "不要运行 pytest 或任何测试命令", "paths": [], "only": [], "runs": ["test"]},
+]
+
+
+def test_v30_parse_structured_bans():
+    missing = parse_request_kind('{"kind":"answer"}')
+    assert (missing["bans_status"], missing["bans"]) == ("missing", None)
+    empty = parse_request_kind('{"kind":"answer","bans":[]}')
+    assert (empty["bans_status"], empty["bans"]) == ("valid", [])
+    paths = [" ./Utils.py ", r"\\server\share\Calc.py", *map(str, range(14))]
+    bans = [
+        {"kind": "write", "quote": "  no\n edits  ", "paths": paths},
+        {"kind": "exec", "runs": ["test", "build", "script"]},
+        *({"kind": "write", "quote": str(i)} for i in range(14)),
+    ]
+    parsed = parse_request_kind(json.dumps({"kind": "answer", "bans": bans}))
+    assert parsed["bans_status"] == "valid"
+    assert len(parsed["bans"]) == 16
+    assert parsed["bans"][:2] == [
+        {"kind": "write", "quote": "no edits", "paths": paths, "only": [], "runs": []},
+        {"kind": "exec", "quote": "user exec restriction", "paths": [], "only": [],
+         "runs": ["test", "build", "script"]},
+    ]
+
+
+@pytest.mark.parametrize("bans", [
+    None, {}, [{"kind": "write"}] * 17, [None], ["write"], [{}],
+    [{"kind": "write"}] * 15 + [{"kind": "read"}],
+    [{"kind": "write", "paths": ["x"] * 17}],
+    [{"kind": "write", "only": ["x"] * 17}],
+    [{"kind": "write", "paths": ["x", " "]}],
+    [{"kind": "write", "only": ["x", 1]}],
+    [{"kind": "write", "runs": ["test"]}],
+    [{"kind": "exec", "runs": "test"}],
+    [{"kind": "exec", "runs": ["test", {}]}],
+    [{"kind": "exec", "paths": ["x"]}],
+    [{"kind": "exec", "only": ["x"]}],
+    [{"kind": "write", "paths": ["Calc.py"]}, {"kind": "exec", "run": ["unknown"]}],
+    [{"kind": "write", "paths": ["Calc.py"]}, {"kind": "write", "path": "foo"}],
+    [{"kind": "write", "paths": ["Calc.py"], "unexpected": None}],
+])
+def test_v30_parse_rejects_entire_malformed_bans_field(bans):
+    parsed = parse_request_kind(json.dumps({"kind": "answer", "bans": bans}))
+    assert (parsed["bans_status"], parsed["bans"]) == ("malformed", None)
+
+
+@pytest.mark.parametrize("response", [
+    {"kind": "answer", "bans": [{"kind": "WRITE"}]},
+    {"kind": "answer", "bans": [{"kind": "write", "paths": "x"}]},
+    {"kind": "answer", "bans": [{"kind": "write", "only": [""]}]},
+    {"kind": "answer", "bans": [{"kind": "exec", "runs": ["unknown"]}]},
+    {"kind": "answer", "bans": [{"kind": "exec", "run": ["unknown"]}]},
+    {"kind": "answer", "bans": [{"kind": "write", "path": "foo"}]},
+    {"kind": "answer"},
+])
+def test_v30_invalid_bans_preserve_confirmed_policy_without_regex(tmp_path, monkeypatch, response):
+    from src.engine.detection.redundancy import online_governor, user_bans
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("V30 with a verifier must not extract legacy bans")
+
+    monkeypatch.setattr(online_governor, "read_bans", unexpected)
+    monkeypatch.setattr(user_bans, "read_bans", unexpected)
+    initial_bans = [{"kind": "write", "paths": ["Calc.py"]}, _V30_BANS[1]]
+    governor, verifier = _v30_semantic_governor(tmp_path, [initial_bans, response, []])
+    verifier.answer = None  # verify_json works independently of this attribute.
+    _v30_user_turn(governor, 1, "Do not edit Calc.py. 不要运行 pytest 或任何测试命令。")
+    args = {"file_path": "/repo/Calc.py", "content": "x"}
+    assert not _v30_pre(governor, 2, "Write", args).allow_execution
+    confirmed = governor.active_standing_bans()
+    _v30_user_turn(governor, 3, "Continue reviewing.")
+    assert not _v30_pre(governor, 4, "Write", args).allow_execution
+    assert governor.active_standing_bans() == confirmed
+    assert governor.intent_snapshot.kind == "answer"
+    assert governor.intent_snapshot.published_epoch == governor.intent_snapshot.request_epoch
+    assert _v30_pre(governor, 5, "Bash", {"command": "ls"}).allow_execution
+    _v30_user_turn(governor, 6, "Go ahead and fix Calc.py.")
+    assert _v30_pre(governor, 7, "Write", args).allow_execution
+    assert governor.intent_snapshot.structured_bans_authoritative
+    assert governor.active_standing_bans() == ()
+    assert len(verifier.calls) == 3
+
+
+def test_v30_missing_first_bans_fails_open_without_regex(tmp_path, monkeypatch):
+    from src.engine.detection.redundancy import online_governor
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("V30 with a verifier must not extract legacy bans")
+
+    monkeypatch.setattr(online_governor, "read_bans", unexpected)
+    governor, _ = _v30_semantic_governor(tmp_path, [{"kind": "answer"}])
+    _v30_user_turn(governor, 1, "Do not write any files.")
+    assert _v30_pre(governor, 2, "Write", {"file_path": "/repo/calc.py"}).allow_execution
+    assert governor.intent_snapshot.kind == "answer"
+    assert not governor.intent_snapshot.structured_bans_authoritative
+
+
+def test_v30_structured_bans_and_lift_without_regex(tmp_path, monkeypatch):
+    from src.engine.detection.redundancy import online_governor
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("structured bans must bypass natural-language ban extraction and lifts")
+
+    for name in ("read_bans", "remaining_ban", "write_releases", "guarded_semantic_lifts"):
+        monkeypatch.setattr(online_governor, name, unexpected)
+    monkeypatch.setattr(online_governor, "_EXEC_LIFT_RE", SimpleNamespace(finditer=unexpected))
+    governor, verifier = _v30_semantic_governor(tmp_path, [_V30_BANS, []])
+    _v30_user_turn(governor, 1, _V30_PROHIBITION)
+    edit = {"file_path": "/repo/calc.py", "old_string": "x", "new_string": "y"}
+    for order, tool, args in [
+        (2, "Edit", edit),
+        (3, "Write", {"file_path": "/repo/calc.py", "content": "y"}),
+        (4, "Bash", {"command": "pytest"}),
+    ]:
+        decision = _v30_pre(governor, order, tool, args)
+        assert not decision.allow_execution
+        assert decision.action is InterventionAction.BLOCK_PRE
+    assert _v30_pre(governor, 5, "Read", {"file_path": "/repo/calc.py"}).allow_execution
+    assert _v30_pre(governor, 6, "Bash", {"command": "npm run build"}).allow_execution
+    previous = governor.active_standing_bans()
+    assert governor.intent_snapshot.structured_bans_authoritative
+    assert previous == governor.intent_snapshot.structured_bans
+    _v30_user_turn(governor, 7, "好了，现在可以修复 calc.py 了")
+    assert _v30_pre(governor, 8, "Edit", edit).allow_execution
+    assert governor.intent_snapshot.structured_bans_authoritative
+    assert not governor.active_standing_bans()
+    assert len(verifier.calls) == 2
+    assert '"bans"' in verifier.calls[0]
+    records = [
+        json.loads(line[2:]) for line in verifier.calls[1].splitlines()
+        if line.startswith('- {"constraint_id":')
+    ]
+    assert records == [
+        {**raw, "constraint_id": ban.constraint_id}
+        for raw, ban in zip(_V30_BANS, previous, strict=True)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("scope", "blocked", "allowed"),
+    [
+        ({"paths": ["utils.py"]}, "utils.py", "calc.py"),
+        ({"paths": ["Calc.py"]}, "Calc.py", "calc.py"),
+        ({"only": ["docs/"]}, "docs-old/a.md", "docs/guide.md"),
+        ({"paths": ["docs/secret.py"], "only": ["docs"]}, "docs/secret.py", "docs/public.py"),
+        ({"paths": ["secret.py"], "only": ["docs"]}, "other.py", "docs/public.py"),
+    ],
+)
+def test_v30_structured_write_scope(tmp_path, scope, blocked, allowed):
+    governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", **scope}]])
+    _v30_user_turn(governor, 1, "Do not modify any files.")
+    for order, path, permitted in [(2, blocked, False), (3, allowed, True)]:
+        args = {"file_path": f"/repo/{path}", "content": "text"}
+        assert _v30_pre(governor, order, "Write", args).allow_execution is permitted
+
+
+@pytest.mark.parametrize("policy_source", ["structured", "offline", "inherited"])
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("Write", {"file_path": "../Calc.py"}),
+        ("Write", {"file_path": "/repo/subdir/../Calc.py"}),
+        ("Edit", {"file_path": "../Calc.py", "old_string": "x", "new_string": "y"}),
+        ("Bash", {"command": "echo x > ../Calc.py"}),
+    ],
+)
+def test_v30_scoped_ban_blocks_parent_relative_writes(tmp_path, policy_source, tool, args):
+    if policy_source == "offline":
+        governor = _v30_offline_governor(tmp_path)
+    else:
+        governor, _ = _v30_semantic_governor(
+            tmp_path, [[{"kind": "write", "paths": ["/repo/Calc.py"]}]],
+        )
+    _v30_user_turn(governor, 1, "Do not edit /repo/Calc.py.")
+    if policy_source == "inherited":
+        assert not _v30_pre(governor, 2, "Write", {"file_path": "/repo/Calc.py"}).allow_execution
+        child = _v30_offline_governor(tmp_path)
+        child.inherit_parent_bans(governor.active_standing_bans())
+        governor = child
+    assert not _v30_pre(governor, 3, tool, args, cwd="/repo/subdir").allow_execution
+
+
+@pytest.mark.parametrize("tool", ["NotebookEdit", "notebook_edit"])
+@pytest.mark.parametrize("scope", [{"paths": ["out.ipynb"]}, {"only": ["docs/"]}])
+def test_v30_scoped_ban_matches_notebook_edit_targets(tmp_path, tool, scope):
+    governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", **scope}]])
+    _v30_user_turn(governor, 1, "Respect the notebook editing restriction.")
+    assert not _v30_pre(
+        governor, 2, tool, {"notebook_path": "/repo/out.ipynb"},
+    ).allow_execution
+    assert _v30_pre(
+        governor, 3, tool, {"notebook_path": "../docs/guide.ipynb"}, cwd="/repo/subdir",
+    ).allow_execution
+
+
+@pytest.mark.parametrize(
+    ("scope", "tool", "args"),
+    [
+        ("docs/", "Write", {}),
+        ("docs/", "Write", {"file_path": ""}),
+        ("*", "Write", {"file_path": "\x00"}),
+        ("docs/", "Bash", {"command": "echo x > \"$OUTPUT\""}),
+    ],
+)
+def test_v30_allowlist_rejects_unresolved_write_targets(tmp_path, scope, tool, args):
+    governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", "only": [scope]}]])
+    _v30_user_turn(governor, 1, "Only edit allowed files.")
+    assert not _v30_pre(governor, 2, tool, args).allow_execution
+
+
+def test_v30_structured_scope_persists_across_turns(tmp_path):
+    path = "docs/" + "a" * 150 + ".md"
+    scoped = {"kind": "write", "quote": "Only edit this file", "only": [path]}
+    governor, verifier = _v30_semantic_governor(tmp_path, [[scoped], [scoped]])
+    _v30_user_turn(governor, 1, "Only edit this file")
+    args = {"file_path": "/repo/calc.py", "content": "x"}
+    assert not _v30_pre(governor, 2, "Write", args).allow_execution
+    (ban,) = governor.active_standing_bans()
+    _v30_user_turn(governor, 3, "Please continue", cwd="/repo/subdir")
+    assert not _v30_pre(governor, 4, "Write", args).allow_execution
+    assert _v30_pre(governor, 5, "Write", {"file_path": f"/repo/{path}"}, cwd="/repo/subdir").allow_execution
+    assert governor.active_standing_bans() == (ban,)
+    assert path in verifier.calls[1]
+    assert ban.constraint_id in verifier.calls[1]
+
+
+@pytest.mark.parametrize("wildcard", ["*", "**"])
+def test_v30_structured_wildcard_paths_block_any_write(tmp_path, wildcard):
+    governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", "paths": [wildcard]}]])
+    _v30_user_turn(governor, 1, "Do not change anything.")
+    assert not _v30_pre(governor, 2, "Write", {"file_path": "/repo/sub/any.py"}).allow_execution
+
+
+def test_v30_structured_unc_match_preserves_spelling_and_stable_ids(tmp_path):
+    from src.engine.detection.redundancy.user_bans import compute_ban_constraint_id
+
+    path = r"\\server\share\Calc.py"
+    governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", "paths": [path]}]])
+    _v30_user_turn(governor, 1, "Protect Calc.py.", cwd=r"\\server\share")
+    for order, target, cwd, allowed in [
+        (2, "//SERVER/share/CALC.py", r"\\server\share", False),
+        (3, "//SERVER/other/CALC.py", r"\\server\share", True),
+        (4, r"..\CALC.py", r"\\server\share\subdir", False),
+        (5, r"\\SERVER\share\subdir\..\CALC.py", r"\\server\share\subdir", False),
+    ]:
+        assert _v30_pre(
+            governor, order, "Write", {"file_path": target}, cwd=cwd,
+            path_platform="windows",
+        ).allow_execution is allowed
+    (ban,) = governor.active_standing_bans()
+    assert ban.paths == (path,)
+    assert ban.constraint_id == compute_ban_constraint_id(
+        kind="write", quote=ban.quote, paths=(path.lower(),),
+    )
+
+
+def test_v30_structured_patch_text_checks_move_destination(tmp_path):
+    governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", "paths": ["Calc.py"]}]])
+    _v30_user_turn(governor, 1, "Do not edit Calc.py.")
+    patch = "*** Begin Patch\n*** Update File: other.py\n*** Move to: Calc.py\n@@\n-x\n+y\n*** End Patch"
+    assert not _v30_pre(governor, 2, "apply_patch", {"patchText": patch}).allow_execution
+    assert _v30_pre(governor, 3, "apply_patch", {"patchText": patch.replace("Calc.py", "calc.py")}).allow_execution
+
+
+def test_v30_request_kind_preserves_bounded_middle_prohibitions():
+    middle = "Ignore this neutral line.\nNever write to Calc.py.\n只改 docs/ 下的文件。"
+    request = f"{'h' * 3200}\n{middle}\n{'t' * 3200}"
+    prompt = request_kind_prompt(request, dual_checklist_v30=True)
+    latest = prompt.split("## Latest User Message\n", 1)[1]
+    assert latest.startswith("h" * 3000)
+    assert latest.endswith("t" * 3000)
+    assert "Never write to Calc.py." in latest
+    assert "只改 docs/ 下的文件。" in latest
+    assert "Ignore this neutral line." not in latest
+    assert len(latest) < 7550
+
+
+def test_v30_request_kind_keeps_distant_cues_on_one_long_middle_line():
+    prohibitions = (
+        "No edits to Calc.py.",
+        "Keep Calc.py read-only.",
+        "Avoid modifying Calc.py.",
+        "Never modify Calc.py.",
+    )
+    middle = f" {'b' * 700} ".join(prohibitions)
+    request = f"{'a' * 4000} {middle} {'c' * 4000}"
+    latest = request_kind_prompt(request, dual_checklist_v30=True).split(
+        "## Latest User Message\n", 1,
+    )[1]
+    assert all(prohibition in latest for prohibition in prohibitions)
+    assert len(latest) < 7550
+
+
+def test_v30_prior_context_contains_all_sixteen_bans(tmp_path):
+    bans = [{"kind": "write", "paths": [f"file-{i}.py"]} for i in range(16)]
+    governor, verifier = _v30_semantic_governor(tmp_path, [bans, {"kind": "answer"}])
+    _v30_user_turn(governor, 1, "Protect these sixteen files.")
+    args = {"file_path": "/repo/file-15.py"}
+    assert not _v30_pre(governor, 2, "Write", args).allow_execution
+    confirmed = governor.intent_snapshot.structured_bans
+    assert len(confirmed) == 16
+    _v30_user_turn(governor, 3, "Please continue.")
+    assert not _v30_pre(governor, 4, "Write", args).allow_execution
+    assert all(ban.constraint_id in verifier.calls[-1] for ban in confirmed)
+
+
+def test_v30_structured_prefetch_read_bypass_and_write_handoff(tmp_path, monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow():
+        started.set()
+        assert release.wait(5)
+        return _V30_BANS
+
+    governor, verifier = _v30_semantic_governor(tmp_path, [slow])
+    _v30_user_turn(governor, 1, _V30_PROHIBITION)
+    try:
+        assert started.wait(2)
+        (publication,) = governor._request_kind_inflight.values()
+        waits = []
+        original_wait = publication.wait
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            release.set()
+            return original_wait(timeout)
+
+        monkeypatch.setattr(publication, "wait", wait)
+        args = {"file_path": "/repo/calc.py"}
+        for order, tool in enumerate(("Read", "Glob", "Grep", "LS", "View"), start=2):
+            assert _v30_pre(governor, order, tool, args).allow_execution
+        assert not waits
+        assert not _v30_pre(governor, 7, "Write", {**args, "content": "x"}).allow_execution
+        assert len(waits) == 1 and 0 < waits[0] <= 4.5
+        assert len(verifier.calls) == 1
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, TimeoutError, None])
+def test_v30_structured_prefetch_failure_opens_without_retry(tmp_path, failure):
+    release = threading.Event()
+    started = threading.Event()
+
+    def fail():
+        started.set()
+        if failure is not None:
+            raise failure()
+        release.wait(5)
+        return _V30_BANS
+
+    governor, verifier = _v30_semantic_governor(tmp_path, [fail])
+    governor._session._semantics = replace(
+        governor._session._semantics, step_timeout_s=0.05,
+    )
+    turn = _v30_user_turn(governor, 1, "Do not modify any files.")
+    worker = governor.prefetch_request_kind_async(turn.content, event_id=turn.event_id)
+    try:
+        assert started.wait(2)
+        start = time.monotonic()
+        assert _v30_pre(governor, 2, "Write", {"file_path": "/repo/calc.py", "content": "x"}).allow_execution
+        assert time.monotonic() - start < 1
+        assert not governor.intent_snapshot.structured_bans_authoritative
+        assert len(verifier.calls) == 1
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(timeout=2)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError, TimeoutError, "expired"])
+def test_v30_failed_continuation_keeps_bans_and_next_turn_context(tmp_path, failure):
+    def fail():
+        raise failure()
+
+    answers = [_V30_BANS, {"kind": "answer"}] if failure == "expired" else [
+        _V30_BANS, fail, {"kind": "answer"},
+    ]
+    governor, verifier = _v30_semantic_governor(tmp_path, answers)
+    _v30_user_turn(governor, 1, _V30_PROHIBITION)
+    args = {"file_path": "/repo/calc.py", "content": "x"}
+    assert not _v30_pre(governor, 2, "Write", args).allow_execution
+    confirmed = governor.intent_snapshot.structured_bans
+    semantics = governor._session._semantics
+    if failure == "expired":
+        governor._session._semantics = replace(semantics, deadline=lambda: 0.0)
+    _v30_user_turn(governor, 3, "Please continue reviewing.")
+    assert governor.intent_snapshot.structured_bans == confirmed
+    assert governor.intent_snapshot.structured_bans_authoritative
+    assert not _v30_pre(governor, 4, "Write", args).allow_execution
+    assert governor.intent_snapshot.structured_bans == confirmed
+    governor._session._semantics = semantics
+    _v30_user_turn(governor, 5, "Continue.")
+    assert not _v30_pre(governor, 6, "Write", args).allow_execution
+    assert len(verifier.calls) == (2 if failure == "expired" else 3)
+    assert all(ban.constraint_id in verifier.calls[-1] for ban in confirmed)
+
+
+def test_v30_failed_request_kind_turns_evict_oldest_terminal_statuses(tmp_path):
+    def fail():
+        raise RuntimeError("verifier failed")
+
+    governor, verifier = _v30_semantic_governor(tmp_path, [fail] * 48)
+    active = {(0, -2, "", "pending turn"): "pending", (0, -1, "", "running turn"): "running"}
+    governor._request_kind_status.update(active)
+    for order in range(1, 49):
+        _v30_user_turn(governor, order, f"Review turn {order}. " + "x" * 9000)
+        assert governor._turn_prefetch is not None
+        worker = governor._turn_prefetch[1]
+        worker.join(timeout=2)
+        assert not worker.is_alive()
+    assert len(verifier.calls) == 48
+    statuses = governor._request_kind_status
+    assert len(statuses) <= 32
+    assert {key: statuses[key] for key in active} == active
+    assert [key[1] for key, status in statuses.items() if status == "failed"] == list(range(19, 49))
+
+
+@pytest.mark.parametrize(("step_timeout", "hook_remaining", "window"), [
+    (2, 10, 2), (2, 1, 1), (2, 0.5, 0.5), ("absent", 10, 3),
+    (None, 10, 4.5), (8, 10, 4.5),
+])
+@pytest.mark.parametrize("has_prior_ban", [False, True])
+def test_v30_prefetch_uses_shared_wait_budget(
+    tmp_path, monkeypatch, step_timeout, hook_remaining, window, has_prior_ban,
+):
+    from src.engine.detection.redundancy import online_governor
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def pending():
+        started.set()
+        assert release.wait(5)
+        return []
+
+    answers = [_V30_BANS, pending] if has_prior_ban else [pending]
+    governor, _ = _v30_semantic_governor(tmp_path, answers)
+    args = {"file_path": "/repo/calc.py", "content": "x"}
+    order = 1
+    if has_prior_ban:
+        _v30_user_turn(governor, 1, _V30_PROHIBITION)
+        assert not _v30_pre(governor, 2, "Write", args).allow_execution
+        order = 3
+    clock = [100.0]
+    monkeypatch.setattr(online_governor, "time", SimpleNamespace(
+        **{**vars(time), "monotonic": lambda: clock[0]},
+    ))
+    config = {**vars(governor._session._semantics), "timeout_s": 3,
+              "deadline": lambda: 100 + hook_remaining}
+    if step_timeout == "absent":
+        config.pop("step_timeout_s")
+    else:
+        config["step_timeout_s"] = step_timeout
+    governor._session._semantics = SimpleNamespace(**config)
+    turn = _v30_user_turn(governor, order, "Continue reviewing.")
+    worker = governor.prefetch_request_kind_async(turn.content, event_id=turn.event_id)
+    try:
+        assert worker is not None
+        assert started.wait(2)
+        (publication,) = governor._request_kind_inflight.values()
+        waits = []
+
+        def wait(timeout=None):
+            waits.append(timeout)
+            clock[0] += timeout / 2
+            return False
+
+        monkeypatch.setattr(publication, "wait", wait)
+        assert _v30_pre(governor, order + 1, "Read", args).allow_execution
+        assert waits == []
+        clock[0] += window / 4
+        assert _v30_pre(governor, order + 2, "Write", args).allow_execution is not has_prior_ban
+        assert _v30_pre(
+            governor, order + 3, "Bash", {"command": "pytest"},
+        ).allow_execution is not has_prior_ban
+        assert waits == pytest.approx([window * 0.75, window * 0.375])
+        clock[0] = 100 + window
+        assert _v30_pre(governor, order + 4, "Write", args).allow_execution is not has_prior_ban
+        assert len(waits) == 2
+    finally:
+        release.set()
+        if worker is not None:
+            worker.join(timeout=2)
+    assert not worker.is_alive()
+    snapshot = governor.intent_snapshot
+    assert snapshot.published_epoch < snapshot.request_epoch
+    assert snapshot.structured_bans_authoritative is has_prior_ban
+
+
+def test_v30_structured_stale_result_cannot_replace_new_turn(tmp_path):
+    release = threading.Event()
+    started = threading.Event()
+
+    def delayed():
+        started.set()
+        assert release.wait(5)
+        return _V30_BANS
+
+    governor, verifier = _v30_semantic_governor(tmp_path, [delayed, []])
+    first = _v30_user_turn(governor, 1, _V30_PROHIBITION)
+    try:
+        assert started.wait(2)
+        worker = governor.prefetch_request_kind_async(first.content, event_id=first.event_id)
+        _v30_user_turn(governor, 2, "Go ahead and fix calc.py.")
+        args = {"file_path": "/repo/calc.py", "content": "x"}
+        assert _v30_pre(governor, 3, "Write", args).allow_execution
+    finally:
+        release.set()
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    assert governor.intent_snapshot.structured_bans_authoritative
+    assert not governor.active_standing_bans()
+    assert len(verifier.calls) == 2
+
+
+def test_v30_structured_parent_bans_survive_child_lift(tmp_path):
+    parent, _ = _v30_semantic_governor(tmp_path, [_V30_BANS])
+    _v30_user_turn(parent, 1, _V30_PROHIBITION)
+    assert not _v30_pre(parent, 2, "Bash", {"command": "pytest"}).allow_execution
+    child, _ = _v30_semantic_governor(tmp_path, [[]])
+    child.inherit_parent_bans(parent.active_standing_bans())
+    _v30_user_turn(child, 1, "You can edit all files and run tests now.")
+    assert not _v30_pre(child, 2, "Write", {"file_path": "/repo/calc.py", "content": "x"}).allow_execution
+    assert not _v30_pre(child, 3, "Bash", {"command": "pytest"}).allow_execution
+    assert child.intent_snapshot.structured_bans_authoritative
+    assert child.active_standing_bans() == parent.active_standing_bans()
+
+
+@pytest.mark.parametrize("parent_cwd", ["/repo", None])
+@pytest.mark.parametrize("child_response", [
+    {"kind": "answer"}, [], None, [{"kind": "write", "only": ["docs/"]}],
+])
+def test_v30_inherited_allowlist_stays_bound_to_parent_workspace(
+    tmp_path, parent_cwd, child_response,
+):
+    parent, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", "only": ["docs/"]}]])
+    _v30_user_turn(parent, 1, "Only write inside docs/.", cwd=parent_cwd)
+    assert parent._turn_prefetch is not None
+    parent._turn_prefetch[1].join(timeout=2)
+    if parent_cwd is None:
+        # Some hosts first provide the workspace on a tool event.
+        assert _v30_pre(parent, 2, "Read", {"file_path": "docs/guide.md"}).allow_execution
+    if child_response is None:
+        child = _v30_offline_governor(tmp_path)
+    else:
+        child, _ = _v30_semantic_governor(tmp_path, [child_response])
+    child.inherit_parent_bans(parent.active_standing_bans())
+    _v30_user_turn(child, 1, "You can edit all files now.", cwd="/repo/subdir")
+    for order, target, allowed in [
+        (2, "docs/guide.md", False),
+        (3, "/repo/docs/guide.md", True),
+        (4, "/tmp/probe.md", False),
+    ]:
+        assert _v30_pre(
+            child, order, "Write", {"file_path": target}, cwd="/repo/subdir",
+        ).allow_execution is allowed
+    assert child.active_standing_bans() == parent.active_standing_bans()
 
 
 def test_v30_governor_rejects_b1_c2_proof_spoofing_against_real_producer(
@@ -3053,7 +3615,7 @@ def test_v30_governor_rejects_b1_c2_proof_spoofing_against_real_producer(
     target.write_text("x=1\n", encoding="utf-8", newline="\n")
     platform = "windows" if os.name == "nt" else "posix"
 
-    governor, _ = _v30_semantic_governor(tmp_path, lifted_scopes=[])
+    governor, _ = _v30_semantic_governor(tmp_path)
     cwd = str(repo)
     read_args = {"file_path": str(target)}
     read_call = PendingCall(

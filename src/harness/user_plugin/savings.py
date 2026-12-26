@@ -27,6 +27,7 @@ from src.harness.user_plugin.config import (
     rotate_file_if_oversized,
 )
 from src.harness.user_plugin.telemetry import (
+    SessionLedgerStore,
     read_fail_open_summary,
     scrub_text,
 )
@@ -368,6 +369,7 @@ def record_savings_event(
     session_id: str,
     tool_name: str,
     decision: str,
+    root_session_id: str | None = None,
     lever_ids: Sequence[str] = (),
     subtype: str | None = None,
     est_saved_input_tokens: int = 0,
@@ -386,6 +388,9 @@ def record_savings_event(
     clean_host = _clean_single_line(host, default="unknown", max_len=32).lower()
     clean_session = _clean_single_line(
         session_id, default="unknown", max_len=_MAX_FIELD_LEN
+    )
+    clean_root = _clean_single_line(
+        root_session_id or session_id, default=clean_session, max_len=_MAX_FIELD_LEN
     )
     clean_tool = _clean_single_line(
         tool_name, default="unknown", max_len=_MAX_FIELD_LEN
@@ -443,6 +448,7 @@ def record_savings_event(
         "accounting_kind": "heuristic_estimate",
         "host": clean_host,
         "session_id": clean_session,
+        "root_session_id": clean_root,
         "tool_name": clean_tool,
         "decision": clean_decision,
         "action_label": action_label,
@@ -710,14 +716,8 @@ def write_status_snapshot(
     )
     if net_saved_cny is not None:
         eff_net_cny = round(_finite_float(net_saved_cny), 6)
-    elif net_saved_usd is None and has_summary_events:
-        raw_sum_net_cny = _finite_float(summary.get("net_saved_cny"))
-        eff_net_cny = round(
-            raw_sum_net_cny
-            if (raw_sum_net_cny != 0.0 or eff_net_usd == 0.0)
-            else eff_net_usd * fx_rate,
-            6,
-        )
+    elif net_saved_usd is None and "net_saved_cny" in summary:
+        eff_net_cny = round(summary["net_saved_cny"], 6)
     else:
         eff_net_cny = round(eff_net_usd * fx_rate, 6)
 
@@ -813,7 +813,7 @@ def summarize_savings(
     host: str | None = None,
     tail: int = 20,
 ) -> dict[str, Any]:
-    """Summarize recorded savings events from ``<state_dir>/savings.jsonl``."""
+    """Summarize savings events and reconcile auxiliary usage with the session ledger."""
     state = Path(state_dir)
     jsonl_file = savings_jsonl_path(state)
     log_file = savings_log_path(state)
@@ -823,7 +823,7 @@ def summarize_savings(
         host.strip().lower() if isinstance(host, str) and host.strip() else None
     )
     session_filter = (
-        session_id.strip()
+        _clean_single_line(session_id, default="unknown", max_len=_MAX_FIELD_LEN)
         if isinstance(session_id, str) and session_id.strip()
         else None
     )
@@ -867,10 +867,12 @@ def summarize_savings(
     by_host: dict[str, dict[str, Any]] = {}
     by_host_model: dict[str, dict[str, Any]] = {}
     by_session: dict[str, dict[str, Any]] = {}
+    event_aux_by_root: dict[str, tuple[int, int, int, float, float]] = {}
 
     for ev in matched:
         ev_host = str(ev.get("host") or "unknown").strip().lower() or "unknown"
         ev_session = str(ev.get("session_id") or "unknown").strip() or "unknown"
+        ev_root = str(ev.get("root_session_id") or "").strip() or ev_session
         ev_model = _clean_optional_str(ev.get("model"), max_len=64) or "unknown"
         is_block = _is_block_decision(ev.get("decision"))
 
@@ -909,12 +911,6 @@ def summarize_savings(
             if "aux_total_tokens" in ev
             else aux_in + aux_out
         )
-        net_tok = (
-            _finite_int(ev.get("net_saved_tokens"))
-            if "net_saved_tokens" in ev
-            else est_total - aux_total
-        )
-
         cost_known = bool(ev.get("cost_known", "est_saved_usd" in ev))
         est_usd = _non_neg_float(ev.get("est_saved_usd")) if cost_known else 0.0
         raw_est_cny = _optional_float(ev.get("est_saved_cny"))
@@ -924,17 +920,7 @@ def summarize_savings(
             else (round(est_usd * ev_fx, 8) if cost_known else 0.0)
         )
         aux_usd = _non_neg_float(ev.get("aux_cost_usd"))
-        net_usd = (
-            _finite_float(ev.get("net_saved_usd"))
-            if "net_saved_usd" in ev
-            else round(est_usd - aux_usd, 8)
-        )
-        raw_net_cny = _optional_float(ev.get("net_saved_cny"))
-        net_cny = (
-            raw_net_cny
-            if raw_net_cny is not None
-            else (round(net_usd * ev_fx, 8) if cost_known else 0.0)
-        )
+        aux_cny = round(aux_usd * ev_fx, 8)
 
         est_saved_input_total += est_in
         est_saved_output_total += est_out
@@ -949,9 +935,9 @@ def summarize_savings(
             "est_cny": est_cny,
             "cost_known": cost_known,
             "aux_tokens": aux_total,
-            "net_tokens": net_tok,
-            "net_usd": net_usd,
-            "net_cny": net_cny,
+            "net_tokens": est_total - aux_total,
+            "net_usd": round(est_usd - aux_usd, 8),
+            "net_cny": round(est_cny - aux_cny, 8),
         }
         _accumulate_bucket(totals, **acc_kwargs)
 
@@ -972,6 +958,67 @@ def summarize_savings(
             {"host": ev_host, "model": ev_model, **_empty_bucket()},
         )
         _accumulate_bucket(sess_bucket, **acc_kwargs)
+        logged_in, logged_out, logged_tokens, logged_usd, _ = event_aux_by_root.get(
+            ev_root, (0, 0, 0, 0.0, default_fx)
+        )
+        event_aux_by_root[ev_root] = (
+            logged_in + aux_in,
+            logged_out + aux_out,
+            logged_tokens + aux_total,
+            round(logged_usd + aux_usd, 8),
+            ev_fx,
+        )
+
+    try:
+        ledger_sessions = SessionLedgerStore(state).list_sessions()
+    except (OSError, ValueError):
+        ledger_sessions = []
+    for entry in ledger_sessions:
+        ledger_sid = entry.get("root_session_id")
+        usage = entry.get("aux_usage")
+        if not isinstance(ledger_sid, str) or not isinstance(usage, Mapping):
+            continue
+        sid = _clean_single_line(ledger_sid, default="unknown", max_len=_MAX_FIELD_LEN)
+        if session_filter is not None and sid != session_filter:
+            continue
+        sess_bucket = by_session.get(sid)
+        ledger_host = str(
+            entry.get("host") or (sess_bucket or {}).get("host") or "unknown"
+        )
+        ledger_host = ledger_host.strip().lower() or "unknown"
+        if host_filter is not None and ledger_host != host_filter:
+            continue
+
+        ledger_in = _non_neg_int(
+            usage.get("input_tokens", usage.get("aux_input_tokens"))
+        )
+        ledger_out = _non_neg_int(
+            usage.get("output_tokens", usage.get("aux_output_tokens"))
+        )
+        ledger_usd = _non_neg_float(usage.get("cost_usd", usage.get("aux_cost_usd")))
+        logged_in, logged_out, logged_tokens, logged_usd, root_fx = event_aux_by_root.get(
+            sid, (0, 0, 0, 0.0, default_fx)
+        )
+        # Ledger totals include overhead already attached to intervention rows.
+        # Apply only the difference for each root, including its child rows.
+        extra_tokens = max(0, ledger_in + ledger_out - logged_tokens)
+        extra_usd = round(max(0.0, ledger_usd - logged_usd), 8)
+        aux_input_total += max(0, ledger_in - logged_in)
+        aux_output_total += max(0, ledger_out - logged_out)
+        aux_cost_usd_total = round(aux_cost_usd_total + extra_usd, 8)
+        if extra_tokens or extra_usd:
+            extra_cny = round(extra_usd * root_fx, 8)
+            if sess_bucket is None:
+                sess_bucket = {
+                    "host": ledger_host, "model": "unknown", **_empty_bucket()
+                }
+                by_session[sid] = sess_bucket
+            host_bucket = by_host.setdefault(ledger_host, _empty_bucket())
+            for bucket in (totals, sess_bucket, host_bucket):
+                bucket["aux_tokens"] += extra_tokens
+                bucket["net_saved_tokens"] -= extra_tokens
+                bucket["net_saved_usd"] = round(bucket["net_saved_usd"] - extra_usd, 8)
+                bucket["net_saved_cny"] = round(bucket["net_saved_cny"] - extra_cny, 8)
 
     recent_events = matched[-tail_n:] if tail_n > 0 else []
 
@@ -990,6 +1037,7 @@ def summarize_savings(
         "aux_output_tokens": aux_output_total,
         "aux_tokens": totals["aux_tokens"],
         "aux_cost_usd": aux_cost_usd_total,
+        "aux_cost_cny": round(totals["est_saved_cny"] - totals["net_saved_cny"], 8),
         "net_saved_tokens": totals["net_saved_tokens"],
         "net_saved_usd": totals["net_saved_usd"],
         "net_saved_cny": totals["net_saved_cny"],

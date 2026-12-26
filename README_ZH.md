@@ -6,9 +6,7 @@
 
 在不截断工具输出、不打断日常开发流程的前提下，自动拦下无效重试、空操作编辑、指令偏离与冗余子代理派发。
 
-<p>
-  <a href="./README.md">English</a> | <strong>简体中文</strong>
-</p>
+[English](./README.md) | **简体中文**
 
 <p>
   <img alt="支持工具" src="https://img.shields.io/badge/支持工具-Claude%20Code%20%7C%20Codex%20%7C%20DSH-0f766e?style=flat-square" />
@@ -57,18 +55,18 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 
 ## 快速开始
 
-**无需安装 Python。** 正式发行版提供预编译独立可执行文件，不包含源码文件，且内置可用的 DeepSeek 评估密钥（可随时通过 `DEEPSEEK_API_KEY` 覆盖）。
+**无需安装 Python。** TokenGuard 提供独立可执行文件，支持 Windows（x64）、macOS（Apple Silicon arm64 和 Intel x64）及 Linux（x64）。安装后即可在 Claude Code、Codex（CLI 和桌面端）及 DSH 中使用。
 
 ### 1. 下载并解压
 
-前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.3.2` 独立二进制压缩包：
+前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.3.3` 独立二进制压缩包：
 
 | 平台 | 架构 | 发布包文件名 |
 | :--- | :--- | :--- |
-| **Windows** | x64 | `tokenguard-v0.3.2-windows.zip` |
-| **macOS（Apple Silicon）** | arm64（M1–M4） | `tokenguard-v0.3.2-macos-arm64.tar.gz` 或 `.zip` |
-| **macOS（Intel）** | x86_64 | `tokenguard-v0.3.2-macos-x64.tar.gz` 或 `.zip` |
-| **Linux** | x64 | `tokenguard-v0.3.2-linux.tar.gz` |
+| **Windows** | x64 | `tokenguard-v0.3.3-windows.zip` |
+| **macOS（Apple Silicon）** | arm64 | `tokenguard-v0.3.3-macos-arm64.tar.gz` 或 `tokenguard-v0.3.3-macos-arm64.zip` |
+| **macOS（Intel）** | x64 | `tokenguard-v0.3.3-macos-x64.tar.gz` 或 `tokenguard-v0.3.3-macos-x64.zip` |
+| **Linux** | x64 | `tokenguard-v0.3.3-linux.tar.gz` |
 | **校验文件** | 全部平台 | `SHA256SUMS.txt` |
 
 解压压缩包，并在解压后的目录中打开终端。
@@ -190,19 +188,42 @@ Get-Content -Wait "$env:USERPROFILE\.tokenguard\savings.log"
 ```
 
 ```text
-[2026-12-26T09:14:02Z] [claude] prevented no-op-edit (tool=Edit) | saved ~4,200 tok (in=3,800 out=400) | cost ~$0.0116 / ¥0.0775 | model=claude-sonnet-5-5
-[2026-12-26T09:16:18Z] [claude] nudge subagent-overhead (tool=Agent) | saved ~12,500 tok (in=11,500 out=1,000) | cost ~$0.0330 / ¥0.2204 | model=claude-sonnet-5-5
-[2026-12-26T09:19:45Z] [codex] prevented redundant-retry (tool=exec_command) | saved ~8,900 tok (in=8,400 out=500) | cost ~$0.0218 / ¥0.1456 | model=gpt-6.2-sol
+[2026-12-26T09:14:02Z] [claude] prevented no-op-edit (tool=Edit) | saved ~4,200 tok (in=3,800 out=400) | cost ~$0.0116 / ¥0.0775 | model=claude-sonnet-5-5 | session=demo-01
+[2026-12-26T09:16:18Z] [claude] nudge subagent-overhead (tool=Agent) | saved ~12,500 tok (in=11,500 out=1,000) | cost ~$0.0330 / ¥0.2204 | model=claude-sonnet-5-5 | session=demo-01
+[2026-12-26T09:19:45Z] [codex] prevented redundant-retry (tool=exec_command) | saved ~8,900 tok (in=8,400 out=500) | cost ~$0.0218 / ¥0.1456 | model=gpt-6.2-sol | session=demo-02
 ```
 
 ### 精简状态栏与单会话报告
 
-```bash
-# 输出单行精简状态与节省摘要（适合接入终端提示符或状态栏）
-tokenguard status --pill
+在终端提示符或状态栏中显示当前模式、拦截次数和预估节省量。
 
-# 查看指定会话的详细节省与用量对比报告
-tokenguard report --session <session-id>
+```bash
+tokenguard status --pill
+```
+
+```text
+TG:active | 7 blk | +142.6k tok ($0.54/¥3.62)
+```
+
+用日志中的会话 ID 查看该会话的节省估算和工具记录的实际用量。
+
+```bash
+tokenguard report --session demo-01
+```
+
+```text
+TokenGuard Session Report: demo-01 [claude]
+============================================
+1. Real-Time Heuristic Savings (heuristic_estimate)
+   Interventions : 2 (blocks: 1)
+   Tokens        : est_saved=16,700 | aux=0 | net_saved=+16,700 ($0.0446 / ¥0.2979)
+   Aux Overhead  : in=0 out=0 cost=$0.0000 / ¥0.0000
+
+2. Native-Log Ground Truth
+   Model / Cover : claude-sonnet-5-5 (usage_coverage=full)
+   Native Tokens : in=34,000 out=2,200 total=36,200
+   Cost (USD/CNY): main=$0.1350 / ¥0.9018 | aux=$0.0000 / ¥0.0000 | total=$0.1350 / ¥0.9018
+   Deliveries    : proposed=2 / written=2 / acked=2 | fail_open=0
 ```
 
 ---
@@ -268,15 +289,14 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.tokenguard"   # 可选：删除�
 
 微信扫码加入 **TokenGuard 技术交流群**，获取使用答疑、问题反馈与版本更新通知：
 
-<div align="center">
-  <img src="./assets/wechat-group-qr.jpg" width="220" alt="TokenGuard 微信技术交流群二维码" />
-  <p><em>微信群：TokenGuard 技术交流群（若二维码已过期，欢迎提交 Issue 获取最新入群码）</em></p>
-</div>
+![TokenGuard 微信技术交流群](./assets/wechat-group-qr.jpg)
+
+二维码有效期至 2027 年 1 月 2 日（含当天）。
 
 ---
 
 ## 分发与支持
 
-- **下载与更新**：[GitHub Releases](../../releases) — 提供 Windows（x64）、macOS（Apple Silicon `arm64` 与 Intel `x86_64`）、Linux（x64）独立无源码二进制包与 `SHA256SUMS.txt`。
+- **下载与更新**：[GitHub Releases](../../releases) — 提供 Windows（x64）、macOS（Apple Silicon `arm64` 与 Intel `x64`）、Linux（x64）独立无源码二进制包与 `SHA256SUMS.txt`。
 - **可复现评测**：多轮评测方法与二进制构建验证说明见 [`EVALUATION.md`](./EVALUATION.md)。
 - **问题反馈**：欢迎在 Issues 中附上操作系统、CPU 架构、工具版本以及 `tokenguard doctor --json` 的脱敏输出。

@@ -6,9 +6,7 @@
 
 Stop wasted tool loops, redundant operations, instruction drift, and unnecessary subagent runs — without truncating tool outputs or interrupting your workflow.
 
-<p>
-  <strong>English</strong> | <a href="./README_ZH.md">简体中文</a>
-</p>
+**English** | [简体中文](./README_ZH.md)
 
 <p>
   <img alt="Supported Agents" src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20DSH-0f766e?style=flat-square" />
@@ -57,18 +55,18 @@ TokenGuard runs silently behind your agent's native hooks, intervening only when
 
 ## Quick Start
 
-**No Python installation required.** Official releases ship precompiled standalone binaries with zero source files and a built-in DeepSeek evaluation key (override anytime via `DEEPSEEK_API_KEY`).
+**No Python installation required.** TokenGuard ships standalone binaries for Windows (x64), macOS (Apple Silicon arm64 and Intel x64), and Linux (x64). Install once to use TokenGuard with Claude Code, Codex (CLI and Desktop), and DSH.
 
 ### 1. Download & Extract
 
-Download the `v0.3.2` standalone binary archive for your OS and CPU architecture from [GitHub Releases](../../releases):
+Download the `v0.3.3` standalone binary archive for your OS and CPU architecture from [GitHub Releases](../../releases):
 
 | Platform | Architecture | Release Asset |
 | :--- | :--- | :--- |
-| **Windows** | x64 | `tokenguard-v0.3.2-windows.zip` |
-| **macOS (Apple Silicon)** | arm64 (M1–M4) | `tokenguard-v0.3.2-macos-arm64.tar.gz` or `.zip` |
-| **macOS (Intel)** | x86_64 | `tokenguard-v0.3.2-macos-x64.tar.gz` or `.zip` |
-| **Linux** | x64 | `tokenguard-v0.3.2-linux.tar.gz` |
+| **Windows** | x64 | `tokenguard-v0.3.3-windows.zip` |
+| **macOS (Apple Silicon)** | arm64 | `tokenguard-v0.3.3-macos-arm64.tar.gz` or `tokenguard-v0.3.3-macos-arm64.zip` |
+| **macOS (Intel)** | x64 | `tokenguard-v0.3.3-macos-x64.tar.gz` or `tokenguard-v0.3.3-macos-x64.zip` |
+| **Linux** | x64 | `tokenguard-v0.3.3-linux.tar.gz` |
 | **Checksums** | All | `SHA256SUMS.txt` |
 
 Extract the archive and open a terminal inside the extracted folder.
@@ -190,19 +188,42 @@ Get-Content -Wait "$env:USERPROFILE\.tokenguard\savings.log"
 ```
 
 ```text
-[2026-12-26T09:14:02Z] [claude] prevented no-op-edit (tool=Edit) | saved ~4,200 tok (in=3,800 out=400) | cost ~$0.0116 / ¥0.0775 | model=claude-sonnet-5-5
-[2026-12-26T09:16:18Z] [claude] nudge subagent-overhead (tool=Agent) | saved ~12,500 tok (in=11,500 out=1,000) | cost ~$0.0330 / ¥0.2204 | model=claude-sonnet-5-5
-[2026-12-26T09:19:45Z] [codex] prevented redundant-retry (tool=exec_command) | saved ~8,900 tok (in=8,400 out=500) | cost ~$0.0218 / ¥0.1456 | model=gpt-6.2-sol
+[2026-12-26T09:14:02Z] [claude] prevented no-op-edit (tool=Edit) | saved ~4,200 tok (in=3,800 out=400) | cost ~$0.0116 / ¥0.0775 | model=claude-sonnet-5-5 | session=demo-01
+[2026-12-26T09:16:18Z] [claude] nudge subagent-overhead (tool=Agent) | saved ~12,500 tok (in=11,500 out=1,000) | cost ~$0.0330 / ¥0.2204 | model=claude-sonnet-5-5 | session=demo-01
+[2026-12-26T09:19:45Z] [codex] prevented redundant-retry (tool=exec_command) | saved ~8,900 tok (in=8,400 out=500) | cost ~$0.0218 / ¥0.1456 | model=gpt-6.2-sol | session=demo-02
 ```
 
 ### Status Pill & Per-Session Report
 
-```bash
-# Compact single-line status summary (handy for shell prompts or status bars)
-tokenguard status --pill
+Show the current mode, block count, and estimated savings in a shell prompt or status bar.
 
-# Detailed per-session savings and usage report
-tokenguard report --session <session-id>
+```bash
+tokenguard status --pill
+```
+
+```text
+TG:active | 7 blk | +142.6k tok ($0.54/¥3.62)
+```
+
+Use a session ID from the log to compare estimated savings with the agent’s recorded usage.
+
+```bash
+tokenguard report --session demo-01
+```
+
+```text
+TokenGuard Session Report: demo-01 [claude]
+============================================
+1. Real-Time Heuristic Savings (heuristic_estimate)
+   Interventions : 2 (blocks: 1)
+   Tokens        : est_saved=16,700 | aux=0 | net_saved=+16,700 ($0.0446 / ¥0.2979)
+   Aux Overhead  : in=0 out=0 cost=$0.0000 / ¥0.0000
+
+2. Native-Log Ground Truth
+   Model / Cover : claude-sonnet-5-5 (usage_coverage=full)
+   Native Tokens : in=34,000 out=2,200 total=36,200
+   Cost (USD/CNY): main=$0.1350 / ¥0.9018 | aux=$0.0000 / ¥0.0000 | total=$0.1350 / ¥0.9018
+   Deliveries    : proposed=2 / written=2 / acked=2 | fail_open=0
 ```
 
 ---
@@ -268,15 +289,14 @@ Run `tokenguard stop` to pause immediately, or run `./install.sh --uninstall` / 
 
 Scan the QR code with WeChat to join the **TokenGuard Technical Community Group** for setup help, feedback, and updates:
 
-<div align="center">
-  <img src="./assets/wechat-group-qr.jpg" width="220" alt="TokenGuard WeChat Community Group QR Code" />
-  <p><em>WeChat Group: TokenGuard 技术交流群 (if expired, please open an Issue to request an updated QR code)</em></p>
-</div>
+![TokenGuard WeChat Group](./assets/wechat-group-qr.jpg)
+
+The QR code is valid through January 2, 2027.
 
 ---
 
 ## Distribution & Support
 
-- **Downloads & Updates**: [GitHub Releases](../../releases) — standalone binary archives for Windows (x64), macOS (Apple Silicon `arm64` & Intel `x86_64`), and Linux (x64), plus `SHA256SUMS.txt`.
+- **Downloads & Updates**: [GitHub Releases](../../releases) — standalone binary archives for Windows (x64), macOS (Apple Silicon `arm64` & Intel `x64`), and Linux (x64), plus `SHA256SUMS.txt`.
 - **Reproducible Evaluation**: See [`EVALUATION.md`](./EVALUATION.md) for the multi-turn evaluation guide and binary-release build/verification steps.
 - **Bug Reports & Feedback**: Open an issue with your OS, CPU architecture, agent version, and the redacted output of `tokenguard doctor --json`.

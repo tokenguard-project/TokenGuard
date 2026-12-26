@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import dataclasses
+import hashlib
 import json
 import math
 import os
@@ -789,20 +790,19 @@ def _format_status_pill(
         return "TG:down", snap
 
     blocks = int(snap.get("blocks") or 0)
-    net_tok = int(snap.get("net_saved_tokens") or 0)
-    net_usd = float(snap.get("net_saved_usd") or 0.0)
-    raw_net_cny = snap.get("net_saved_cny")
-    if isinstance(raw_net_cny, (int, float)) and not isinstance(
-        raw_net_cny, bool
+    est_tok = max(0, int(snap.get("est_saved_tokens") or 0))
+    est_usd = max(0.0, float(snap.get("est_saved_usd") or 0.0))
+    raw_est_cny = snap.get("est_saved_cny")
+    if isinstance(raw_est_cny, (int, float)) and not isinstance(
+        raw_est_cny, bool
     ):
-        cost_part = (
-            f"{_format_pill_usd(net_usd)}/{_format_pill_cny(float(raw_net_cny))}"
-        )
+        est_cny = max(0.0, float(raw_est_cny))
     else:
-        cost_part = _format_pill_usd(net_usd)
+        est_cny = est_usd * get_usd_to_cny_rate()
+    cost_part = f"{_format_pill_usd(est_usd)}/{_format_pill_cny(est_cny)}"
     badge = (
         f"TG:{mode} | {blocks} blk"
-        f" | {_format_compact_tokens(net_tok)} tok"
+        f" | {_format_compact_tokens(est_tok)} tok"
         f" ({cost_part})"
     )
     return badge, snap
@@ -831,73 +831,69 @@ def _watch_savings_log(
     stream = out if out is not None else sys.stdout
     cur_ino: tuple[int, int] | None = None
     offset = 0
+    prefix_digest = b""
 
     try:
-        if log_path.is_file():
+        stream.write(f"Watching {log_path} (press Ctrl+C to stop)...\n")
+        stream.flush()
+        startup = True
+        iterations = 0
+        while startup or max_iterations is None or iterations < max_iterations:
+            apply_tail = startup
+            if not startup:
+                time.sleep(interval)
+                iterations += 1
+            startup = False
             try:
                 with log_path.open("rb") as handle:
                     st = os.fstat(handle.fileno())
-                    cur_ino = (st.st_dev, st.st_ino)
-                    raw_bytes = handle.read()
-                    offset = handle.tell()
-                lines = [
-                    line
-                    for line in raw_bytes.decode(
-                        "utf-8", errors="replace"
-                    ).splitlines()
-                    if _matches_watch_filters(
-                        line, session_id=session_id, host=host
-                    )
-                ]
-                if tail > 0 and lines:
-                    for line in lines[-tail:]:
-                        stream.write(line + "\n")
-                    stream.flush()
-            except OSError:
-                cur_ino = None
-                offset = 0
-
-        iterations = 0
-        while max_iterations is None or iterations < max_iterations:
-            time.sleep(interval)
-            iterations += 1
-            try:
-                st = log_path.stat()
-            except OSError:
-                cur_ino = None
-                offset = 0
-                continue
-            new_ino = (st.st_dev, st.st_ino)
-            if (
-                cur_ino is None
-                or new_ino != cur_ino
-                or st.st_size < offset
-            ):
-                cur_ino = new_ino
-                offset = 0
-            if st.st_size <= offset:
-                continue
-            try:
-                with log_path.open("rb") as handle:
+                    new_ino = (st.st_dev, st.st_ino)
+                    if new_ino != cur_ino or st.st_size < offset:
+                        cur_ino = new_ino
+                        offset = 0
+                        prefix_digest = b""
+                    digest = hashlib.sha256()
+                    if offset:
+                        # A rewrite can leave the bytes immediately before offset intact.
+                        remaining = offset
+                        while remaining and (block := handle.read(min(remaining, 64 * 1024))):
+                            digest.update(block)
+                            remaining -= len(block)
+                        if remaining or digest.digest() != prefix_digest:
+                            offset = 0
+                            prefix_digest = b""
+                            digest = hashlib.sha256()
+                    if st.st_size <= offset:
+                        continue
                     handle.seek(offset)
                     chunk = handle.read()
+            except FileNotFoundError:
+                cur_ino = None
+                offset = 0
+                prefix_digest = b""
+                continue
             except OSError:
                 continue
             last_nl = chunk.rfind(b"\n")
             if last_nl == -1:
                 continue
+            # Leave any partial line at the next read offset.
             complete = chunk[: last_nl + 1]
             offset += len(complete)
-            emitted = False
-            for line in complete.decode(
-                "utf-8", errors="replace"
-            ).splitlines():
+            digest.update(complete)
+            prefix_digest = digest.digest()
+            lines = [
+                line.removesuffix("\r")
+                for line in complete[:-1].decode("utf-8", errors="replace").split("\n")
                 if _matches_watch_filters(
                     line, session_id=session_id, host=host
-                ):
-                    stream.write(line + "\n")
-                    emitted = True
-            if emitted:
+                )
+            ]
+            if apply_tail:
+                lines = lines[-tail:] if tail > 0 else []
+            for line in lines:
+                stream.write(line + "\n")
+            if lines:
                 stream.flush()
     except KeyboardInterrupt:
         return 0
@@ -1055,7 +1051,7 @@ def _build_session_report(
     )
     hs_fx = float(savings_summary.get("usd_to_cny_rate") or fx_rate)
     hs_aux_cost_usd = float(savings_summary["aux_cost_usd"])
-    hs_aux_cost_cny = round(hs_aux_cost_usd * hs_fx, 8)
+    hs_aux_cost_cny = savings_summary["aux_cost_cny"]
 
     return {
         "ok": True,

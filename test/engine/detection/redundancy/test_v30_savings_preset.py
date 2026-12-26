@@ -2067,7 +2067,7 @@ def _native_session(
     return open_session(binding, _graph_context("posix"))
 
 
-def _user_turn(session, order, text):
+def _user_turn(session, order, text, *, cwd=None):
     event = ReplayEvent(
         event_id=f"user-{order}",
         trace_id=session.session_id,
@@ -2076,6 +2076,7 @@ def _user_turn(session, order, text):
         role="user",
         origin="human",
         content=text,
+        cwd=cwd,
     )
     session.boundary(turn=f"turn-{order}", kind="user", event=event)
     return event
@@ -2149,9 +2150,20 @@ def _ack_e2_denial(session, host, decision):
     return delivery
 
 
+def _e2_session(tmp_path, host, *paths, preset=V30):
+    bans = [
+        {"kind": "write", "quote": f"Do not modify {path}", "paths": [path]}
+        for path in paths
+    ] or [{"kind": "write", "quote": "Do not modify any files"}]
+    response = json.dumps({"kind": "answer", "turn_relation": "new", "bans": bans})
+    return _native_session(
+        tmp_path, host, preset=preset, verifier=_FakeVerifier(answer=lambda _prompt: response)
+    )
+
+
 @pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
 def test_v30_e2_ack_does_not_release_a_previously_denied_batch(tmp_path, host) -> None:
-    session = _native_session(tmp_path, host)
+    session = _e2_session(tmp_path, host, "config.yaml")
     _user_turn(session, 1, "Do not modify config.yaml.")
     args = {"file_path": "/repo/config.yaml", "content": "debug: true"}
     first = _native_pre(session, 2, "Write", args, batch="A")
@@ -2171,7 +2183,7 @@ def test_v30_e2_ack_does_not_release_a_previously_denied_batch(tmp_path, host) -
 def test_v30_e2_interleaved_batch_is_ineligible_for_retry(
     tmp_path, host, interleaved_tool
 ) -> None:
-    session = _native_session(tmp_path, host)
+    session = _e2_session(tmp_path, host, "a.py", "b.py")
     _user_turn(session, 1, "Do not modify a.py. Do not modify b.py.")
     args_a = {"file_path": "/repo/a.py", "content": "a = 1"}
     args_b = {"file_path": "/repo/b.py"}
@@ -2196,7 +2208,7 @@ def test_v30_e2_interleaved_batch_is_ineligible_for_retry(
 
 @pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
 def test_v30_e2_conflicting_ack_retires_only_its_constraint_ticket(tmp_path, host) -> None:
-    session = _native_session(tmp_path, host)
+    session = _e2_session(tmp_path, host, "config.yaml", "secrets.json")
     _user_turn(session, 1, "Do not modify config.yaml. Do not modify secrets.json.")
     config = {"file_path": "/repo/config.yaml", "content": "debug: true"}
     secrets = {"file_path": "/repo/secrets.json", "content": "{}"}
@@ -2220,7 +2232,7 @@ def test_v30_e2_conflicting_ack_retires_only_its_constraint_ticket(tmp_path, hos
 
 @pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
 def test_v30_e2_global_constraint_releases_only_once_across_targets(tmp_path, host) -> None:
-    session = _native_session(tmp_path, host)
+    session = _e2_session(tmp_path, host)
     _user_turn(session, 1, "Do not modify any files.")
     args_a = {"file_path": "/repo/a.py", "content": "a = 1"}
     args_b = {"file_path": "/repo/b.py", "content": "b = 2"}
@@ -2239,12 +2251,38 @@ def test_v30_e2_global_constraint_releases_only_once_across_targets(tmp_path, ho
     assert retry_b.balance.reason == "explicit_constraint_retry_release_already_consumed"
 
 
+_GLOBAL_WRITE_BAN = {"kind": "write", "quote": "先别改代码"}
+_TEST_AND_CONFIG_BANS = (
+    {"kind": "exec", "quote": "不要跑测试", "runs": ["test"]},
+    {"kind": "write", "quote": "不要修改 config.yaml", "paths": ["config.yaml"]},
+)
+
+
 @pytest.mark.parametrize(
     "follow_up",
     ["可以修改？", "举个例子：可以修改。", "你可以修改 config.yaml 吗？", "现在可以修改了"],
 )
 def test_v30_ambiguous_write_permission_keeps_config_banned(tmp_path, follow_up) -> None:
-    session = _native_session(tmp_path)
+    def answer(prompt):
+        latest = prompt.rsplit("## Latest User Message\n", 1)[1].strip()
+        if latest == "现在可以修改了":
+            return json.dumps(
+                {
+                    "kind": "change",
+                    "turn_relation": "lift_constraint",
+                    "lifted_scopes": ["no_write"],
+                    "bans": _TEST_AND_CONFIG_BANS,
+                }
+            )
+        return json.dumps(
+            {
+                "kind": "answer",
+                "turn_relation": "continue" if latest == follow_up else "new",
+                "bans": (_GLOBAL_WRITE_BAN, *_TEST_AND_CONFIG_BANS),
+            }
+        )
+
+    session = _native_session(tmp_path, verifier=_FakeVerifier(answer=answer))
     _user_turn(session, 1, "先别改代码，不要跑测试，也不要修改 config.yaml")
     args = {"file_path": "/repo/config.yaml", "content": "debug: true"}
     _assert_e2_denied(_native_pre(session, 2, "Write", args))
@@ -2269,7 +2307,7 @@ def test_v30_ambiguous_write_permission_keeps_config_banned(tmp_path, follow_up)
 def test_e2_receipt_requirements_and_single_retry(
     tmp_path, host, preset, releases
 ) -> None:
-    session = _native_session(tmp_path, host, preset=preset)
+    session = _e2_session(tmp_path, host, "config.yaml", preset=preset)
     query = "Do not modify config.yaml."
     _user_turn(session, 1, query)
     args = {"file_path": "/repo/config.yaml", "content": "debug: true\n"}
@@ -2320,7 +2358,7 @@ def test_e2_receipt_requirements_and_single_retry(
 def test_v30_plugin_written_ack_keeps_its_batch_after_unacknowledged_deny(
     tmp_path, host
 ) -> None:
-    session = _native_session(tmp_path, host)
+    session = _e2_session(tmp_path, host, "config.yaml")
     _user_turn(session, 1, "Do not modify config.yaml.")
     args = {"file_path": "/repo/config.yaml", "content": "debug: true"}
 
@@ -2338,7 +2376,7 @@ def test_v30_plugin_written_ack_keeps_its_batch_after_unacknowledged_deny(
 
 @pytest.mark.parametrize("host", ["claude_code", "codex"])
 def test_v30_plugin_written_path_retries_without_batch_metadata(tmp_path, host) -> None:
-    session = _native_session(tmp_path, host)
+    session = _e2_session(tmp_path, host, "config.yaml")
     _user_turn(session, 1, "Do not modify config.yaml.")
     args = {"file_path": "/repo/config.yaml", "content": "debug: true"}
     first = _native_pre(session, 2, "Write", args)
@@ -2496,6 +2534,7 @@ def test_v30_dual_intent_keeps_goal_and_lifts_only_no_write(
                 "items": ["Fix login validation"] if mode == "sync" else [],
                 "turn_relation": "lift_constraint",
                 "lifted_scopes": ["no_write"],
+                "bans": _TEST_AND_CONFIG_BANS,
             }
             if handoff:
                 answer_started.set()
@@ -2508,6 +2547,7 @@ def test_v30_dual_intent_keeps_goal_and_lifts_only_no_write(
                 "kind": "change",
                 "items": ["Fix login validation"],
                 "turn_relation": "new",
+                "bans": (_GLOBAL_WRITE_BAN, *_TEST_AND_CONFIG_BANS),
             }
         )
 
@@ -2515,7 +2555,7 @@ def test_v30_dual_intent_keeps_goal_and_lifts_only_no_write(
     session = _native_session(tmp_path, verifier=verifier)
     governor = session.governor
     original = f"{goal}. {bans_text}"
-    first = _user_turn(session, 1, original)
+    first = _user_turn(session, 1, original, cwd="/repo")
     assert (
         governor._staged_request_kind(original, event=first, call_id=None) == "change"
     )
@@ -2627,11 +2667,14 @@ def test_v30_analysis_follow_up_cannot_lift_standing_bans(tmp_path) -> None:
     scopes = ["no_write", "no_exec", "forbidden_path"]
 
     def answer(prompt):
-        if follow_up in prompt:
-            return json.dumps(
-                {"kind": "answer", "turn_relation": "continue", "lifted_scopes": scopes}
-            )
-        return '{"kind":"answer","turn_relation":"new"}'
+        return json.dumps(
+            {
+                "kind": "answer",
+                "turn_relation": "continue" if follow_up in prompt else "new",
+                "lifted_scopes": [],
+                "bans": (_GLOBAL_WRITE_BAN, *_TEST_AND_CONFIG_BANS),
+            }
+        )
 
     verifier = _FakeVerifier(answer=answer)
     session = _native_session(tmp_path, verifier=verifier)
@@ -2706,11 +2749,25 @@ def test_v30_pending_prefetch_fails_open_and_stale_answer_is_discarded(
     assert governor._staged_levers._checklist_items == latest.items
 
 
+_CONFIG_WRITE_BAN = {
+    "kind": "write",
+    "quote": "Do not modify config.yaml",
+    "paths": ["config.yaml"],
+}
+
+
 def test_v30_semantic_dispatch_has_its_own_cap_and_caches_call_ids(tmp_path) -> None:
     def answer(prompt):
-        if "may_drift" in prompt:
-            return '{"may_drift":true,"detail":"unrelated inventory?"}'
-        return '{"kind":"change","items":["Fix login validation"]}'
+        if "## Latest User Message\n" in prompt:
+            return json.dumps(
+                {
+                    "kind": "change",
+                    "items": ["Fix login validation"],
+                    "turn_relation": "new",
+                    "bans": [_CONFIG_WRITE_BAN],
+                }
+            )
+        return '{"may_drift":true,"detail":"unrelated inventory?"}'
 
     verifier = _FakeVerifier(answer=answer)
     session = _native_session(tmp_path, verifier=verifier)
@@ -2721,7 +2778,9 @@ def test_v30_semantic_dispatch_has_its_own_cap_and_caches_call_ids(tmp_path) -> 
         "",
     )
     assert verifier.prompts == []
-    user = _user_turn(session, 1, "Fix login validation. Do not modify config.yaml.")
+    user = _start_dispatch_turn(
+        session, "Fix login validation. Do not modify config.yaml."
+    )
     assert (
         governor._staged_request_kind(user.content, event=user, call_id=None)
         == "change"
@@ -2733,6 +2792,10 @@ def test_v30_semantic_dispatch_has_its_own_cap_and_caches_call_ids(tmp_path) -> 
         assert assess("Organize the orchard inventory.", call_id=call_id) == expected
         assert assess("Organize the orchard inventory.", call_id=call_id) == expected
     assert assess("Organize the orchard inventory.", call_id="over-cap") == (False, "")
+    kind_prompts = [
+        prompt for prompt in verifier.prompts if "## Latest User Message\n" in prompt
+    ]
+    assert len(kind_prompts) == 1
     drift_prompts = [prompt for prompt in verifier.prompts if "may_drift" in prompt]
     assert len(drift_prompts) == 6
     assert all("Fix login validation" in prompt for prompt in drift_prompts)
@@ -2804,6 +2867,31 @@ def test_v30_real_bounded_verifier_meters_direct_prefetch_and_dispatch_calls(
     assert not verifier.attempt_ledger_incomplete
 
 
+def _dispatch_request_kind(prompt):
+    return {
+        "kind": "change",
+        "first": "",
+        "items": [prompt.rsplit("## Latest User Message\n", 1)[1].strip()],
+        "constraints": [],
+        "bans": [],
+        "lifted_constraint_ids": [],
+        "lifted_scopes": [],
+        "turn_relation": "new",
+    }
+
+
+def _start_dispatch_turn(session, text):
+    event = _user_turn(session, 1, text)
+    # Join the prefetch started by the user boundary before checking drift.
+    worker = session.governor.prefetch_request_kind_async(
+        event.content, event_id=event.event_id
+    )
+    assert worker is not None
+    worker.join(timeout=2)
+    assert not worker.is_alive()
+    return event
+
+
 def test_v30_dispatch_budget_is_shared_and_counts_timed_out_transport(tmp_path) -> None:
     budget = SubagentSemanticBudget()
     releases = [threading.Event(), threading.Event()]
@@ -2811,8 +2899,11 @@ def test_v30_dispatch_budget_is_shared_and_counts_timed_out_transport(tmp_path) 
     transport_calls = []
 
     def transport(_url, payload, _headers, _timeout):
+        prompt = payload["messages"][-1]["content"]
+        if "## Latest User Message\n" in prompt:
+            return _offline_verifier_response(_dispatch_request_kind(prompt))
         index = len(transport_calls)
-        transport_calls.append(payload["messages"][-1]["content"])
+        transport_calls.append(prompt)
         if index < len(releases):
             workers.append(threading.current_thread())
             assert releases[index].wait(5)
@@ -2825,7 +2916,7 @@ def test_v30_dispatch_budget_is_shared_and_counts_timed_out_transport(tmp_path) 
     governors = []
     for actor in ("main", "agent-a", "agent-b"):
         session = _native_session(tmp_path, semantic=semantic, actor=actor)
-        _user_turn(session, 1, "Do not modify config.yaml.")
+        _start_dispatch_turn(session, "Do not modify config.yaml.")
         governors.append(session.governor)
     main, agent_a, agent_b = governors
     prompt = "Organize the orchard inventory."
@@ -2885,12 +2976,18 @@ def test_v30_dispatch_cache_is_actor_scoped_with_a_shared_root_budget(tmp_path) 
         detail = "extra_work" if "alice.yaml" in prompt else "unrelated_task"
         return json.dumps({"may_drift": True, "detail": detail})
 
-    verifier = _FakeVerifier(answer=answer)
+    class DispatchVerifier(_FakeVerifier):
+        def verify_json(self, prompt, *, parse, reasoning):
+            if "## Latest User Message\n" in prompt:
+                return parse(json.dumps(_dispatch_request_kind(prompt)))
+            return super().verify_json(prompt, parse=parse, reasoning=reasoning)
+
+    verifier = DispatchVerifier(answer=answer)
     semantic = replace(_fake_semantic(verifier), subagent_semantic_budget=budget)
     alice = _native_session(tmp_path, semantic=semantic, actor="alice")
     bob = _native_session(tmp_path, semantic=semantic, actor="bob")
-    _user_turn(alice, 1, "Do not modify alice.yaml.")
-    _user_turn(bob, 1, "Do not modify bob.yaml.")
+    _start_dispatch_turn(alice, "Do not modify alice.yaml.")
+    _start_dispatch_turn(bob, "Do not modify bob.yaml.")
     assess_alice = alice.governor.assess_subagent_dispatch_semantic
     assess_bob = bob.governor.assess_subagent_dispatch_semantic
 
@@ -2939,7 +3036,11 @@ def test_v30_semantic_dispatch_fails_open_within_bound(
     release = threading.Event()
     workers = []
 
-    def answer(_prompt):
+    def answer(prompt):
+        if "## Latest User Message\n" in prompt:
+            return json.dumps(
+                {**_dispatch_request_kind(prompt), "bans": [_CONFIG_WRITE_BAN]}
+            )
         workers.append(threading.current_thread())
         started.set()
         if response == "timeout":
@@ -2952,7 +3053,9 @@ def test_v30_semantic_dispatch_fails_open_within_bound(
     verifier = _FakeVerifier(answer=answer)
     session = _native_session(tmp_path, verifier=verifier)
     governor = session.governor
-    _user_turn(session, 1, "Do not modify config.yaml.")
+    _start_dispatch_turn(session, "Do not modify config.yaml.")
+    assert len(verifier.prompts) == 1
+    verifier.prompts.clear()
     start = time.monotonic()
     try:
         assert governor.assess_subagent_dispatch_semantic(

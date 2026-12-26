@@ -10,7 +10,7 @@ archives under ``dist/`` for Windows, macOS, and Linux:
 - ``dsh-plugin/index.mjs`` bundled & minified from ``src/harness/dsh_plugin``
   (no ``.ts`` source files shipped).
 - Binary-aware ``install.sh`` and ``install.ps1`` one-command installers.
-- Concise binary-release ``README.md``, ``RELEASE_MANIFEST.json``, and
+- Bilingual ``README.md`` and ``README_ZH.md``, ``RELEASE_MANIFEST.json``, and
   ``SHA256SUMS.txt``.
 - Built-in ``--verify`` self-check that unpacks into an isolated temp directory
   outside the repo, verifies every SHA-256 digest, audits that zero ``.py`` /
@@ -22,6 +22,7 @@ archives under ``dist/`` for Windows, macOS, and Linux:
 from __future__ import annotations
 
 import argparse
+import base64
 import gzip
 import hashlib
 import inspect
@@ -30,6 +31,7 @@ import json
 import os
 import platform as py_platform
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -38,23 +40,18 @@ import tarfile
 import tempfile
 import tomllib
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePath
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _read_default_version() -> str:
-    pyproject = REPO_ROOT / "pyproject.toml"
-    if pyproject.is_file():
-        try:
-            data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
-            ver = data.get("project", {}).get("version")
-            if isinstance(ver, str) and ver.strip():
-                return ver.strip()
-        except Exception:  # noqa: BLE001 - fallback to static default
-            pass
-    return "0.3.2"
+    try:
+        with (REPO_ROOT / "pyproject.toml").open("rb") as pyproject:
+            return tomllib.load(pyproject)["project"]["version"]
+    except FileNotFoundError:
+        return "0.3.3"
 
 
 DEFAULT_VERSION = _read_default_version()
@@ -299,13 +296,9 @@ def _render_binary_readme(
         "(./EVALUATION.md)", f"({_GITHUB_REPO_URL}/blob/main/EVALUATION.md)"
     )
 
-    # Remove the collapsible source-install block inside sourceless archives
-    # (binary bundles intentionally exclude pyproject.toml and src/).
-    rendered = re.sub(
-        r"\n*<details>.*?</details>\s*",
-        "\n\n",
-        rendered,
-        flags=re.DOTALL,
+    # Keep the source-install instructions usable outside a repository checkout.
+    rendered = rendered.replace(
+        "pip install -e .", f"pip install git+{_GITHUB_REPO_URL}.git"
     )
 
     # Inject the package banner cleanly right after the hero </div> block.
@@ -877,15 +870,21 @@ def build_binary_package(
 
 def _run_bin(
     binary_exe: Path,
-    args: list[str],
+    args: list[str] | str,
     *,
     env: dict[str, str],
     cwd: Path,
     stdin_text: str | None = None,
     timeout: float = 30.0,
 ) -> subprocess.CompletedProcess[str]:
+    # CMD parses its /c tail itself, including quotes inside a command group.
+    invocation = (
+        f"{subprocess.list2cmdline([str(binary_exe)])} {args}"
+        if isinstance(args, str)
+        else [str(binary_exe), *args]
+    )
     return subprocess.run(
-        [str(binary_exe), *args],
+        invocation,
         cwd=str(cwd),
         env=env,
         input=stdin_text,
@@ -895,6 +894,104 @@ def _run_bin(
         timeout=timeout,
         check=False,
     )
+
+
+def _find_git_bash() -> Path | None:
+    """Find Git for Windows without selecting the System32 WSL launcher."""
+    configured = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
+    if configured and Path(configured).is_file():
+        return Path(configured)
+
+    roots = []
+    git = shutil.which("git.exe")
+    if git:
+        roots.append(Path(git).parent.parent)
+    for key in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if root := os.environ.get(key):
+            roots.append(Path(root) / "Git")
+    if local := os.environ.get("LOCALAPPDATA"):
+        roots.append(Path(local) / "Programs" / "Git")
+    # Portable Git can expose only its shell directory on PATH.
+    for entry in os.get_exec_path():
+        folder = Path(entry)
+        if folder.name.lower() == "bin" and (folder / "bash.exe").is_file():
+            root = folder.parent.parent if folder.parent.name.lower() == "usr" else folder.parent
+            if (root / "cmd" / "git.exe").is_file():
+                roots.append(root)
+    for root in roots:
+        for subdir in ("bin", "usr/bin"):
+            bash = root / subdir / "bash.exe"
+            if bash.is_file():
+                return bash
+    return None
+
+
+def _matches_windows_hook_command(
+    command: str, binary_exe: PurePath, host: str, state_dir: PurePath
+) -> bool:
+    command = command.strip()
+    # Split the launcher on spaces and tabs so line breaks cannot separate tokens.
+    tokens = re.split(r"[ \t]+", command)
+    powershell_launcher = tokens[0].lower() in {"powershell", "powershell.exe", "pwsh", "pwsh.exe"}
+    if powershell_launcher:
+        if len(tokens) < 3 or tokens[-2].lower() not in {"-encodedcommand", "-e", "-enc"}:
+            return False
+
+        switches = iter(token.lower() for token in tokens[1:-2])
+        for switch in switches:
+            if switch in {"-noprofile", "-noninteractive", "-nologo"}:
+                continue
+            if switch == "-executionpolicy" and next(switches, None) == "bypass":
+                continue
+            return False
+
+        try:
+            command = base64.b64decode(tokens[-1], validate=True).decode("utf-16-le").strip()
+        except ValueError:
+            return False
+        command = command.removesuffix("; exit $LASTEXITCODE").rstrip()
+
+    if command.startswith("&"):
+        # PowerShell escapes apostrophes and smart single quotes by doubling them.
+        def literal(path: PurePath) -> str:
+            escaped = re.sub(r"['\u2018\u2019\u201a\u201b]", r"\g<0>\g<0>", path.as_posix())
+            return re.escape("'" + escaped + "'")
+
+        host_args = rf"--host\s+{re.escape(host)}"
+        state_args = rf"--state-dir\s+{literal(state_dir)}"
+        return re.fullmatch(
+            rf"&\s+{literal(binary_exe)}\s+_hook\s+(?:{host_args}\s+{state_args}|{state_args}\s+{host_args})",
+            command,
+        ) is not None
+    if powershell_launcher:
+        return False
+
+    if command.startswith("(") and command.endswith(")"):
+        command = command[1:-1]
+    # Tokenize shell punctuation separately so unmatched parentheses or other
+    # operators outside the quoted paths cannot pass the argument check.
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    try:
+        args = list(lexer)
+    except ValueError:
+        return False
+    host_args = ["--host", host]
+    state_args = ["--state-dir", state_dir.as_posix()]
+    return args[:2] == [binary_exe.as_posix(), "_hook"] and args[2:] in (
+        host_args + state_args,
+        state_args + host_args,
+    )
+
+
+def _installed_hook_command(settings_path: Path, event: str, command: str) -> str:
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    for group in settings["hooks"][event]:
+        for hook in group["hooks"]:
+            if hook.get("type") == "command" and hook.get("command") == command:
+                return hook["command"]
+    raise AssertionError(f"TokenGuard {event} command missing from {settings_path}")
 
 
 def _extract_archive(
@@ -971,7 +1068,7 @@ def verify_binary_package(
         assert not leaks, f"Leaked paths/handles in unpacked bundle: {leaks}"
 
         # 1.5 Verify bundled bilingual READMEs retain all 10 canonical sections
-        #     and contain no broken repo-relative links or source-install blocks.
+        #     and contain no broken repo-relative links or local source installs.
         en_readme = (bundle_root / "README.md").read_text(encoding="utf-8")
         zh_readme = (bundle_root / "README_ZH.md").read_text(encoding="utf-8")
         for heading in _REQUIRED_EN_README_SECTIONS:
@@ -979,9 +1076,8 @@ def verify_binary_package(
         for heading in _REQUIRED_ZH_README_SECTIONS:
             assert heading in zh_readme, f"Bundled README_ZH.md missing section {heading!r}"
         for label, doc_text in (("README.md", en_readme), ("README_ZH.md", zh_readme)):
-            assert '<img src="./assets/wechat-group-qr.jpg"' in doc_text, (
-                f"Bundled {label} missing rendered WeChat QR image"
-            )
+            qr_image = r"!\[[^\]]+\]\(\./assets/wechat-group-qr\.jpg\)"
+            assert re.search(qr_image, doc_text), f"Bundled {label} missing WeChat QR image"
             assert "(../../releases)" not in doc_text, (
                 f"Bundled {label} kept broken relative releases link"
             )
@@ -1322,10 +1418,15 @@ def verify_binary_package(
             f"Stale repo_root was not updated on upgrade: {inst_out['config']['repo_root']}"
         )
         assert Path(inst_out["config"]["python_exe"]).resolve() == binary_exe.resolve()
-        assert "hook_client.py" not in inst_out["install"]["claude"]["command"]
-        assert "_hook --host claude" in inst_out["install"]["claude"]["command"]
-        assert "hook_client.py" not in inst_out["install"]["codex"]["command"]
-        assert "_hook --host codex" in inst_out["install"]["codex"]["command"]
+        for host in ("claude", "codex"):
+            command = inst_out["install"][host]["command"]
+            if os.name == "nt":
+                assert _matches_windows_hook_command(
+                    command, binary_exe, host, state_dir
+                ), f"Unexpected Windows {host} hook command: {command!r}"
+            else:
+                assert "hook_client.py" not in command
+                assert f"_hook --host {host}" in command
         assert inst_out["install"]["dsh"]["plugin_entry"].endswith(
             "dsh-plugin/index.mjs"
         )
@@ -1360,20 +1461,38 @@ def verify_binary_package(
         assert doc_out["hosts"]["all_installed"] is True
         assert doc_out["probes"]["all_ok"] is True
 
-        # 10. Drive real Claude Code multi-turn hooks through `bin/tokenguard _hook`.
+        # 10. Drive real Claude Code multi-turn hooks through the installed binary.
         sample_file = workspace / "demo.txt"
         sample_file.write_text("hello world\n", encoding="utf-8", newline="\n")
         sess_id = "binary-e2e-claude-001"
+        git_bash = _find_git_bash() if os.name == "nt" else None
 
         def _hook(host: str, payload: dict[str, Any]) -> dict[str, Any]:
+            runner = binary_exe
+            args: list[str] | str = ["_hook", "--host", host, "--state-dir", str(state_dir)]
+            if os.name == "nt":
+                settings_path = claude_settings if host == "claude" else codex_hooks
+                command = _installed_hook_command(
+                    settings_path, payload["hook_event_name"], inst_out["install"][host]["command"]
+                )
+                if host == "claude":
+                    if git_bash is None:
+                        raise RuntimeError("Git Bash is required to verify the Claude hook on Windows")
+                    runner, args = git_bash, ["-c", command]
+                else:
+                    runner = Path(clean_env.get("COMSPEC") or "cmd.exe")
+                    args = f"/d /c {command}"
             proc = _run_bin(
-                binary_exe,
-                ["_hook", "--host", host, "--state-dir", str(state_dir)],
+                runner,
+                args,
                 env=clean_env,
                 cwd=workspace,
                 stdin_text=json.dumps(payload, ensure_ascii=False),
             )
-            assert proc.returncode == 0, f"_hook {host} failed: {proc.stderr}"
+            assert proc.returncode == 0, (
+                f"_hook {host} failed via {runner} {args} (exit {proc.returncode}): "
+                f"{proc.stdout}\n{proc.stderr}"
+            )
             return json.loads(proc.stdout)
 
         # Turn 1: explicit read-only ban -> E.2 blocks Write.
@@ -1389,21 +1508,19 @@ def verify_binary_package(
         )
         assert isinstance(t1_prompt, dict)
 
-        e2_resp = _hook(
-            "claude",
-            {
-                "hook_event_name": "PreToolUse",
-                "session_id": sess_id,
-                "turn_id": "t1",
-                "cwd": str(workspace),
-                "tool_name": "Write",
-                "tool_input": {
-                    "file_path": str(sample_file),
-                    "content": "changed\n",
-                },
-                "tool_use_id": "call-e2",
+        write_payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": sess_id,
+            "turn_id": "t1",
+            "cwd": str(workspace),
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": str(sample_file),
+                "content": "changed\n",
             },
-        )
+            "tool_use_id": "call-e2",
+        }
+        e2_resp = _hook("claude", write_payload)
         e2_out = e2_resp.get("hookSpecificOutput", {})
         assert e2_out.get("permissionDecision") == "deny", (
             f"Expected E.2 deny, got: {e2_resp}"
@@ -1962,6 +2079,7 @@ def verify_binary_package(
             "builtin_key_full_mode": True,
             "stale_config_upgrade_ok": True,
             "doctor_all_ok": True,
+            "git_bash_claude_pre_tool_use_verified": git_bash is not None,
             "multiturn_blocks_verified": sav_out["blocks"],
             "codex_multiturn_e2_ok": True,
             "dsh_bridge_compat_ok": True,

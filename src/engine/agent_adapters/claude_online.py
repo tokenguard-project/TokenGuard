@@ -104,6 +104,25 @@ _TEAM_LIFECYCLE_EVENTS = frozenset(
 _NON_BLOCKING_HOOK_EVENTS = frozenset(
     {"Stop", "SubagentStart", "SubagentStop", "TeammateIdle", "TaskCompleted"}
 )
+_NON_HOOK_SPECIFIC_EVENTS = frozenset(
+    {
+        "Stop",
+        "SubagentStop",
+        "SessionEnd",
+        "PreCompact",
+        "PostCompact",
+        "ContextCompacted",
+        "CompactCompleted",
+        "TeammateIdle",
+        "TaskCompleted",
+    }
+)
+_BLOCK_WORDING_PREFIXES = (
+    "policy block (not tool error):",
+    "policy block:",
+    "blocked:",
+    "denied:",
+)
 _DISPATCH_TOOL_NAMES = frozenset({"agent", "task"})
 _TEAM_TOOL_NAMES = frozenset({"teamcreate", "agent", "task", "sendmessage"})
 _FOLD_ALLOWED_TOOLS = frozenset(
@@ -842,6 +861,8 @@ def render_claude_hook_output(
     always takes precedence over ``forbid_deny``.
     """
 
+    if hook_event_name in _NON_HOOK_SPECIFIC_EVENTS:
+        return {}
     is_isolation_deny = _is_workspace_isolation_decision(decision)
     no_block = (
         (forbid_deny and not is_isolation_deny)
@@ -862,6 +883,13 @@ def render_claude_hook_output(
                 }
             }
         if reason is None:
+            return {}
+        # Never emit block/error wording into additionalContext when the hook
+        # did NOT actually block execution.
+        low_reason = reason.strip().casefold()
+        if low_reason == "the online governor denied this call." or any(
+            low_reason.startswith(prefix) for prefix in _BLOCK_WORDING_PREFIXES
+        ):
             return {}
         return {
             "hookSpecificOutput": {
@@ -1667,12 +1695,9 @@ class ClaudeOnlineHookBridge:
         ev: ClaudeHookEvent,
         seq: int,
     ) -> dict[str, Any]:
-        if (
-            ev.hook_event_name == "SubagentStop"
-            and ev.agent_id is not None
-            and ev.agent_id != runtime.binding.scope[3]
-        ):
-            child = runtime.child_scopes.setdefault(ev.agent_id, {})
+        if ev.hook_event_name == "SubagentStop":
+            child_key = ev.agent_id or runtime.binding.scope[3]
+            child = runtime.child_scopes.setdefault(child_key, {})
             child.update(
                 {
                     "status": "stopped",
@@ -1684,6 +1709,35 @@ class ClaudeOnlineHookBridge:
                     ),
                 }
             )
+            if ev.agent_id is None or ev.agent_id == runtime.binding.scope[3]:
+                turn = self._turn(runtime, ev)
+                if not ev.stop_hook_active and ev.last_assistant_message is not None:
+                    message_id = ev.message_id or (
+                        f"{turn}:{_sha(ev.last_assistant_message)[:16]}"
+                    )
+                    reply = ReplayEvent(
+                        event_id=f"claude:{ev.session_id}:{seq}:reply:{message_id}",
+                        trace_id=ev.session_id,
+                        order_key=(seq * 2,),
+                        kind="message",
+                        role="assistant",
+                        origin="agent",
+                        content=ev.last_assistant_message,
+                        visible_text=ev.last_assistant_message,
+                        cwd=ev.cwd,
+                        source_ref={"message_id": message_id},
+                    )
+                    runtime.session.boundary(turn=turn, kind="reply", event=reply)
+                    runtime.last_reply = {
+                        "message_id": message_id,
+                        "observed": True,
+                        "delivered": False,
+                    }
+                if not ev.stop_hook_active and not ev.background_open:
+                    runtime.session.boundary(turn=turn, kind="turn_end")
+                    runtime.last_turn_end = True
+                    if runtime.last_reply is not None:
+                        runtime.last_reply["delivered"] = True
             return {}
         turn = self._turn(runtime, ev)
         outputs: list[dict[str, Any]] = []

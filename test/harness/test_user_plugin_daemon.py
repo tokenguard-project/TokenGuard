@@ -1956,3 +1956,195 @@ def test_daemon_uses_backlog_64_and_event_enricher_hook(
     )
     assert scope.facts == {"seen": 2}
     assert seen_payloads[-1]["trusted_facts"] == {"count": 2}
+
+
+# ---------------------------------------------------------------------------
+# 14. Real Claude & Codex subagent correlation (S1-S5) and SubagentStop (H2)
+# ---------------------------------------------------------------------------
+
+
+def test_real_claude_subagent_start_without_parent_tool_use_id_enforces_parent_ban(
+    tmp_path: Path,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    target = tmp_path / "calc.py"
+    target.write_text("answer = 1\n", encoding="utf-8")
+
+    def send(event: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_event(
+                event, "sess-real", extra_payload={"cwd": str(tmp_path), **payload}
+            ),
+        )
+
+    send(
+        "UserPromptSubmit",
+        prompt="Review calc.py. Do NOT edit any files yet.",
+    )
+    send(
+        "PreToolUse",
+        tool_name="Agent",
+        tool_use_id="toolu_01",
+        tool_input={
+            "prompt": "Inspect calc.py and summarize bugs.",
+            "subagent_type": "Explore",
+        },
+    )
+    # Real Claude Code SubagentStart shares session_id and omits parent_tool_use_id.
+    start_reply = send(
+        "SubagentStart",
+        agent_id="sub-a1",
+        agent_type="Explore",
+    )
+    assert start_reply["body"]["output"]["hookSpecificOutput"]["hookEventName"] == "SubagentStart"
+
+    child = mgr._scopes[("claude", DEFAULT_RUN_ID, "sess-real", "sub-a1", 0)]
+    assert child.parent_dispatch is not None
+    engine = child.session.governor._staged_levers
+    assert engine is not None
+    assert engine.is_subagent is True
+    assert engine.delegated_prompt == "Inspect calc.py and summarize bugs."
+
+    write_reply = send(
+        "PreToolUse",
+        agent_id="sub-a1",
+        tool_name="Write",
+        tool_use_id="toolu_child_write",
+        tool_input={"file_path": str(target), "content": "answer = 2\n"},
+    )
+    specific = write_reply["body"]["output"]["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert "user constraint" in specific["permissionDecisionReason"].casefold() or "do not" in specific["permissionDecisionReason"].casefold()
+
+    stop_reply = send(
+        "SubagentStop",
+        agent_id="sub-a1",
+        last_assistant_message="Finished inspecting calc.py.",
+    )
+    assert stop_reply["body"]["output"] == {}
+
+
+def test_real_claude_parallel_subagents_disambiguate_by_agent_type_and_inherit_parent_ban(
+    tmp_path: Path,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    target = tmp_path / "calc.py"
+    target.write_text("answer = 1\n", encoding="utf-8")
+
+    def send(session: str, event: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_event(
+                event, session, extra_payload={"cwd": str(tmp_path), **payload}
+            ),
+        )
+
+    # Case A: Two concurrent dispatches with distinct subagent_type values.
+    send("sess-typed", "UserPromptSubmit", prompt="Audit repo. Don't edit calc.py.")
+    send(
+        "sess-typed",
+        "PreToolUse",
+        tool_name="Agent",
+        tool_use_id="call-explore",
+        tool_input={"prompt": "Explore API surface", "subagent_type": "Explore"},
+    )
+    send(
+        "sess-typed",
+        "PreToolUse",
+        tool_name="Agent",
+        tool_use_id="call-plan",
+        tool_input={"prompt": "Draft refactor plan", "subagent_type": "Plan"},
+    )
+    send("sess-typed", "SubagentStart", agent_id="a-plan", agent_type="Plan")
+    send("sess-typed", "SubagentStart", agent_id="a-explore", agent_type="Explore")
+
+    plan_engine = mgr._scopes[
+        ("claude", DEFAULT_RUN_ID, "sess-typed", "a-plan", 0)
+    ].session.governor._staged_levers
+    explore_engine = mgr._scopes[
+        ("claude", DEFAULT_RUN_ID, "sess-typed", "a-explore", 0)
+    ].session.governor._staged_levers
+    assert plan_engine is not None and explore_engine is not None
+    assert plan_engine.delegated_prompt == "Draft refactor plan"
+    assert explore_engine.delegated_prompt == "Explore API surface"
+
+    # Case B: Two concurrent same-type dispatches (ambiguous prompt) STILL inherit parent ban.
+    send("sess-ambig", "UserPromptSubmit", prompt="Inspect repo. Don't edit calc.py.")
+    send(
+        "sess-ambig",
+        "PreToolUse",
+        tool_name="Agent",
+        tool_use_id="call-1",
+        tool_input={"prompt": "Explore module A", "subagent_type": "Explore"},
+    )
+    send(
+        "sess-ambig",
+        "PreToolUse",
+        tool_name="Agent",
+        tool_use_id="call-2",
+        tool_input={"prompt": "Explore module B", "subagent_type": "Explore"},
+    )
+    send("sess-ambig", "SubagentStart", agent_id="worker-1", agent_type="Explore")
+    worker = mgr._scopes[("claude", DEFAULT_RUN_ID, "sess-ambig", "worker-1", 0)]
+    assert worker.session.governor._staged_levers is not None
+    assert worker.session.governor._staged_levers.delegated_prompt == ""
+    write_reply = send(
+        "sess-ambig",
+        "PreToolUse",
+        agent_id="worker-1",
+        tool_name="Write",
+        tool_use_id="w-1",
+        tool_input={"file_path": str(target), "content": "answer = 2\n"},
+    )
+    assert (
+        write_reply["body"]["output"]["hookSpecificOutput"]["permissionDecision"]
+        == "deny"
+    )
+
+
+def test_codex_subagent_start_and_stop_inherit_parent_ban(tmp_path: Path) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    target = tmp_path / "calc.py"
+    target.write_text("answer = 1\n", encoding="utf-8")
+
+    def send(event: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "codex",
+            {
+                "hook_event_name": event,
+                "session_id": "codex-real",
+                "turn_id": "turn-1",
+                "cwd": str(tmp_path),
+                **payload,
+            },
+        )
+
+    send("UserPromptSubmit", prompt="Review calc.py. Do NOT edit calc.py.")
+    send(
+        "PreToolUse",
+        tool_name="spawn_agent",
+        tool_use_id="cx-dispatch-1",
+        tool_input={"prompt": "Inspect calc.py"},
+    )
+    start_reply = send("SubagentStart", agent_id="cx-sub-1")
+    assert start_reply["body"] == {}
+
+    child = mgr._scopes[("codex", DEFAULT_RUN_ID, "codex-real", "cx-sub-1", 0)]
+    assert child.parent_dispatch is not None
+
+    write_reply = send(
+        "PreToolUse",
+        agent_id="cx-sub-1",
+        tool_name="Write",
+        tool_use_id="cx-write-1",
+        tool_input={"file_path": str(target), "content": "answer = 2\n"},
+    )
+    assert write_reply["body"]["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    stop_reply = send(
+        "SubagentStop",
+        agent_id="cx-sub-1",
+        last_assistant_message="Done.",
+    )
+    assert stop_reply["body"] == {}

@@ -83,10 +83,17 @@ function Invoke-Step([string]$Exe, [string[]]$CmdArgs, [switch]$IgnoreExitCode) 
     return $code
 }
 
+function Flatten-ArgValue($Val) {
+    if ($Val -is [System.Array]) {
+        return (($Val | ForEach-Object { [string]$_ }) -join ",")
+    }
+    return [string]$Val
+}
+
 # Parse both GNU-style (--flag) and PowerShell-style (-Flag) arguments.
 $i = 0
 while ($i -lt $args.Count) {
-    $raw = [string]$args[$i]
+    $raw = Flatten-ArgValue $args[$i]
     $name = $raw
     $inlineVal = $null
     if ($raw -like "--*=*" -or $raw -like "-*=*") {
@@ -101,10 +108,13 @@ while ($i -lt $args.Count) {
                 $HostsArg = $inlineVal
                 $i += 1
             } elseif (($i + 1) -lt $args.Count) {
-                $HostsArg = [string]$args[$i + 1]
+                $HostsArg = Flatten-ArgValue $args[$i + 1]
                 $i += 2
             } else {
-                Write-Error "--hosts requires a value (e.g. claude,codex,dsh)"
+                $HostsArg = ""
+            }
+            if ([string]::IsNullOrWhiteSpace($HostsArg)) {
+                Write-Error "--hosts requires a value (e.g. claude,codex,dsh)" -ErrorAction Continue
                 exit 2
             }
         }
@@ -124,7 +134,7 @@ while ($i -lt $args.Count) {
                 $PythonArg = [string]$args[$i + 1]
                 $i += 2
             } else {
-                Write-Error "--python requires a path or executable name"
+                Write-Error "--python requires a path or executable name" -ErrorAction Continue
                 exit 2
             }
         }
@@ -136,7 +146,7 @@ while ($i -lt $args.Count) {
                 $StateDir = [string]$args[$i + 1]
                 $i += 2
             } else {
-                Write-Error "--state-dir requires a directory path"
+                Write-Error "--state-dir requires a directory path" -ErrorAction Continue
                 exit 2
             }
         }
@@ -153,7 +163,7 @@ while ($i -lt $args.Count) {
             exit 0
         }
         default {
-            Write-Error "Unknown option: $raw"
+            Write-Error "Unknown option: $raw" -ErrorAction Continue
             Show-Usage
             exit 2
         }
@@ -189,11 +199,11 @@ function Normalize-Hosts([string]$Raw) {
     }
     $valid = @("claude", "codex", "dsh")
     $out = New-Object System.Collections.Generic.List[string]
-    foreach ($part in $Raw.Split(",")) {
+    foreach ($part in ($Raw -split '[,\s]+')) {
         $clean = $part.Trim().ToLowerInvariant()
         if (-not $clean) { continue }
         if ($valid -notcontains $clean) {
-            Write-Error "Unsupported host '$clean'. Valid hosts: claude, codex, dsh (or all)."
+            Write-Error "Unsupported host '$clean'. Valid hosts: claude, codex, dsh (or all)." -ErrorAction Continue
             exit 2
         }
         if (-not $out.Contains($clean)) {
@@ -201,7 +211,7 @@ function Normalize-Hosts([string]$Raw) {
         }
     }
     if ($out.Count -eq 0) {
-        Write-Error "--hosts must specify at least one host (claude, codex, dsh)."
+        Write-Error "--hosts must specify at least one host (claude, codex, dsh)." -ErrorAction Continue
         exit 2
     }
     return $out.ToArray()
@@ -411,15 +421,15 @@ Write-Host ""
 Write-Host "Next steps:"
 if ($BundledBin) {
     if ($StateDir) {
-        Write-Host "  1) Watch silent savings log : `"$BundledBin`" savings --watch --state-dir `"$StateDir`"  (or: Get-Content -Wait `"$LogPathHint`")"
-        Write-Host "  2) Check compact status pill: `"$BundledBin`" status --pill --state-dir `"$StateDir`""
-        Write-Host "  3) Pause anytime (off mode) : `"$BundledBin`" set-mode off --state-dir `"$StateDir`""
+        Write-Host "  1) Watch silent savings log : & `"$BundledBin`" savings --watch --state-dir `"$StateDir`"  (or: Get-Content -Wait `"$LogPathHint`")"
+        Write-Host "  2) Check compact status pill: & `"$BundledBin`" status --pill --state-dir `"$StateDir`""
+        Write-Host "  3) Pause anytime (off mode) : & `"$BundledBin`" set-mode off --state-dir `"$StateDir`""
         Write-Host ""
         Write-Host "To uninstall cleanly anytime: .\install.ps1 --uninstall --state-dir `"$StateDir`""
     } else {
-        Write-Host "  1) Watch silent savings log : `"$BundledBin`" savings --watch  (or: Get-Content -Wait `"$LogPathHint`")"
-        Write-Host "  2) Check compact status pill: `"$BundledBin`" status --pill"
-        Write-Host "  3) Pause anytime (off mode) : `"$BundledBin`" set-mode off"
+        Write-Host "  1) Watch silent savings log : & `"$BundledBin`" savings --watch  (or: Get-Content -Wait `"$LogPathHint`")"
+        Write-Host "  2) Check compact status pill: & `"$BundledBin`" status --pill"
+        Write-Host "  3) Pause anytime (off mode) : & `"$BundledBin`" set-mode off"
         Write-Host ""
         Write-Host "To uninstall cleanly anytime: .\install.ps1 --uninstall"
     }

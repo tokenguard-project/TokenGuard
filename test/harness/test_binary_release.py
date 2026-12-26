@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 import types
 from pathlib import Path
 from typing import Any
@@ -120,23 +123,441 @@ def test_hook_commands_for_frozen_binary_posix_and_windows(
     assert "_hook --host codex --state-dir" in codex_cmd
     assert f'"{exe.as_posix()}"' in codex_cmd
 
-    # Windows cmd vs PowerShell / pwsh formatting (including special chars).
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_windows_frozen_hook_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str
+) -> None:
+    bundle = tmp_path / "my bundle"
+    exe = _make_fake_binary_bundle(bundle, exe_name="tokenguard.exe")
+    state_dir = tmp_path / "my state"
     monkeypatch.setattr(installer, "_is_windows", lambda: True)
-    win_cmd = installer.build_codex_hook_command(
-        exe, installer.hook_client_path_for(bundle), state_dir, shell="cmd"
+    build = (
+        installer.build_claude_hook_command
+        if host == "claude"
+        else installer.build_codex_hook_command
     )
-    win_ps = installer.build_codex_hook_command(
-        exe, installer.hook_client_path_for(bundle), state_dir, shell="powershell"
+    exe_posix, state_posix = exe.as_posix(), state_dir.as_posix()
+    expected = f"'{exe_posix}' _hook --host {host} --state-dir '{state_posix}'"
+    client = installer.hook_client_path_for(bundle)
+    cmd = build(exe, client, state_dir)
+    if host == "claude":
+        assert cmd == expected
+    else:
+        assert cmd == f'("{exe_posix}" _hook --state-dir "{state_posix}" --host codex)'
+    assert installer._is_tokenguard_hook_command_for_host(cmd, host)
+    for shell in ("powershell", "pwsh"):
+        cmd = build(exe, client, state_dir, shell=shell)
+        assert cmd == "& " + expected
+        assert installer._is_tokenguard_hook_command_for_host(cmd, host)
+
+
+def _git_bash() -> str:
+    candidates = [
+        Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+        Path(r"C:\Program Files\Git\bin\bash.exe"),
+    ]
+    git = shutil.which("git")
+    if git:
+        git_root = Path(git).resolve().parent.parent
+        candidates.extend([git_root / "usr/bin/bash.exe", git_root / "bin/bash.exe"])
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    pytest.skip("Git for Windows Bash unavailable")
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows hook shell handling")
+@pytest.mark.parametrize("frozen", [False, True], ids=["source", "frozen"])
+@pytest.mark.parametrize(
+    ("host", "shell", "special"),
+    [
+        ("claude", "bash", True),
+        ("claude", "powershell", True),
+        ("codex", "bash", False),
+        ("codex", "cmd /d /c", False),
+        ("codex", "cmd /d /s /c", False),
+        ("codex", "codex cmd", False),
+        ("codex", "bash", True),
+        ("codex", "cmd /d /s /c", True),
+    ],
+)
+def test_windows_hook_executes_with_literal_paths(
+    tmp_path: Path, host: str, shell: str, special: bool, frozen: bool,
+) -> None:
+    folder = "bundle & \u96ea"
+    if special:
+        folder += " O'Brien d\u2019Arc $TG_PROBE %TG_PROBE% !TG_PROBE! `whoami` $(whoami)"
+    root = tmp_path / folder
+    client = installer.hook_client_path_for(root)
+    if frozen:
+        exe = _make_fake_binary_bundle(root, exe_name="tokenguard.exe")
+        script = tmp_path / "_hook"
+    else:
+        exe = root / "python.exe"
+        script = client
+        script.parent.mkdir(parents=True)
+    shutil.copyfile(sys.executable, exe)
+    state_dir = root / "my state"
+    script.write_text(
+        "import json, sys\nprint(json.dumps([sys.stdin.read(), sys.argv[1:]]))\n",
+        encoding="utf-8",
     )
-    win_pwsh = installer.build_codex_hook_command(
-        exe, installer.hook_client_path_for(bundle), state_dir, shell="pwsh"
+    cmd = installer._format_hook_command(
+        exe, client, state_dir, host=host, shell=shell
     )
-    assert "_hook --host codex --state-dir" in win_cmd
-    assert "hook_client.py" not in win_cmd
-    assert win_ps.startswith("& ")
-    assert "_hook --host codex --state-dir" in win_ps
-    assert win_pwsh == win_ps
-    assert "'" in win_pwsh  # PowerShell single-quotes paths with spaces
+    env = {
+        **os.environ,
+        "TG_PROBE": "expanded",
+        "PYTHONHOME": sys.base_prefix,
+        "PATH": sys.base_prefix + os.pathsep + os.environ["PATH"],
+    }
+    if shell == "bash":
+        argv = [_git_bash(), "-c", cmd]
+    elif shell == "powershell":
+        argv = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", cmd]
+    elif shell == "codex cmd":
+        argv = f'cmd.exe /d /s /c "{cmd}"'
+    else:
+        argv = f"{shell.replace('cmd ', 'cmd.exe ', 1)} {cmd}"
+    proc = subprocess.run(
+        argv, cwd=tmp_path, env=env, input="hook payload\n",
+        capture_output=True, text=True, errors="replace", timeout=15,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert installer._is_tokenguard_hook_command_for_host(cmd, host)
+    payload, args = json.loads(proc.stdout)
+    assert payload == "hook payload\n"
+    assert dict(zip(args[::2], args[1::2], strict=True)) == {
+        "--host": host, "--state-dir": state_dir.as_posix(),
+    }
+
+
+@pytest.mark.parametrize("with_manifest", [False, True])
+def test_claude_source_to_binary_upgrade_preserves_user_hooks(
+    tmp_path: Path, with_manifest: bool
+) -> None:
+    settings = tmp_path / "settings.json"
+    state = tmp_path / "my state"
+    source = config.PluginConfig(
+        state_dir=str(state),
+        repo_root=str(tmp_path / "old source"),
+        python_exe=str(tmp_path / "python.exe"),
+    )
+    user_wrapper = {
+        "matcher": "Bash",
+        "hooks": [
+            {"type": "command", "command": "echo keep-me", "timeout": 12},
+            {"type": "command", "command": "tokenguard _hook --host codex"},
+            {"type": "command", "command": "echo hook_client.py --host claude"},
+            {"type": "command", "command": "tokenguard-cli status --host claude"},
+            {"type": "command", "command": "python my_hook_client.py --host claude"},
+            {"type": "command", "command": "python D:/Team/hook_client.py --host claude"},
+            {"type": "command", "command": "hook_client.py --host claude"},
+            {
+                "type": "command",
+                "command": 'python D:/Team/hook_client.py --host claude --state-dir "D:/my state"',
+            },
+        ],
+    }
+    original = {"hooks": {"PreToolUse": [user_wrapper]}, "theme": "dark"}
+    settings.write_text(json.dumps(original), encoding="utf-8")
+    result = installer.install_hosts(source, hosts=["claude"], claude_settings_path=settings)
+    old_cmd = result["claude"]["command"]
+    assert "-S -I -X utf8" in old_cmd and "hook_client.py" in old_cmd
+    if not with_manifest:
+        config.manifest_path(state).unlink()
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    # A user can group the old hook with their own handler under a custom matcher.
+    mixed = data["hooks"]["PreToolUse"][0]["hooks"]
+    mixed.append({"type": "command", "command": old_cmd})
+    mixed.append(
+        {
+            "type": "command",
+            "command": r"E:\old\tokenguard-cli.exe _hook --host claude --state-dir C:\state",
+        }
+    )
+    mixed.append(
+        {"type": "command", "command": '& "C:/old bundle/tokenguard.exe" _hook --host claude'}
+    )
+    mixed.append({"type": "command", "command": "tokenguard _hook --host claude"})
+    for legacy_client in (
+        "D:/old/src/harness/user_plugin/hook_client.py",
+        r"D:\old\src\harness\user_plugin\hook_client.py",
+    ):
+        mixed.append({
+            "type": "command",
+            "command": f"pythonw.exe {legacy_client} --host claude",
+        })
+    for launcher in ("pythonw.exe", "python3.11", "python3.13", "py.exe -3.13"):
+        mixed.append({
+            "type": "command",
+            "command": (
+                fr'{launcher} "E:\old source\src\harness\user_plugin\hook_client.py" '
+                r'--host claude --state-dir "E:\my state"'
+            ),
+        })
+    settings.write_text(json.dumps(data), encoding="utf-8")
+
+    bundle = tmp_path / "new bundle"
+    exe = _make_fake_binary_bundle(bundle, exe_name="tokenguard.exe")
+    binary = config.PluginConfig(state_dir=str(state), repo_root=str(bundle), python_exe=str(exe))
+    options = {"hosts": ["claude"], "claude_settings_path": settings}
+    result = installer.install_hosts(binary, **options)
+    cmd = result["claude"]["command"]
+    assert "_hook --host claude" in cmd
+    hooks = json.loads(settings.read_text(encoding="utf-8"))["hooks"]
+    for event in installer.CLAUDE_HOOK_EVENTS:
+        expected = [user_wrapper] if event == "PreToolUse" else []
+        assert hooks[event] == expected + [installer._make_hook_wrapper(event, cmd)]
+    verification = installer.verify_host_installations(binary, claude_settings_path=settings)
+    assert verification["hosts"]["claude"]["installed"]
+    assert not installer.install_hosts(binary, **options)["claude"]["changed"]
+    assert installer.uninstall_hosts(state, **options)["ok"]
+    if not with_manifest:
+        # Empty event lists already existed before this installer acquired ownership.
+        for event in installer.CLAUDE_HOOK_EVENTS:
+            original["hooks"].setdefault(event, [])
+    assert json.loads(settings.read_text(encoding="utf-8")) == original
+
+
+@pytest.mark.parametrize("trust_upgrade", [False, True])
+@pytest.mark.parametrize("position_collision", [False, True])
+def test_codex_binary_upgrade_refreshes_owned_trust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_upgrade: bool,
+    position_collision: bool,
+) -> None:
+    home = tmp_path / "codex"
+    home.mkdir()
+    hooks_path = home / "hooks.json"
+    toml_path = home / "config.toml"
+    user_key = "user-hook"
+    toml_path.write_text('[hooks.state."user-hook"]\ntrusted_hash = "keep"\n', encoding="utf-8")
+    state = tmp_path / "state"
+    monkeypatch.setattr(installer, "_detect_codex_clients", lambda: {"cli_path": "codex"})
+
+    def fake_rpc(*args, **kwargs):
+        hooks = json.loads(hooks_path.read_text(encoding="utf-8"))["hooks"]
+        entries = []
+        for event, wrappers in hooks.items():
+            for index, wrapper in enumerate(wrappers):
+                cmd = wrapper["hooks"][0]["command"]
+                key = f"{hooks_path.resolve()}:{installer._codex_event_snake_case(event)}:{index}:0"
+                entries.append({"key": key, "command": cmd, "currentHash": f"hash:{cmd}"})
+        return entries
+
+    monkeypatch.setattr(installer, "_query_codex_hooks_list_rpc", fake_rpc)
+
+    def install_binary(version: str, trust: bool) -> dict[str, Any]:
+        bundle = tmp_path / version
+        exe = _make_fake_binary_bundle(bundle, exe_name="tokenguard.exe")
+        cfg = config.PluginConfig(state_dir=str(state), repo_root=str(bundle), python_exe=str(exe))
+        return installer.install_hosts(
+            cfg, hosts=["codex"], codex_home=home, trust_codex_hooks=trust
+        )["codex"]
+
+    old = install_binary("old", True)
+    old_keys = set(old["trusted_hook_keys"])
+    record = config.load_manifest(state).get_host("codex")
+    assert record is not None
+    assert {
+        entry["key"]: entry["trusted_hash"]
+        for entry in record.installed_entries
+        if entry.get("kind") == "codex_hook_trust" and entry.get("command") == old["command"]
+    } == dict.fromkeys(old_keys, f"hash:{old['command']}")
+    assert installer._inspect_codex_hook_trust(
+        home, old["command"], clients={}, state_dir=state
+    )["status"] == "trusted"
+    expected_user_hashes = {user_key: "keep"}
+    # Moving the TokenGuard wrapper past a user hook changes the Stop key.
+    data = json.loads(hooks_path.read_text(encoding="utf-8"))
+    data["hooks"]["Stop"].append({"hooks": [{"type": "command", "command": "echo user"}]})
+    hooks_path.write_text(json.dumps(data), encoding="utf-8")
+    if position_collision:
+        old_stop = f"{hooks_path.resolve()}:stop:0:0"
+        new_stop = f"{hooks_path.resolve()}:stop:1:0"
+        expected_user_hashes.update({old_stop: "user replaced old hash", new_stop: "user hash"})
+        toml = toml_path.read_text(encoding="utf-8")
+        def render(key: str, value: str) -> str:
+            return "".join(installer._render_hooks_state_section(key, value, "\n"))
+
+        toml = toml.replace(
+            render(old_stop, f"hash:{old['command']}"),
+            render(old_stop, expected_user_hashes[old_stop]),
+        )
+        toml += "\n" + render(new_stop, expected_user_hashes[new_stop])
+        toml_path.write_text(toml, encoding="utf-8")
+    cmd = install_binary("new", trust_upgrade)["command"]
+    keys = set(installer._expected_codex_hook_keys(hooks_path, cmd))
+    assert len(keys) == len(installer.CODEX_HOOK_EVENTS)
+    assert len(old_keys - keys) == 1
+    trust = tomllib.loads(toml_path.read_text(encoding="utf-8"))["hooks"]["state"]
+    owned_keys = keys - expected_user_hashes.keys() if trust_upgrade else set()
+    assert {key: item["trusted_hash"] for key, item in trust.items()} == {
+        **expected_user_hashes, **dict.fromkeys(owned_keys, f"hash:{cmd}")
+    }
+    installer.uninstall_hosts(state, hosts=["codex"], codex_home=home)
+    trust = tomllib.loads(toml_path.read_text(encoding="utf-8"))["hooks"]["state"]
+    assert {key: item["trusted_hash"] for key, item in trust.items()} == expected_user_hashes
+
+
+def test_claude_install_requires_broad_command_matcher(tmp_path: Path) -> None:
+    cfg = config.PluginConfig(state_dir=str(tmp_path / "state"))
+    settings = tmp_path / "settings.json"
+    cmd = installer.build_claude_hook_command(
+        cfg.python_exe, installer.hook_client_path_for(cfg.repo_root), cfg.state_dir
+    )
+    event = "PreToolUse"
+    narrow = {"matcher": "Bash", "hooks": [{"type": "command", "command": cmd}]}
+    non_command = {"matcher": ".*", "hooks": [{"type": "prompt", "command": cmd}]}
+    data = {"hooks": {ev: [installer._make_hook_wrapper(ev, cmd)] for ev in installer.CLAUDE_HOOK_EVENTS}}
+    data["hooks"][event] = [narrow, non_command]
+    settings.write_text(json.dumps(data), encoding="utf-8")
+    verify_options = {
+        "claude_settings_path": settings, "codex_home": tmp_path / "codex",
+        "dsh_home": tmp_path / "dsh",
+    }
+    before = installer.verify_host_installations(cfg, **verify_options)["hosts"]["claude"]
+    assert before["missing_events"] == [event]
+    assert not before["installed"]
+    installer.install_hosts(cfg, hosts=["claude"], claude_settings_path=settings)
+    canonical = installer._make_hook_wrapper(event, cmd)
+    data = json.loads(settings.read_text(encoding="utf-8"))
+    assert data["hooks"][event] == [narrow, non_command, canonical]
+    data["hooks"][event].append(canonical)
+    settings.write_text(json.dumps(data), encoding="utf-8")
+    installer.install_hosts(cfg, hosts=["claude"], claude_settings_path=settings)
+    assert json.loads(settings.read_text(encoding="utf-8"))["hooks"][event] == [narrow, non_command, canonical]
+    assert installer.verify_host_installations(cfg, **verify_options)["hosts"]["claude"]["installed"]
+
+
+@pytest.mark.parametrize("legacy_manifest", [False, True])
+def test_codex_fallback_does_not_trust_unverified_hash(
+    tmp_path: Path, legacy_manifest: bool
+) -> None:
+    cmd = 'tokenguard _hook --state-dir "new state" --host codex'
+    hooks = tmp_path / "hooks.json"
+    hooks.write_text(json.dumps({
+        "hooks": {"Stop": [installer._make_hook_wrapper("Stop", cmd)]}
+    }), encoding="utf-8")
+    key = f"{hooks.resolve()}:stop:0:0"
+    (tmp_path / "config.toml").write_text(
+        "".join(installer._render_hooks_state_section(key, "old-hash", "\n")),
+        encoding="utf-8",
+    )
+    state = tmp_path / "state"
+    if legacy_manifest:
+        manifest = config.InstallManifest()
+        manifest.set_host(config.HostInstallRecord(
+            host="codex", config_paths=(str(hooks),),
+            installed_entries=[{"kind": "codex_hook_trust", "key": key}],
+        ))
+        config.save_manifest(manifest, state)
+    trust = installer._inspect_codex_hook_trust(tmp_path, cmd, clients={}, state_dir=state)
+    assert trust["source"] == "config_toml_fallback"
+    assert trust["status"] == "unknown"
+    assert trust["entries"][0]["currentHash"] is None
+    if legacy_manifest:
+        result = installer.uninstall_hosts(state, hosts=["codex"], codex_home=tmp_path)
+        assert result["codex"]["trust_entries_removed"] == 0
+        assert tomllib.loads((tmp_path / "config.toml").read_text(encoding="utf-8"))[
+            "hooks"
+        ]["state"][key]["trusted_hash"] == "old-hash"
+
+
+@pytest.mark.parametrize("original_hash", [None, "user-hash"])
+def test_codex_upgrade_preserves_config_when_trust_cleanup_is_a_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_hash: str | None,
+) -> None:
+    monkeypatch.setattr(installer, "_detect_codex_clients", dict)
+    state = tmp_path / "state"
+    hooks_path = tmp_path / "hooks.json"
+    toml_path = tmp_path / "config.toml"
+    key = f"{hooks_path.resolve()}:stop:0:0"
+    original = "[features]\r\nhooks = true\r\n"
+    if original_hash is not None:
+        original += "\r\n" + "".join(
+            installer._render_hooks_state_section(key, original_hash, "\r\n")
+        )
+    original_bytes = (original + "\r\n\r\n").encode("utf-8")
+    toml_path.write_bytes(original_bytes)
+    manifest = config.InstallManifest()
+    manifest.set_host(config.HostInstallRecord(
+        host="codex", config_paths=(str(hooks_path), str(toml_path)),
+        installed_entries=[{
+            "kind": "codex_hook_trust", "key": key, "trusted_hash": "old-hash",
+            "command": "tokenguard _hook --host codex",
+        }],
+    ))
+    config.save_manifest(manifest, state)
+
+    cfg = config.PluginConfig(state_dir=str(state))
+    result = installer.install_hosts(cfg, hosts=["codex"], codex_home=tmp_path)
+
+    assert result["ok"]
+    assert toml_path.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize(
+    "hosts", ["--hosts claude,codex,dsh", "--hosts=claude,codex,dsh", '-Hosts "claude codex dsh"']
+)
+def test_install_ps1_interactive_hosts_array(hosts: str) -> None:
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell unavailable")
+    script = str(REPO_ROOT / "install.ps1").replace("'", "''")
+    proc = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-Command", f"& '{script}' {hosts} --dry-run"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "install --hosts claude,codex,dsh" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("args", "error"),
+    [
+        (["--hosts="], "--hosts requires a value"),
+        (["-Hosts="], "--hosts requires a value"),
+        (["--hosts=,,,"], "--hosts must specify at least one host"),
+        (["--hosts=invalid"], "Unsupported host 'invalid'"),
+        (["--python"], "--python requires a path or executable name"),
+        (["--state-dir"], "--state-dir requires a directory path"),
+        (["--unknown"], "Unknown option: --unknown"),
+    ],
+)
+def test_install_ps1_rejects_invalid_arguments(args: list[str], error: str) -> None:
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell unavailable")
+    proc = subprocess.run(
+        [shell, "-NoProfile", "-NonInteractive", "-File", str(REPO_ROOT / "install.ps1"),
+         "--dry-run", *args],
+        capture_output=True, text=True, errors="replace", timeout=30,
+    )
+    assert proc.returncode == 2, proc.stderr
+    assert error in proc.stderr
+
+
+@pytest.mark.parametrize("custom_state", [False, True])
+def test_install_ps1_binary_next_steps_use_call_operator(tmp_path: Path, custom_state: bool) -> None:
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell:
+        pytest.skip("PowerShell unavailable")
+    exe = _make_fake_binary_bundle(tmp_path, exe_name="tokenguard.exe")
+    script = tmp_path / "install.ps1"
+    shutil.copyfile(REPO_ROOT / script.name, script)
+    argv = [shell, "-NoProfile", "-NonInteractive", "-File", str(script),
+            "--hosts=claude", "--dry-run"]
+    if custom_state:
+        argv += ["--state-dir", str(tmp_path / "my state")]
+    proc = subprocess.run(argv, capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    next_steps = proc.stdout.split("Next steps:", 1)[1]
+    for args in ("savings --watch", "status --pill", "set-mode off"):
+        assert f'& "{exe}" {args}' in next_steps
 
 
 def test_binary_entry_dispatches_all_modes(
@@ -502,13 +923,11 @@ def test_audit_sourceless_tree_and_release_workflow_contract(
     assert "macOS (Intel / x86_64)" in intel_en
     assert "xattr -dr com.apple.quarantine" in intel_en
     assert "./README_ZH.md" in intel_en
-    assert '<img src="./assets/wechat-group-qr.jpg"' in intel_en
     assert "tokenguard-v0.3.1-macos-x64.tar.gz" in intel_en
     assert "Windows (x64)" in win_en
     assert "macOS（Intel / x86_64）" in intel_zh
     assert "xattr -dr com.apple.quarantine" in intel_zh
     assert "./README.md" in intel_zh
-    assert '<img src="./assets/wechat-group-qr.jpg"' in intel_zh
     assert "tokenguard-v0.3.1-macos-x64.tar.gz" in intel_zh
     assert "智能体" not in intel_zh
     for heading in builder._REQUIRED_EN_README_SECTIONS:
@@ -516,6 +935,7 @@ def test_audit_sourceless_tree_and_release_workflow_contract(
     for heading in builder._REQUIRED_ZH_README_SECTIONS:
         assert heading in intel_zh, f"Missing ZH heading {heading!r}"
     for doc_text in (intel_en, intel_zh):
+        assert re.search(r"!\[[^\]]+\]\(\./assets/wechat-group-qr\.jpg\)", doc_text)
         assert "--no-trust-codex-hooks" in doc_text
         assert "--dry-run" in doc_text
         assert "0600" in doc_text
@@ -562,8 +982,6 @@ def test_audit_sourceless_tree_and_release_workflow_contract(
     assert builder._scan_path_leaks(leak_dir)
 
     # Default version matches pyproject.toml.
-    import tomllib
-
     pyproject_ver = tomllib.loads(
         (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
     )["project"]["version"]

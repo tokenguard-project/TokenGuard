@@ -1043,12 +1043,10 @@ def test_lever_ids_aux_usage_flushing_and_savings_hook(
             },
         ),
     )
-    assert len(savings_calls) == 2
-    obs_call = savings_calls[1]
-    assert obs_call["est_saved_input_tokens"] == 0
-    assert obs_call["est_saved_output_tokens"] == 0
-    assert obs_call["aux_input_tokens"] == 500
-    assert obs_call["aux_output_tokens"] == 50
+    # Observe-mode aux usage stays internal (telemetry + ledger totals), not in savings.log.
+    assert len(savings_calls) == 1
+    assert obs_root.aux_usage_totals["input_tokens"] == 500
+    assert obs_root.aux_usage_totals["output_tokens"] == 50
 
 
 def test_dsh_shape_post_computes_char_delta_savings(

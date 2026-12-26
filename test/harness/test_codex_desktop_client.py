@@ -176,7 +176,31 @@ def test_symlinked_codex_home_realpath_hooks_state_matching(
         encoding="utf-8",
     )
 
-    trusted_info = installer._inspect_codex_hook_trust(link_codex, cmd)
+    # Without manifest-recorded hashes for the current command, fallback cannot
+    # verify the hash and must report "unknown" (P2-06).
+    unverified_info = installer._inspect_codex_hook_trust(link_codex, cmd)
+    assert unverified_info["status"] == "unknown"
+
+    # Once the manifest records the realpath key hashes for `cmd`, fallback
+    # verifies them and reports "trusted" with zero untrusted keys.
+    manifest = load_manifest(state_dir)
+    record = manifest.get_host("codex")
+    assert record is not None
+    for ev in CODEX_HOOK_EVENTS:
+        record.installed_entries.append(
+            {
+                "kind": installer._CODEX_TRUST_ENTRY_KIND,
+                "key": f"{hooks_json_real}:{installer._codex_event_snake_case(ev)}:0:0",
+                "trusted_hash": "sha256:abcdef0123456789",
+                "command": cmd,
+                "created_by_tokenguard": True,
+            }
+        )
+    installer.save_manifest(manifest, state_dir)
+
+    trusted_info = installer._inspect_codex_hook_trust(
+        link_codex, cmd, state_dir=state_dir
+    )
     assert trusted_info["status"] == "trusted"
     assert trusted_info["untrusted_hook_keys"] == []
 
@@ -185,7 +209,9 @@ def test_symlinked_codex_home_realpath_hooks_state_matching(
         "enabled = true", "enabled = false", 1
     )
     config_toml.write_text(disabled_text, encoding="utf-8")
-    disabled_info = installer._inspect_codex_hook_trust(link_codex, cmd)
+    disabled_info = installer._inspect_codex_hook_trust(
+        link_codex, cmd, state_dir=state_dir
+    )
     assert disabled_info["status"] == "untrusted"
     assert len(disabled_info["untrusted_hook_keys"]) == 1
 

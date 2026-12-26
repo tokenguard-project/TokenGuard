@@ -699,7 +699,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if host == "claude":
-        if hook_event_name == "Stop":
+        if hook_event_name in {"Stop", "SubagentStop"}:
             output: dict[str, Any] = {}
         else:
             raw_out = body.get("output")
@@ -716,7 +716,10 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
     else:
         output = dict(body)
-        if hook_event_name == "Stop" and output.get("decision") == "block":
+        if (
+            hook_event_name in {"Stop", "SubagentStop"}
+            and output.get("decision") == "block"
+        ):
             output = {}
 
     delivery_ids = _dedupe_ids(

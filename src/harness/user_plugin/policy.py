@@ -417,14 +417,14 @@ def _build_default_full_semantic_runtime(
     )
     bounded_f6 = _BoundedF6Client(raw_f6, timeout_s=timeout_s, model=f6_model)
 
-    run_deadline = time.monotonic() + DEFAULT_RUN_TIMEOUT_S
     return SemanticRuntime(
         intent_provider=bounded_intent,
         f6_client=bounded_f6,
         intent_model=intent_model,
         f6_model=f6_model,
         revision=POLICY_REVISION,
-        deadline=lambda: run_deadline,
+        # Interactive scopes have no fixed lifespan; each semantic step is bounded.
+        deadline=lambda: float("inf"),
         emit=lambda _row: None,
         next_id=lambda: f"up_{uuid.uuid4().hex[:12]}",
         test_only=False,
@@ -596,14 +596,13 @@ def resolve_policy(
             max_intent_llm_calls_per_run=0,
             stage25_variant=effective_preset,
         )
-        run_deadline = time.monotonic() + DEFAULT_RUN_TIMEOUT_S
         semantic_runtime = SemanticRuntime(
             intent_provider=None,
             f6_client=None,
             intent_model=None,
             f6_model=None,
             revision=POLICY_REVISION,
-            deadline=lambda: run_deadline,
+            deadline=lambda: float("inf"),
             emit=lambda _row: None,
             next_id=lambda: f"up_local_{uuid.uuid4().hex[:12]}",
             test_only=False,

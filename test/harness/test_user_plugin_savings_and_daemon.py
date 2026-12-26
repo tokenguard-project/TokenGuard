@@ -10,14 +10,20 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import pytest
 
+from src.engine.modeling.metrics.rq4_accounting import (
+    RawUsageRecord,
+    UsageRole,
+    make_attempt_id,
+)
 from src.harness.user_plugin import (
     cli,
     hook_client,
+    installer,
 )
 from src.harness.user_plugin import (
     savings as savings_mod,
@@ -58,6 +64,7 @@ from src.harness.user_plugin.telemetry import (
     TelemetryLogger,
     sanitize_telemetry_record,
 )
+from tools import build_binary_release
 
 
 def _cfg(tmp_path: Path, **overrides: Any) -> PluginConfig:
@@ -361,6 +368,93 @@ def test_savings_family_fallback_and_session_manager_uses_host_model(
         assert rows[0]["est_saved_usd"] > 0.0
         assert rows[0]["est_saved_cny"] > 0.0
         assert rows[0]["scenario"] == "instruction-drift"
+    finally:
+        mgr.close_all()
+
+
+@pytest.mark.parametrize(
+    ("mode", "cleanup"),
+    [("active", None), ("observe", "daemon_stop"), ("observe", "idle_evict")],
+)
+def test_neutral_hook_keeps_aux_usage_internal(
+    tmp_path: Path, mode: str, cleanup: str | None
+) -> None:
+    cfg = _cfg(tmp_path, mode=mode)
+    state_dir = Path(cfg.state_dir)
+    mgr = SessionManager(cfg, environ={})
+    sid = "neutral-aux"
+    try:
+        mgr.handle_wire_request(
+            "claude",
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": sid,
+                "payload": {"cwd": str(tmp_path), "prompt": "Inspect the repo"},
+            },
+        )
+        root = mgr._roots[("claude", sid)]
+        root.ledger.record_usage(
+            RawUsageRecord(
+                role=UsageRole.TOOL_INTENT,
+                model_id="deepseek-chat",
+                attempt_id=make_attempt_id("user-plugin", "main", "reqkind-t1", 1),
+                status="ok",
+                input_tokens=320,
+                output_tokens=45,
+                cache_read_tokens=0,
+                cache_write_tokens=0,
+                input_includes_cache=True,
+            ),
+            revision=0,
+        )
+        status_snapshot_path(state_dir).write_text(
+            json.dumps({"running": True, "pid": os.getpid(), "updated_at": "stale"}),
+            encoding="utf-8",
+        )
+        mgr.handle_wire_request(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": sid,
+                "payload": {
+                    "cwd": str(tmp_path),
+                    "tool_name": "Read",
+                    "tool_use_id": "read-1",
+                    "tool_input": {"file_path": str(tmp_path / "a.txt")},
+                },
+            },
+        )
+        events = TelemetryLogger(state_dir).read_events(root_session_id=sid)
+        hook = next(event for event in events if event.get("aux_input_tokens") == 320)
+        assert hook["written_count"] == 0
+        assert hook["aux_output_tokens"] == 45
+        assert hook["aux_cost_usd"] > 0
+        totals = root.aux_usage_totals
+        assert totals["input_tokens"] == 320
+        assert totals["output_tokens"] == 45
+        assert totals["cost_usd"] == hook["aux_cost_usd"]
+        session = SessionLedgerStore(state_dir).get_session(sid)
+        assert session is not None
+        assert session["aux_usage"] == totals
+
+        assert not savings_log_path(state_dir).exists()
+        assert not savings_jsonl_path(state_dir).exists()
+        snap = json.loads(status_snapshot_path(state_dir).read_text(encoding="utf-8"))
+        assert snap["running"] is True
+        assert snap["pid"] == os.getpid()
+        assert snap["mode"] == mode
+        assert snap["interventions"] == snap["blocks"] == 0
+        assert snap["updated_at"] != "stale"
+        assert snap["est_saved_tokens"] == 0
+        assert snap["est_saved_usd"] == snap["est_saved_cny"] == 0
+        assert snap["aux_tokens"] == 365
+        assert snap["net_saved_tokens"] == -365
+
+        if cleanup == "daemon_stop":
+            assert mgr.record_active_session_summaries() == 0
+        elif cleanup == "idle_evict":
+            assert mgr.evict_idle_scopes(0.0) == 1
+        assert not savings_log_path(state_dir).exists()
     finally:
         mgr.close_all()
 
@@ -1028,6 +1122,40 @@ def test_log_rotation_wired_into_savings_telemetry_cli_and_hook_client(
 # ---------------------------------------------------------------------------
 
 
+def test_watch_savings_log_banner_before_first_intervention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    log = savings_log_path(tmp_path)
+    banner = f"Watching {log} (press Ctrl+C to stop)...\n"
+
+    class WatchStream(io.StringIO):
+        def flush(self) -> None:
+            self.flushed = self.getvalue()
+            super().flush()
+
+    stream = WatchStream()
+    monkeypatch.setattr(sys, "stdout", stream)
+
+    def _fake_sleep(_dt: float) -> None:
+        if log.exists():
+            assert stream.flushed == banner + log.read_text(encoding="utf-8")
+            raise KeyboardInterrupt
+        assert stream.getvalue() == banner
+        assert stream.flushed == banner
+        record_savings_event(
+            tmp_path,
+            host="claude",
+            session_id="first",
+            tool_name="Read",
+            decision="BLOCK_PRE",
+            est_saved_input_tokens=1000,
+        )
+
+    monkeypatch.setattr(cli.time, "sleep", _fake_sleep)
+    assert cli.main(["savings", "--watch", "--state-dir", str(tmp_path)]) == 0
+    assert "session=first" in stream.getvalue()
+
+
 def test_watch_savings_log_tail_append_rotation_and_keyboard_interrupt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1063,12 +1191,247 @@ def test_watch_savings_log_tail_append_rotation_and_keyboard_interrupt(
     assert rc == 0
     lines = buf.getvalue().splitlines()
     assert lines == [
+        f"Watching {log} (press Ctrl+C to stop)...",
         "[t2] [codex] session=s1 line2",
         "[t3] [codex] session=s1 line3",
         "[t4] [codex] session=s1 line4",
         "[t5] [codex] session=s1 after_rotate",
         "[t6] [codex] session=s1 trunc",
     ]
+
+
+@pytest.mark.parametrize("replacement", [b"new\n", b"new extended\n"])
+def test_watch_savings_log_replays_same_file_after_rewrite(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, replacement: bytes
+) -> None:
+    log = savings_log_path(tmp_path)
+    log.write_bytes(b"old\n")
+    original = log.stat()
+
+    def rewrite(_interval: float) -> None:
+        log.write_bytes(replacement)
+        current = log.stat()
+        assert (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
+
+    monkeypatch.setattr(cli.time, "sleep", rewrite)
+    stream = io.StringIO()
+    assert cli._watch_savings_log(log, out=stream, max_iterations=1) == 0
+    assert stream.getvalue().splitlines() == [
+        f"Watching {log} (press Ctrl+C to stop)...",
+        "old",
+        replacement.decode().rstrip("\n"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("extra_line", "suffix_size"),
+    [(b"", 80), (b"extra trailing line\n", 80), (b"", 64 * 1024 + 80)],
+    ids=["same-size", "larger", "multiple-hash-chunks"],
+)
+def test_watch_savings_log_replays_rewrite_with_unchanged_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_line: bytes, suffix_size: int
+) -> None:
+    log = savings_log_path(tmp_path)
+    suffix = b"B" * suffix_size + b"\n"
+    initial = b"AAAA\n" + suffix
+    rewritten = b"CCCC\n" + suffix + extra_line
+    log.write_bytes(initial)
+    original = log.stat()
+
+    def rewrite(_interval: float) -> None:
+        log.write_bytes(rewritten)
+        current = log.stat()
+        assert (current.st_dev, current.st_ino) == (original.st_dev, original.st_ino)
+
+    monkeypatch.setattr(cli.time, "sleep", rewrite)
+    stream = io.StringIO()
+    assert cli._watch_savings_log(log, out=stream, max_iterations=1) == 0
+    assert stream.getvalue() == (
+        f"Watching {log} (press Ctrl+C to stop)...\n"
+        + (initial + rewritten).decode("utf-8")
+    )
+
+
+@pytest.mark.parametrize("prefix", [b"", b"old\n"])
+def test_watch_savings_log_waits_for_complete_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: bytes
+) -> None:
+    log = savings_log_path(tmp_path)
+    log.write_bytes(prefix + b"part")
+    writes = iter([b"ial\nnext \xe2", b"\x82", b"\xac\n"])
+
+    def append(_interval: float) -> None:
+        with log.open("ab") as handle:
+            handle.write(next(writes))
+
+    monkeypatch.setattr(cli.time, "sleep", append)
+    stream = io.StringIO()
+    assert cli._watch_savings_log(log, out=stream, max_iterations=3) == 0
+    assert stream.getvalue().splitlines() == [
+        f"Watching {log} (press Ctrl+C to stop)...",
+        *prefix.decode().splitlines(),
+        "partial",
+        "next €",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("host", "command"),
+    [
+        (
+            "claude",
+            "'E:/Program Files (x86)/tokenguard.exe' _hook --host claude --state-dir 'E:/my state'",
+        ),
+        (
+            "codex",
+            '("E:/Program Files (x86)/tokenguard.exe" _hook --state-dir "E:/my state" --host codex)',
+        ),
+        (
+            "codex",
+            "& 'E:/Program Files (x86)/tokenguard.exe' _hook --state-dir 'E:/my state' --host codex",
+        ),
+    ],
+    ids=["git-bash", "grouped-cmd", "powershell"],
+)
+def test_binary_release_validates_windows_hook_command(host: str, command: str) -> None:
+    exe = PureWindowsPath("E:/Program Files (x86)/tokenguard.exe")
+    state = PureWindowsPath("E:/my state")
+    assert build_binary_release._matches_windows_hook_command(command, exe, host, state)
+    assert not build_binary_release._matches_windows_hook_command(
+        command, exe, host, state / "other"
+    )
+    assert not build_binary_release._matches_windows_hook_command(command + ")", exe, host, state)
+
+
+@pytest.mark.parametrize("shell_exe", ["powershell", "powershell.exe", "pwsh", "pwsh.exe"])
+@pytest.mark.parametrize(
+    "switches",
+    [
+        "-NoProfile -NonInteractive -EncodedCommand",
+        "-NonInteractive -NoProfile -EncodedCommand",
+        "-NoLogo -ExecutionPolicy Bypass -noprofile -enc",
+        "-E",
+    ],
+)
+def test_binary_release_validates_encoded_windows_codex_hook_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shell_exe: str, switches: str
+) -> None:
+    monkeypatch.setattr(installer, "_is_windows", lambda: True)
+    exe = tmp_path / "tokenguard.exe"
+    (tmp_path / "_internal").mkdir()
+    state = tmp_path / "%TEMP% & O'Brien’s state"
+    command = installer.build_codex_hook_command(exe, tmp_path / "hook_client.py", state)
+    assert command.startswith("powershell.exe -NoProfile -NonInteractive -EncodedCommand ")
+    payload = command.rsplit(" ", 1)[1]
+    command = f"{shell_exe} {switches} {payload}"
+    assert build_binary_release._matches_windows_hook_command(command, exe, "codex", state)
+    assert not build_binary_release._matches_windows_hook_command(command, exe, "claude", state)
+    for invalid_command in (
+        f"{shell_exe} {switches}",
+        f"{shell_exe} {switches} invalid-base64!",
+        f"{shell_exe} {switches} /w==",
+        f"{command} -NoLogo",
+        f"{shell_exe} -Command {switches} {payload}",
+        f"{shell_exe} -ExecutionPolicy {switches} {payload}",
+        f"{shell_exe} {switches}\n{payload}",
+    ):
+        assert not build_binary_release._matches_windows_hook_command(
+            invalid_command, exe, "codex", state
+        )
+
+
+def test_ledger_only_aux_usage_reaches_savings_report_and_status(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    sid = "aux-only"
+    SessionLedgerStore(tmp_path).upsert_session(
+        sid,
+        host="claude",
+        aux_usage={"input_tokens": 320, "output_tokens": 45, "cost_usd": 0.001},
+    )
+    expected = {
+        "interventions": 0,
+        "aux_input_tokens": 320,
+        "aux_output_tokens": 45,
+        "aux_tokens": 365,
+        "aux_cost_usd": 0.001,
+        "net_saved_tokens": -365,
+        "net_saved_usd": -0.001,
+    }
+
+    summary = summarize_savings(tmp_path, session_id=sid, host="claude")
+    assert {key: summary[key] for key in expected} == expected
+    expected_cny = -0.001 * summary["usd_to_cny_rate"]
+    assert summary["net_saved_cny"] == pytest.approx(expected_cny, abs=1e-8)
+    assert summary["by_session"][sid]["net_saved_tokens"] == -365
+    assert summarize_savings(tmp_path, host="codex")["aux_tokens"] == 0
+
+    assert cli.main(
+        ["report", "--session", sid, "--state-dir", str(tmp_path), "--json"]
+    ) == 0
+    report = json.loads(capsys.readouterr().out)["heuristic_savings"]
+    assert {key: report[key] for key in expected} == expected
+    assert report["aux_cost_cny"] == pytest.approx(-expected_cny, abs=1e-8)
+    assert report["net_saved_cny"] == pytest.approx(expected_cny, abs=1e-8)
+
+    write_status_snapshot(tmp_path, running=True, pid=os.getpid())
+    snap = json.loads(status_snapshot_path(tmp_path).read_text(encoding="utf-8"))
+    for key in ("aux_tokens", "net_saved_tokens", "net_saved_usd"):
+        assert snap[key] == expected[key]
+    assert snap["net_saved_cny"] == pytest.approx(expected_cny, abs=1e-6)
+    assert cli.main(["status", "--pill", "--state-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.strip() == "TG:active | 0 blk | +0 tok ($0.00/¥0.00)"
+    assert not savings_log_path(tmp_path).exists()
+    assert not savings_jsonl_path(tmp_path).exists()
+
+
+def test_savings_reconciles_aux_usage_per_session_without_double_counting(
+    tmp_path: Path,
+) -> None:
+    ledger = SessionLedgerStore(tmp_path)
+    for sid, ledger_in, ledger_out, ledger_cost in (
+        ("equal", 100, 20, 0.001),
+        ("extra-in-ledger", 320, 45, 0.003),
+        ("extra-in-events", 10, 2, 0.0001),
+    ):
+        ledger.upsert_session(
+            sid,
+            host="claude",
+            aux_usage={
+                "aux_input_tokens": ledger_in,
+                "aux_output_tokens": ledger_out,
+                "aux_cost_usd": ledger_cost,
+            },
+        )
+        record_savings_event(
+            tmp_path,
+            host="claude",
+            session_id=sid,
+            tool_name="Read",
+            decision="BLOCK_PRE",
+            est_saved_input_tokens=1_000,
+            main_model="claude-sonnet-4-6",
+            aux_input_tokens=100,
+            aux_output_tokens=20,
+            aux_cost_usd=0.001,
+        )
+
+    summary = summarize_savings(tmp_path)
+    assert summary["interventions"] == 3
+    assert summary["aux_tokens"] == 120 + 365 + 120
+    assert summary["aux_cost_usd"] == pytest.approx(0.005)
+    assert summary["net_saved_tokens"] == 3_000 - summary["aux_tokens"]
+    assert summary["net_saved_usd"] == pytest.approx(summary["est_saved_usd"] - 0.005)
+    assert summary["net_saved_cny"] == pytest.approx(
+        summary["est_saved_cny"] - 0.005 * summary["usd_to_cny_rate"], abs=1e-8
+    )
+    assert summary["by_session"]["equal"]["aux_tokens"] == 120
+    assert summary["by_session"]["extra-in-ledger"]["aux_tokens"] == 365
+    assert summary["by_session"]["extra-in-events"]["aux_tokens"] == 120
+    for path in (savings_log_path(tmp_path), savings_jsonl_path(tmp_path)):
+        lines = path.read_text(encoding="utf-8").splitlines()
+        assert len(lines) == 3
+        assert all("aux_usage" not in line for line in lines)
 
 
 def test_cli_report_session_side_by_side_heuristic_and_ground_truth(
@@ -1204,6 +1567,27 @@ def test_cli_report_session_side_by_side_heuristic_and_ground_truth(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("estimate", [0, -1])
+def test_status_pill_clamps_estimates_with_internal_aux_usage(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], estimate: int
+) -> None:
+    snap = write_status_snapshot(
+        tmp_path,
+        running=True,
+        pid=os.getpid(),
+        mode="active",
+        interventions=0,
+        blocks=0,
+        aux_tokens=3600,
+        net_saved_tokens=-3600,
+        net_saved_usd=-0.0001,
+    )
+    snap.update(est_saved_tokens=estimate, est_saved_usd=estimate, est_saved_cny=estimate)
+    status_snapshot_path(tmp_path).write_text(json.dumps(snap), encoding="utf-8")
+    assert cli.main(["status", "--pill", "--state-dir", str(tmp_path)]) == 0
+    assert capsys.readouterr().out.strip() == "TG:active | 0 blk | +0 tok ($0.00/¥0.00)"
+
+
 def test_status_snapshot_size_perms_and_cli_pill_no_ipc(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1268,17 +1652,18 @@ def test_status_snapshot_size_perms_and_cli_pill_no_ipc(
     assert cli.main(["status", "--pill", "--state-dir", str(state_dir)]) == 0
     assert (
         capsys.readouterr().out.strip()
-        == "TG:active | 12 blk | +18.4k tok ($0.05/¥0.33)"
+        == "TG:active | 12 blk | +19.0k tok ($0.05/¥0.35)"
     )
 
-    # Legacy snapshot without net_saved_cny falls back cleanly to USD-only pill
+    # Legacy snapshots without CNY estimates use the configured exchange rate.
     legacy_snap = dict(snap)
-    legacy_snap.pop("net_saved_cny", None)
+    legacy_snap.pop("est_saved_cny")
+    monkeypatch.setenv("TOKENGUARD_USD_TO_CNY", "7.0")
     snap_file.write_text(json.dumps(legacy_snap), encoding="utf-8")
     assert cli.main(["status", "--pill", "--state-dir", str(state_dir)]) == 0
     assert (
         capsys.readouterr().out.strip()
-        == "TG:active | 12 blk | +18.4k tok ($0.05)"
+        == "TG:active | 12 blk | +19.0k tok ($0.05/¥0.36)"
     )
 
     # 3) Dead PID -> TG:down
@@ -1751,9 +2136,10 @@ def test_litellm_cache_dual_currency_install_v30_and_zero_savings_steering(
         == 0
     )
     watched_lines = buf.getvalue().splitlines()
-    assert len(watched_lines) == 1
-    assert "session=cache-s1" in watched_lines[0]
-    assert "aux=" not in watched_lines[0]
+    assert len(watched_lines) == 2
+    assert watched_lines[0] == f"Watching {savings_log_path(state_dir)} (press Ctrl+C to stop)..."
+    assert "session=cache-s1" in watched_lines[1]
+    assert "aux=" not in watched_lines[1]
 
     # 2) tokenguard install defaults to W1-MATURE-V30 (via FULL_PRESET).
     install_state = tmp_path / "install_v30"

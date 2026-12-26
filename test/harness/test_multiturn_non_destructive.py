@@ -28,9 +28,9 @@ Covers all 6 upgrades:
    `find .`, `ls -R`) and bare unbounded `pytest` (`pytest`, `python -m pytest`),
    with immediate retry escape hatch, per-turn cap (max 2), and first-try allow
    for targeted `pytest tests/test_foo.py -q --tb=short` and narrow subdirs.
-6. P2 Honest multi-turn aux usage flush on `Stop` (`sessions.py`), writing
-   aux-only `savings.jsonl`/`savings.log` entries when `aux_total > 0` even with
-   `written_count == 0`, without double-counting.
+6. P2 Honest multi-turn aux usage flush on `Stop` (`sessions.py`), recording
+   usage once in telemetry and the session ledger, refreshing status, and
+   keeping aux-only entries out of the savings files.
 """
 
 from __future__ import annotations
@@ -39,13 +39,17 @@ import json
 import os
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 from src.engine.agent_adapters.codex import (
     CodexOnlineHookBridge,
     validate_codex_0160_output,
 )
+from src.engine.detection.redundancy.ineff_semantic_verifier import DeepSeekClient
 from src.engine.modeling.metrics.rq4_accounting import (
     RawUsageRecord,
     UsageRole,
@@ -61,8 +65,11 @@ from src.harness.user_plugin.facts import (
 from src.harness.user_plugin.savings import (
     savings_jsonl_path,
     savings_log_path,
+    status_snapshot_path,
+    summarize_savings,
 )
 from src.harness.user_plugin.sessions import DEFAULT_RUN_ID, SessionManager
+from src.harness.user_plugin.telemetry import SessionLedgerStore, TelemetryLogger
 
 
 def _cfg(tmp_path: Path, **overrides: Any) -> PluginConfig:
@@ -176,6 +183,203 @@ def _claude_specific(response: dict[str, Any]) -> dict[str, Any]:
 
 def _claude_permission(response: dict[str, Any]) -> str | None:
     return _claude_specific(response).get("permissionDecision")
+
+
+_SEMANTIC_WRITE_BAN = "这一轮严禁修改任何文件"
+
+
+def test_daemon_extracts_new_bans_after_an_hour(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = []
+
+    def verify_json(
+        self: DeepSeekClient, prompt: str, *, parse: Any, **kwargs: Any
+    ) -> Any:
+        calls.append(prompt)
+        bans = (
+            [{"kind": "write", "quote": _SEMANTIC_WRITE_BAN}]
+            if len(calls) > 1 else []
+        )
+        return parse(json.dumps({"kind": "answer", "bans": bans}))
+
+    monkeypatch.setattr(DeepSeekClient, "verify_json", verify_json)
+    mgr = SessionManager(
+        _cfg(tmp_path, api_key="sk-test-fake", semantic_mode_preference="full"),
+        persist_config=False,
+    )
+    sid = "long-running-claude"
+    cwd = str(tmp_path)
+    mgr.handle_wire_request(
+        "claude",
+        _claude_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u1",
+            extra_payload={"prompt": "Review the calculator."},
+        ),
+    )
+    scope = mgr._scopes[("claude", DEFAULT_RUN_ID, sid, "main", 0)]
+    gov = scope.session.governor
+    mgr._wait_for_inflight_request_kind(scope, timeout_s=2.0)
+    assert gov.intent_snapshot.structured_bans_authoritative
+    assert len(calls) == 1
+
+    real_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: real_monotonic() + 3601.0)
+    mgr.handle_wire_request(
+        "claude",
+        _claude_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u2",
+            extra_payload={"prompt": _SEMANTIC_WRITE_BAN},
+        ),
+    )
+    result = mgr.handle_wire_request(
+        "claude",
+        _claude_hook(
+            "PreToolUse", sid, cwd=cwd, event_id="write",
+            extra_payload={
+                "tool_name": "Write", "tool_use_id": "w1",
+                "tool_input": {"file_path": "calc.py", "content": "x"},
+            },
+        ),
+    )
+    assert len(calls) == 2
+    assert _claude_permission(result) == "deny"
+    assert [ban.quote for ban in gov.active_standing_bans()] == [_SEMANTIC_WRITE_BAN]
+
+
+@pytest.mark.parametrize("publish_at", ["start", "write", "write_while_parent_busy"])
+def test_claude_child_inherits_ban_from_pending_parent_prefetch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publish_at: str
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+
+    def verify_json(
+        self: DeepSeekClient, prompt: str, *, parse: Any, **kwargs: Any
+    ) -> Any:
+        started.set()
+        assert release.wait(5.0)
+        return parse(json.dumps({
+            "kind": "answer", "bans": [{"kind": "write", "quote": _SEMANTIC_WRITE_BAN}],
+        }))
+
+    monkeypatch.setattr(DeepSeekClient, "verify_json", verify_json)
+    mgr = SessionManager(
+        _cfg(tmp_path, api_key="sk-test-fake", semantic_mode_preference="full"),
+        persist_config=False,
+    )
+    sid = "claude-delegation"
+
+    def send(hook: str, event_id: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_hook(hook, sid, cwd=str(tmp_path), event_id=event_id, extra_payload=payload),
+        )
+
+    send("UserPromptSubmit", "prompt", prompt=_SEMANTIC_WRITE_BAN)
+    parent = mgr._scopes[("claude", DEFAULT_RUN_ID, sid, "main", 0)]
+    gov = parent.session.governor
+    try:
+        assert started.wait(2.0)
+        with gov._request_kind_cache_lock:
+            ((key, publication),) = gov._request_kind_inflight.items()
+            deadline = gov._ban_publication_deadlines[key]
+        dispatch = send(
+            "PreToolUse", "dispatch", tool_name="Agent", tool_use_id="a1",
+            tool_input={"prompt": "Review the calculator."},
+        )
+        assert _claude_permission(dispatch) is None
+        (entry,) = mgr.pending_subagent_prompts.values()
+        assert entry.inherited_bans == ()
+
+        real_wait = publication.wait
+        waits = []
+
+        def wait(timeout: float | None = None) -> bool:
+            assert timeout is not None and 0 < timeout <= 4.5
+            assert time.monotonic() + timeout == pytest.approx(
+                deadline, rel=0, abs=0.05,
+            )
+            assert not mgr._registry_lock._is_owned()
+            waits.append(timeout)
+            if publish_at != "start" and len(waits) == 1:
+                return False
+            release.set()
+            return real_wait(timeout)
+
+        monkeypatch.setattr(publication, "wait", wait)
+        send("SubagentStart", "start", agent_id="child", parent_tool_use_id="a1")
+        child = mgr._scopes[("claude", DEFAULT_RUN_ID, sid, "child", 0)]
+        assert bool(child.session.governor.active_standing_bans()) is (publish_at == "start")
+        read = send(
+            "PreToolUse", "read", agent_id="child", tool_name="Read", tool_use_id="r1",
+            tool_input={"file_path": "calc.py"},
+        )
+        assert _claude_permission(read) is None
+        assert len(waits) == 1
+        with parent.lock if publish_at == "write_while_parent_busy" else nullcontext():
+            result = send(
+                "PreToolUse", "write", agent_id="child", tool_name="Write", tool_use_id="w1",
+                tool_input={"file_path": "calc.py", "content": "x"},
+            )
+        assert _claude_permission(result) == "deny"
+        assert [ban.quote for ban in child.session.governor.active_standing_bans()] == [
+            _SEMANTIC_WRITE_BAN,
+        ]
+        assert len(waits) == (1 if publish_at == "start" else 2)
+    finally:
+        release.set()
+
+
+def test_claude_child_waits_for_parent_publication_beyond_old_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_ban = _SEMANTIC_WRITE_BAN
+    exec_ban = "这一轮严禁运行 pytest"
+
+    def verify_json(
+        self: DeepSeekClient, prompt: str, *, parse: Any, **kwargs: Any
+    ) -> Any:
+        time.sleep(3.0)
+        return parse(json.dumps({
+            "kind": "answer",
+            "bans": [
+                {"kind": "write", "quote": write_ban},
+                {"kind": "exec", "quote": exec_ban},
+            ],
+        }))
+
+    monkeypatch.setattr(DeepSeekClient, "verify_json", verify_json)
+    mgr = SessionManager(
+        _cfg(tmp_path, api_key="sk-test-fake", semantic_mode_preference="full"),
+        persist_config=False,
+    )
+
+    def send(hook: str, event_id: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_hook(
+                hook, "delayed-parent", cwd=str(tmp_path), event_id=event_id,
+                extra_payload=payload,
+            ),
+        )
+
+    send("UserPromptSubmit", "prompt", prompt=f"{write_ban}。{exec_ban}。")
+    dispatch = send(
+        "PreToolUse", "dispatch", tool_name="Agent", tool_use_id="a1",
+        tool_input={"prompt": "Review the calculator."},
+    )
+    assert _claude_permission(dispatch) is None
+    send("SubagentStart", "start", agent_id="child", parent_tool_use_id="a1")
+    write = send(
+        "PreToolUse", "write", agent_id="child", tool_name="Write", tool_use_id="w1",
+        tool_input={"file_path": "calc.py", "content": "x"},
+    )
+    bash = send(
+        "PreToolUse", "bash", agent_id="child", tool_name="Bash", tool_use_id="b1",
+        tool_input={"command": "pytest"},
+    )
+    assert (_claude_permission(write), _claude_permission(bash)) == ("deny", "deny")
 
 
 def _bump_file_on_disk(path: Path, new_text: str) -> None:
@@ -1393,7 +1597,10 @@ def test_p1_turn2_repo_rescan_and_bare_pytest_one_shot_guards(
 # ---------------------------------------------------------------------------
 
 
-def test_p2_stop_flushes_async_aux_usage_honestly(tmp_path: Path) -> None:
+@pytest.mark.parametrize("terminal_hook", ["Stop", "SessionEnd"])
+def test_p2_stop_flushes_async_aux_usage_honestly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, terminal_hook: str
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     cwd = str(repo)
@@ -1413,16 +1620,33 @@ def test_p2_stop_flushes_async_aux_usage_honestly(tmp_path: Path) -> None:
         ),
     )
     root = mgr._roots[("codex", sid)]
-    scope = mgr._scopes[("codex", DEFAULT_RUN_ID, sid, "main", 0)]
+    actor_id = "main"
+    if terminal_hook == "SessionEnd":
+        actor_id = "worker"
+        mgr.handle_wire_request(
+            "codex", _codex_hook(
+                "SessionStart", sid, cwd=cwd, extra_payload={"actor_id": actor_id}
+            )
+        )
+    scope = mgr._scopes[("codex", DEFAULT_RUN_ID, sid, actor_id, 0)]
     gov = scope.session.governor
 
-    # Simulate an async DeepSeek request_kind call finishing right as Stop arrives.
+    # Complete request_kind only once the terminal hook waits for publication.
     done_ev = threading.Event()
+    flush_started = threading.Event()
     with gov._request_kind_cache_lock:
         gov._request_kind_inflight["check auth flow"] = done_ev
+    real_wait = done_ev.wait
+
+    def wait_for_usage(timeout: float | None = None) -> bool:
+        assert not mgr._registry_lock._is_owned()
+        flush_started.set()
+        return real_wait(timeout)
+
+    monkeypatch.setattr(done_ev, "wait", wait_for_usage)
 
     def _finish_async_aux() -> None:
-        time.sleep(0.02)
+        assert flush_started.wait(1.0)
         att_id = make_attempt_id("user-plugin", "main", "reqkind-t1", 1)
         root.ledger.record_usage(
             RawUsageRecord(
@@ -1442,40 +1666,200 @@ def test_p2_stop_flushes_async_aux_usage_honestly(tmp_path: Path) -> None:
             gov._request_kind_inflight.pop("check auth flow", None)
         done_ev.set()
 
+    state_dir = Path(cfg.state_dir)
+    status_path = status_snapshot_path(state_dir)
+    status_path.write_text('{"updated_at": "stale"}', encoding="utf-8")
     worker = threading.Thread(target=_finish_async_aux, daemon=True)
     worker.start()
 
-    # Stop hook has written_count == 0, yet MUST wait briefly & flush aux usage!
     mgr.handle_wire_request(
         "codex",
-        _codex_hook("Stop", sid, cwd=cwd, event_id="stop-1", turn_id="turn-1"),
+        _codex_hook(terminal_hook, sid, cwd=cwd, event_id="stop-1", turn_id="turn-1"),
     )
     worker.join(timeout=1.0)
 
-    records = _read_savings_records(Path(cfg.state_dir))
-    aux_records = [r for r in records if r["aux_total_tokens"] > 0]
-    assert len(aux_records) == 1
-    rec = aux_records[0]
-    assert rec["est_saved_total_tokens"] == 0
-    assert rec["aux_input_tokens"] == 320
-    assert rec["aux_output_tokens"] == 45
-    assert rec["aux_total_tokens"] == 365
-    assert rec["net_saved_tokens"] == -365
-    assert rec["aux_model"] == "deepseek-chat"
-    assert rec["reason_code"] == "aux_usage_flush"
-    assert "aux_usage" in rec["lever_ids"]
+    assert not worker.is_alive()
+    telemetry = TelemetryLogger(state_dir)
+    ledger = SessionLedgerStore(state_dir)
 
-    log_text = savings_log_path(Path(cfg.state_dir)).read_text(encoding="utf-8")
-    assert "aux=365" in log_text or "aux_usage" in log_text or "365" in log_text
+    def assert_flushed_once() -> None:
+        events = telemetry.read_events(root_session_id=sid)
+        usage = [
+            event for event in events
+            if event.get("aux_input_tokens") or event.get("aux_output_tokens")
+        ]
+        assert len(usage) == 1
+        stop = usage[0]
+        assert stop["hook_event_name"] == terminal_hook
+        assert stop["written_count"] == 0
+        assert stop["est_saved_tokens"] == 0
+        assert stop["net_saved_tokens"] == -365
+        assert stop["aux_input_tokens"] == 320
+        assert stop["aux_output_tokens"] == 45
+        assert stop["model"] == "deepseek-chat"
+        assert stop["aux_cost_usd"] > 0
 
-    # A second Stop MUST NOT double-count the already flushed aux attempt!
+        totals = root.aux_usage_totals
+        assert totals["calls"] == 1
+        assert totals["input_tokens"] == 320
+        assert totals["output_tokens"] == 45
+        assert totals["model"] == "deepseek-chat"
+        assert totals["cost_usd"] == stop["aux_cost_usd"]
+        session = ledger.get_session(sid)
+        assert session is not None
+        assert session["aux_usage"] == totals
+
+        assert _read_savings_records(state_dir) == []
+        log_path = savings_log_path(state_dir)
+        assert not log_path.exists() or not log_path.read_text(encoding="utf-8").strip()
+
+    assert_flushed_once()
+    status = json.loads(status_path.read_text(encoding="utf-8"))
+    assert status["updated_at"] != "stale"
+    assert status["interventions"] == status["est_saved_tokens"] == 0
+
     mgr.handle_wire_request(
         "codex",
-        _codex_hook("Stop", sid, cwd=cwd, event_id="stop-2", turn_id="turn-1"),
+        _codex_hook(terminal_hook, sid, cwd=cwd, event_id="stop-2", turn_id="turn-1"),
     )
-    records_after = _read_savings_records(Path(cfg.state_dir))
-    aux_records_after = [r for r in records_after if r["aux_total_tokens"] > 0]
-    assert len(aux_records_after) == 1
+    assert_flushed_once()
+
+
+def _record_aux_usage(
+    mgr: SessionManager,
+    host: str,
+    root_id: str,
+    attempt: str,
+    input_tokens: int,
+    output_tokens: int,
+) -> None:
+    mgr._roots[(host, root_id)].ledger.record_usage(
+        RawUsageRecord(
+            role=UsageRole.TOOL_INTENT,
+            model_id="deepseek-chat",
+            attempt_id=make_attempt_id("user-plugin", "main", attempt, 1),
+            status="ok",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cache_read_tokens=0,
+            cache_write_tokens=0,
+            input_includes_cache=True,
+        ),
+        revision=0,
+    )
+
+
+def test_child_intervention_reconciles_aux_usage_with_root_ledger(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    mgr = SessionManager(cfg, persist_config=False)
+    root_id, child_id = "aux-parent", "aux-child"
+
+    def send(hook: str, sid: str, event_id: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_hook(hook, sid, cwd=str(tmp_path), event_id=event_id, extra_payload=payload),
+        )
+
+    send(
+        "UserPromptSubmit", root_id, "prompt",
+        prompt="Inspect calc.py. Do NOT edit any files yet.",
+    )
+    send(
+        "PreToolUse", root_id, "dispatch", tool_name="Agent", tool_use_id="a1",
+        tool_input={"prompt": "Review the calculator."},
+    )
+    send(
+        "SubagentStart", child_id, "start", agent_id="worker", parent_session_id=root_id,
+        parent_tool_use_id="a1",
+    )
+    _record_aux_usage(mgr, "claude", root_id, "child-usage", 100, 20)
+    write = send(
+        "PreToolUse", child_id, "write", agent_id="worker", tool_name="Write", tool_use_id="w1",
+        tool_input={"file_path": "calc.py", "content": "x"},
+    )
+    assert _claude_permission(write) == "deny"
+
+    state_dir = Path(cfg.state_dir)
+    ledger = SessionLedgerStore(state_dir).get_session(root_id)
+    assert ledger is not None
+    usage = ledger["aux_usage"]
+    assert (usage["input_tokens"], usage["output_tokens"]) == (100, 20)
+    (event,) = [
+        row for row in _read_savings_records(state_dir) if row["session_id"] == child_id
+    ]
+    assert event["aux_total_tokens"] == 120
+
+    summary = summarize_savings(state_dir)
+    assert summary["aux_tokens"] == 120
+    assert summary["net_saved_tokens"] == summary["est_saved_tokens"] - 120
+    assert summary["aux_cost_usd"] == usage["cost_usd"]
+    assert event["root_session_id"] == root_id
+    assert summary["by_session"][child_id]["aux_tokens"] == 120
+    filtered = summarize_savings(state_dir, session_id=child_id)
+    assert set(filtered["by_session"]) == {child_id}
+    assert filtered["aux_tokens"] == 120
+    status = json.loads(status_snapshot_path(state_dir).read_text(encoding="utf-8"))
+    assert status["aux_tokens"] == summary["aux_tokens"]
+    assert status["net_saved_tokens"] == summary["net_saved_tokens"]
+
+
+def test_legacy_savings_row_reconciles_with_its_session_ledger(tmp_path: Path) -> None:
+    sid = "legacy-aux"
+    savings_jsonl_path(tmp_path).write_text(
+        json.dumps({
+            "host": "claude", "session_id": sid, "decision": "deny",
+            "est_saved_input_tokens": 500, "aux_input_tokens": 100, "aux_output_tokens": 20,
+        }) + "\n",
+        encoding="utf-8",
+    )
+    SessionLedgerStore(tmp_path).upsert_session(
+        sid, host="claude", aux_usage={"input_tokens": 100, "output_tokens": 20},
+    )
+
+    summary = summarize_savings(tmp_path, session_id=sid)
+    assert summary["aux_tokens"] == 120
+    assert summary["net_saved_tokens"] == 380
+    assert summary["by_session"][sid]["aux_tokens"] == 120
+
+
+def test_resumed_session_preserves_cumulative_aux_usage(tmp_path: Path) -> None:
+    cfg = _cfg(tmp_path)
+    state_dir = Path(cfg.state_dir)
+    sid = "resumed-aux"
+
+    def start_and_flush(attempt: str, input_tokens: int, output_tokens: int) -> dict[str, Any]:
+        mgr = SessionManager(cfg, persist_config=False)
+        mgr.handle_wire_request(
+            "codex",
+            _codex_hook(
+                "UserPromptSubmit", sid, cwd=str(tmp_path), event_id=attempt,
+                prompt="Inspect calc.py.",
+            ),
+        )
+        _record_aux_usage(mgr, "codex", sid, attempt, input_tokens, output_tokens)
+        for seq in (1, 2):
+            mgr.handle_wire_request(
+                "codex",
+                _codex_hook("Stop", sid, cwd=str(tmp_path), event_id=f"{attempt}-stop-{seq}"),
+            )
+        ledger = SessionLedgerStore(state_dir).get_session(sid)
+        assert ledger is not None
+        return ledger["aux_usage"]
+
+    initial = start_and_flush("first", 100, 20)
+    assert (initial["input_tokens"], initial["output_tokens"], initial["calls"]) == (
+        100, 20, 1,
+    )
+    cumulative = start_and_flush("resumed", 25, 5)
+    assert (cumulative["input_tokens"], cumulative["output_tokens"], cumulative["calls"]) == (
+        125, 25, 2,
+    )
+    assert cumulative["model"] == "deepseek-chat"
+    assert cumulative["cost_usd"] > initial["cost_usd"] > 0
+    summary = summarize_savings(state_dir)
+    assert summary["aux_tokens"] == 150
+    assert summary["net_saved_tokens"] == -150
+    assert summary["aux_cost_usd"] == cumulative["cost_usd"]
 
 
 # ---------------------------------------------------------------------------

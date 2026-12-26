@@ -9,9 +9,11 @@ install added.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -20,12 +22,13 @@ import threading
 import tomllib
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 import yaml
 
 from src.harness.user_plugin.config import (
+    ConfigError,
     HostInstallRecord,
     InstallManifest,
     PluginConfig,
@@ -34,17 +37,6 @@ from src.harness.user_plugin.config import (
     resolve_state_dir,
     save_manifest,
 )
-
-try:
-    from .win_compat import (
-        _quote_cmd_arg,
-        _quote_ps_arg,
-        format_windows_hook_command,
-    )
-except ImportError:  # pragma: no cover - optional Windows compatibility helper
-    _quote_cmd_arg = None
-    _quote_ps_arg = None
-    format_windows_hook_command = None
 
 SUPPORTED_HOSTS: tuple[str, ...] = ("claude", "codex", "dsh")
 COMMON_HOOK_EVENTS: tuple[str, ...] = (
@@ -139,6 +131,19 @@ def _is_windows() -> bool:
     return os.name == "nt"
 
 
+def _quote_posix_single(text: str) -> str:
+    return "'" + text.replace("'", "'\"'\"'") + "'"
+
+
+_POWERSHELL_SINGLE_QUOTES = "'\u2018\u2019\u201a\u201b"
+_ENCODED_POWERSHELL_PREFIX = "powershell.exe -NoProfile -NonInteractive -EncodedCommand "
+_POWERSHELL_HOOK_EXIT = "; exit $LASTEXITCODE"
+
+
+def _quote_powershell_single(text: str) -> str:
+    return "'" + re.sub(f"[{_POWERSHELL_SINGLE_QUOTES}]", r"\g<0>\g<0>", text) + "'"
+
+
 def _format_hook_command(
     python_exe: str | Path,
     hook_client_path: str | Path,
@@ -147,55 +152,45 @@ def _format_hook_command(
     host: str,
     shell: str = "cmd",
 ) -> str:
-    is_win = _is_windows()
-    if is_frozen_binary_exe(python_exe):
-        if is_win:
-            exe_win = str(Path(python_exe)).replace("/", "\\")
-            state_win = str(Path(state_dir)).replace("/", "\\")
-            norm_shell = str(shell).strip().lower()
-            tokens = [exe_win, "_hook", "--host", host, "--state-dir", state_win]
-            if norm_shell in {"powershell", "pwsh"}:
-                if callable(_quote_ps_arg):
-                    return "& " + " ".join(_quote_ps_arg(tok) for tok in tokens)
-                return f'& "{exe_win}" _hook --host {host} --state-dir "{state_win}"'
-            if callable(_quote_cmd_arg):
-                return " ".join(_quote_cmd_arg(tok) for tok in tokens)
-            return f'"{exe_win}" _hook --host {host} --state-dir "{state_win}"'
-        exe_str = Path(python_exe).as_posix()
-        state_str = Path(state_dir).as_posix()
-        args = f'_hook --host {host} --state-dir "{state_str}"'
-        if host == "claude":
-            return f'"{exe_str}" {args}'
-        if " " not in exe_str:
-            return f"{exe_str} {args}"
-        return f'"{exe_str}" {args}'
-    if is_win and callable(format_windows_hook_command):
-        try:
-            return str(
-                format_windows_hook_command(
-                    python_exe,
-                    hook_client_path,
-                    state_dir,
-                    host=host,
-                    shell=shell,
-                )
-            )
-        except TypeError:
-            pass
+    frozen = is_frozen_binary_exe(python_exe)
     exe_str = Path(python_exe).as_posix()
-    client_str = Path(hook_client_path).as_posix()
     state_str = Path(state_dir).as_posix()
-    args = (
-        f'-S -I -X utf8 "{client_str}" '
-        f'--host {host} --state-dir "{state_str}"'
-    )
-    if host == "claude":
+    client_str = "" if frozen else Path(hook_client_path).as_posix()
+    entry = "_hook" if frozen else f'-S -I -X utf8 "{client_str}"'
+
+    if _is_windows():
+        ps_entry = (
+            "_hook" if frozen else f"-S -I -X utf8 {_quote_powershell_single(client_str)}"
+        )
+        ps_cmd = (
+            f"& {_quote_powershell_single(exe_str)} {ps_entry} --host {host} "
+            f"--state-dir {_quote_powershell_single(state_str)}"
+        )
+        if shell.strip().lower() in {"powershell", "pwsh"}:
+            return ps_cmd
+        if host == "claude":
+            bash_entry = (
+                "_hook" if frozen else f"-S -I -X utf8 {_quote_posix_single(client_str)}"
+            )
+            return (
+                f"{_quote_posix_single(exe_str)} {bash_entry} --host claude "
+                f"--state-dir {_quote_posix_single(state_str)}"
+            )
+        if any(char in path for path in (exe_str, client_str, state_str) for char in "%!$`"):
+            # CMD expands %variables% inside double quotes and Bash expands
+            # dollars and backticks. Keep literal paths out of both parsers.
+            script = (ps_cmd + _POWERSHELL_HOOK_EXIT).encode("utf-16-le")
+            return _ENCODED_POWERSHELL_PREFIX + base64.b64encode(script).decode("ascii")
+        # A group keeps CMD from treating the executable's opening quote
+        # as the opening quote for the entire /c command. Bash accepts it too.
+        if frozen:
+            return f'("{exe_str}" {entry} --state-dir "{state_str}" --host {host})'
+        return f'("{exe_str}" {entry} --host {host} --state-dir "{state_str}")'
+
+    args = f'{entry} --host {host} --state-dir "{state_str}"'
+    if host == "claude" or " " in exe_str:
         return f'"{exe_str}" {args}'
-    if " " not in exe_str:
-        return f"{exe_str} {args}"
-    if is_win and shell == "powershell":
-        return f'& "{exe_str}" {args}'
-    return f'"{exe_str}" {args}'
+    return f"{exe_str} {args}"
 
 
 def build_claude_hook_command(
@@ -366,19 +361,97 @@ def _detect_newline(text: str) -> str:
     return "\r\n" if "\r\n" in text else "\n"
 
 
-def _hooks_contain_command(entries: Any, cmd: str) -> bool:
+def _hooks_contain_command(entries: Any, cmd: str, *, event: str | None = None) -> bool:
     if not isinstance(entries, list):
         return False
     for wrapper in entries:
         if not isinstance(wrapper, Mapping):
             continue
+        if event in MATCHER_EVENTS and wrapper.get("matcher") not in (None, "", "*", ".*"):
+            continue
         hooks = wrapper.get("hooks")
         if not isinstance(hooks, list):
             continue
         for hook in hooks:
-            if isinstance(hook, Mapping) and hook.get("command") == cmd:
+            if (
+                isinstance(hook, Mapping)
+                and hook.get("type") == "command"
+                and hook.get("command") == cmd
+            ):
                 return True
     return False
+
+
+def _is_tokenguard_hook_command_for_host(command: str, host: str) -> bool:
+    command = command.strip()
+    encoded = command.startswith(_ENCODED_POWERSHELL_PREFIX)
+    if encoded:
+        try:
+            script = base64.b64decode(
+                command.removeprefix(_ENCODED_POWERSHELL_PREFIX), validate=True
+            ).decode("utf-16-le")
+        except ValueError:
+            return False
+        if not script.endswith(_POWERSHELL_HOOK_EXIT):
+            return False
+        command = script.removesuffix(_POWERSHELL_HOOK_EXIT)
+
+    doubled_quotes = "|".join(quote * 2 for quote in _POWERSHELL_SINGLE_QUOTES)
+    literal = rf"'((?:[^{_POWERSHELL_SINGLE_QUOTES}]|{doubled_quotes})*)'"
+    powershell = re.fullmatch(
+        rf"& {literal} (?:_hook|-S -I -X utf8 {literal}) "
+        rf"--host (claude|codex) --state-dir {literal}", command
+    )
+    if powershell:
+        exe, client, command_host, state = powershell.groups()
+        escaped_quote = rf"([{_POWERSHELL_SINGLE_QUOTES}])\1"
+        entry = "_hook" if client is None else re.sub(escaped_quote, r"\1", client)
+        tokens = [
+            re.sub(escaped_quote, r"\1", exe), entry, "--host", command_host,
+            "--state-dir", re.sub(escaped_quote, r"\1", state),
+        ]
+    elif encoded:
+        return False
+    else:
+        if host == "codex" and command.startswith("(") and command.endswith(")"):
+            command = command[1:-1]
+        command = command.removeprefix("& ")
+        # Preserve Windows separators and combine adjacent Bash quotes in one path.
+        lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+        lexer.commenters = lexer.escape = ""
+        lexer.whitespace_split = True
+        try:
+            tokens = list(lexer)
+        except ValueError:
+            return False
+    if not tokens:
+        return False
+    executable = PureWindowsPath(tokens[0]).name.lower()
+    frozen = executable.removesuffix(".exe") in {"tokenguard", "tokenguard-cli"}
+    if frozen:
+        if tokens[1:2] != ["_hook"]:
+            return False
+        args = tokens[2:]
+    else:
+        if re.fullmatch(r"(?:pythonw?(?:\d+(?:\.\d+)*)?|py)(?:\.exe)?", executable):
+            tokens = tokens[1:]
+            if executable in {"py", "py.exe"} and tokens and re.fullmatch(
+                r"-\d+(?:\.\d+)*", tokens[0]
+            ):
+                tokens = tokens[1:]
+            if tokens[:4] == ["-S", "-I", "-X", "utf8"]:
+                tokens = tokens[4:]
+        if not tokens or PureWindowsPath(tokens[0]).parts[-4:] != (
+            "src", "harness", "user_plugin", "hook_client.py"
+        ):
+            return False
+        args = tokens[1:]
+    if args == ["--host", host]:
+        return True
+    return len(args) == 4 and (
+        (args[:3] == ["--host", host, "--state-dir"] and bool(args[3]))
+        or (args[0] == "--state-dir" and bool(args[1]) and args[2:] == ["--host", host])
+    )
 
 
 def _make_hook_wrapper(event: str, cmd: str) -> dict[str, Any]:
@@ -427,7 +500,6 @@ def _install_json_hooks(
     )
     prev_by_event_cmd: dict[tuple[str, str], dict[str, Any]] = {}
     prev_created_event: dict[str, bool] = {}
-    prev_all_entries: list[dict[str, Any]] = []
     prev_created_hooks_key = False
     if previous_record is not None:
         for entry in previous_record.installed_entries:
@@ -436,14 +508,11 @@ def _install_json_hooks(
                 and entry.get("host", host) == host
                 and entry.get("event") in events
                 and _entry_is_owned(entry)
-                and isinstance(entry.get("wrapper"), Mapping)
             ):
                 ev = entry["event"]
-                entry_dict = dict(entry)
-                prev_all_entries.append(entry_dict)
                 entry_cmd = entry.get("command")
                 if isinstance(entry_cmd, str):
-                    prev_by_event_cmd[(ev, entry_cmd)] = entry_dict
+                    prev_by_event_cmd[(ev, entry_cmd)] = dict(entry)
                 if entry.get("created_event") is True:
                     prev_created_event[ev] = True
                 elif ev not in prev_created_event and "created_event" in entry:
@@ -472,16 +541,54 @@ def _install_json_hooks(
         event_entries = hooks_obj[event]
         if not isinstance(event_entries, list):
             raise ValueError(f"{target} hooks.{event} must be a JSON list")
+        stale_commands = {
+            old_cmd for ev, old_cmd in prev_by_event_cmd if ev == event and old_cmd != cmd
+        }
+        canonical = _make_hook_wrapper(event, cmd)
+        seen_canonical = False
+        kept_wrappers = []
+        for wrapper in event_entries:
+            if wrapper == canonical:
+                if seen_canonical:
+                    changed = True
+                    continue
+                seen_canonical = True
+            if not isinstance(wrapper, dict) or not isinstance(wrapper.get("hooks"), list):
+                kept_wrappers.append(wrapper)
+                continue
+            handlers = wrapper["hooks"]
+            kept = []
+            for handler in handlers:
+                old_cmd = handler.get("command") if isinstance(handler, Mapping) else None
+                if (
+                    isinstance(old_cmd, str)
+                    and old_cmd != cmd
+                    and handler.get("type", "command") == "command"
+                    and (
+                        old_cmd in stale_commands
+                        or _is_tokenguard_hook_command_for_host(old_cmd, host)
+                    )
+                ):
+                    continue
+                kept.append(handler)
+            if len(kept) != len(handlers):
+                changed = True
+                if kept:
+                    wrapper["hooks"] = kept
+                else:
+                    continue
+            kept_wrappers.append(wrapper)
+        event_entries = hooks_obj[event] = kept_wrappers
+
         prev_same = prev_by_event_cmd.get((event, cmd))
-        if not _hooks_contain_command(event_entries, cmd):
-            wrapper = _make_hook_wrapper(event, cmd)
-            event_entries.append(wrapper)
+        if not _hooks_contain_command(event_entries, cmd, event=event):
+            event_entries.append(canonical)
             changed = True
             created_by_tokenguard = True
             inherited_from_previous = False
-            recorded_matcher: str | None = wrapper.get("matcher")
-            recorded_wrapper: dict[str, Any] | None = wrapper
-        elif prev_same is not None:
+            recorded_matcher: str | None = canonical.get("matcher")
+            recorded_wrapper: dict[str, Any] | None = canonical
+        elif prev_same is not None and prev_same.get("wrapper") == canonical and seen_canonical:
             created_by_tokenguard = True
             inherited_from_previous = True
             recorded_wrapper = dict(prev_same["wrapper"])
@@ -508,26 +615,6 @@ def _install_json_hooks(
         }
         entry_record["host"] = host
         installed_entries.append(entry_record)
-
-    # Preserve previously owned TokenGuard entries for older commands or
-    # events that are still present in the file (e.g. across upgrades) so
-    # uninstall can still remove them cleanly.
-    recorded_pairs = {
-        (entry["event"], entry["command"]) for entry in installed_entries
-    }
-    for prev_entry in prev_all_entries:
-        prev_ev = prev_entry.get("event")
-        prev_cmd = prev_entry.get("command")
-        if not (isinstance(prev_ev, str) and isinstance(prev_cmd, str)):
-            continue
-        if (prev_ev, prev_cmd) in recorded_pairs:
-            continue
-        if _hooks_contain_command(hooks_obj.get(prev_ev), prev_cmd):
-            preserved = dict(prev_entry)
-            preserved["inherited_from_previous"] = True
-            preserved["host"] = host
-            installed_entries.append(preserved)
-            recorded_pairs.add((prev_ev, prev_cmd))
 
     if changed:
         backup = _ensure_backup(target, backups)
@@ -949,6 +1036,7 @@ def _expected_codex_hook_keys(hooks_json: Path, cmd: str) -> list[str]:
             for handler_idx, handler in enumerate(handlers):
                 if (
                     isinstance(handler, Mapping)
+                    and handler.get("type") == "command"
                     and handler.get("command") == cmd
                 ):
                     keys.append(
@@ -1118,8 +1206,14 @@ def _aggregate_codex_trust_entries(
     return "unknown", untrusted_keys
 
 
+def _codex_hooks_state(parsed: Mapping[str, Any]) -> Mapping[str, Any]:
+    hooks = parsed.get("hooks")
+    state = hooks.get("state") if isinstance(hooks, Mapping) else None
+    return state if isinstance(state, Mapping) else {}
+
+
 def _inspect_codex_hook_trust_fallback(
-    codex_home: Path, cmd: str
+    codex_home: Path, cmd: str, *, state_dir: str | Path | None = None
 ) -> dict[str, Any]:
     hooks_json = codex_home / "hooks.json"
     config_toml = codex_home / "config.toml"
@@ -1135,14 +1229,18 @@ def _inspect_codex_hook_trust_fallback(
     hooks_state: Mapping[str, Any] = {}
     if config_toml.exists():
         try:
-            parsed = tomllib.loads(_read_text_lossless(config_toml))
+            hooks_state = _codex_hooks_state(tomllib.loads(_read_text_lossless(config_toml)))
         except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError):
-            parsed = {}
-        hooks_table = parsed.get("hooks")
-        if isinstance(hooks_table, Mapping):
-            raw_state = hooks_table.get("state")
-            if isinstance(raw_state, Mapping):
-                hooks_state = raw_state
+            pass
+
+    recorded_hashes: dict[str, str] = {}
+    if state_dir is not None:
+        try:
+            record = load_manifest(state_dir).get_host("codex")
+        except ConfigError:
+            record = None
+        if record is not None and _record_matches_target(record, hooks_json, "codex"):
+            recorded_hashes = _record_owned_codex_trust_hashes(record, command=cmd)
 
     entries: list[dict[str, Any]] = []
     for key in expected_keys:
@@ -1157,16 +1255,18 @@ def _inspect_codex_hook_trust_fallback(
             if isinstance(state_entry, Mapping)
             else None
         )
-        is_trusted = (
-            enabled is True
-            and isinstance(trusted_hash, str)
-            and bool(trusted_hash.strip())
-        )
+        expected_hash = recorded_hashes.get(key)
+        if enabled is False or not isinstance(trusted_hash, str) or not trusted_hash.strip():
+            trust_status = "untrusted"
+        elif enabled is True and trusted_hash == expected_hash:
+            trust_status = "trusted"
+        else:
+            trust_status = "unknown"
         entries.append(
             {
                 "key": key,
-                "currentHash": trusted_hash if is_trusted else None,
-                "trustStatus": "trusted" if is_trusted else "untrusted",
+                "currentHash": expected_hash,
+                "trustStatus": trust_status,
                 "enabled": enabled is not False,
             }
         )
@@ -1185,6 +1285,7 @@ def _inspect_codex_hook_trust(
     *,
     clients: Mapping[str, Any] | None = None,
     timeout_s: float = _CODEX_HOOK_TRUST_RPC_TIMEOUT_S,
+    state_dir: str | Path | None = None,
 ) -> dict[str, Any]:
     hooks_json = codex_home / "hooks.json"
     if not hooks_json.exists():
@@ -1239,7 +1340,7 @@ def _inspect_codex_hook_trust(
                     "untrusted_hook_keys": untrusted_keys,
                 }
 
-    return _inspect_codex_hook_trust_fallback(codex_home, cmd)
+    return _inspect_codex_hook_trust_fallback(codex_home, cmd, state_dir=state_dir)
 
 
 def _parse_hooks_state_section_key(line: str) -> str | None:
@@ -1373,12 +1474,8 @@ def _upsert_codex_hook_trust_toml(
     else:
         existing = {}
 
-    existing_state = (
-        existing.get("hooks", {}).get("state", {})
-        if isinstance(existing.get("hooks"), Mapping)
-        else {}
-    )
-    if isinstance(existing_state, Mapping) and all(
+    existing_state = _codex_hooks_state(existing)
+    if all(
         isinstance(existing_state.get(key), Mapping)
         and existing_state[key].get("enabled") is True
         and existing_state[key].get("trusted_hash") == current_hash
@@ -1448,21 +1545,27 @@ def _upsert_codex_hook_trust_toml(
 
 def _remove_codex_hook_trust_toml(
     text: str,
-    owned_keys: set[str],
+    owned_hashes: Mapping[str, str],
     target: Path,
 ) -> tuple[str, int]:
-    if not owned_keys or not text:
+    if not owned_hashes or not text:
         return text, 0
+    existing_state = _codex_hooks_state(tomllib.loads(text))
+    owned_keys = {
+        key for key, item in existing_state.items()
+        if key in owned_hashes and isinstance(item, Mapping)
+        and item.get("trusted_hash") == owned_hashes[key]
+    }
     newline = _detect_newline(text)
     sections = _split_toml_sections(text)
     kept_sections: list[list[str]] = []
-    removed = 0
+    removed: set[str] = set()
     for section_key, lines in sections:
         if section_key is not None and section_key in owned_keys:
-            removed += 1
+            removed.add(section_key)
             continue
         kept_sections.append(lines)
-    if removed == 0:
+    if not removed:
         return text, 0
 
     while kept_sections and kept_sections[-1]:
@@ -1482,36 +1585,33 @@ def _remove_codex_hook_trust_toml(
         raise ValueError(
             f"Invalid TOML produced while cleaning {target}: {exc}"
         ) from exc
-    hooks_tbl = validated.get("hooks")
-    state_tbl = (
-        hooks_tbl.get("state") if isinstance(hooks_tbl, Mapping) else None
-    )
-    if isinstance(state_tbl, Mapping):
-        remaining = owned_keys.intersection(state_tbl.keys())
-        if remaining:
-            raise ValueError(
-                f"Failed to remove TokenGuard hook trust keys from {target}: "
-                f"{sorted(remaining)}"
-            )
-    return new_text, removed
+    remaining = removed.intersection(_codex_hooks_state(validated))
+    if remaining:
+        raise ValueError(
+            f"Failed to remove TokenGuard hook trust keys from {target}: "
+            f"{sorted(remaining)}"
+        )
+    return new_text, len(removed)
 
 
-def _record_owned_codex_trust_keys(
-    record: HostInstallRecord | None,
-) -> list[str]:
-    keys: list[str] = []
+def _record_owned_codex_trust_hashes(
+    record: HostInstallRecord | None, *, command: str | None = None
+) -> dict[str, str]:
+    hashes: dict[str, str] = {}
     if record is None:
-        return keys
+        return hashes
     for entry in record.installed_entries:
         if (
             isinstance(entry, Mapping)
             and entry.get("kind") == _CODEX_TRUST_ENTRY_KIND
             and isinstance(entry.get("key"), str)
             and entry["key"].strip()
-            and entry["key"] not in keys
+            and isinstance(entry.get("trusted_hash"), str)
+            and entry["trusted_hash"].strip()
+            and (command is None or entry.get("command") == command)
         ):
-            keys.append(entry["key"])
-    return keys
+            hashes[entry["key"]] = entry["trusted_hash"]
+    return hashes
 
 
 def _install_codex(
@@ -1526,6 +1626,10 @@ def _install_codex(
     home = _resolve_codex_home(codex_home)
     hooks_target = home / "hooks.json"
     config_toml = home / "config.toml"
+    if previous_record is not None and not _record_matches_target(
+        previous_record, hooks_target, "codex"
+    ):
+        previous_record = None
     cmd = build_codex_hook_command(
         cfg.python_exe,
         hook_client_path_for(cfg.repo_root),
@@ -1545,12 +1649,30 @@ def _install_codex(
     )
 
     clients = _detect_codex_clients()
-    owned_trust_keys = _record_owned_codex_trust_keys(previous_record)
-    trust_changed = False
     trusted_hook_keys: list[str] = []
+    existing_toml = _read_text_lossless(config_toml) if config_toml.exists() else ""
+    hooks_state = _codex_hooks_state(tomllib.loads(existing_toml))
+    recorded_hashes = _record_owned_codex_trust_hashes(previous_record)
+    current_hashes = _record_owned_codex_trust_hashes(previous_record, command=cmd)
+    current_keys = set(_expected_codex_hook_keys(hooks_target, cmd))
+    stale_hashes = {
+        key: old_hash for key, old_hash in recorded_hashes.items()
+        if key not in current_keys or current_hashes.get(key) != old_hash
+    }
+    new_toml, removed = _remove_codex_hook_trust_toml(
+        existing_toml, stale_hashes, config_toml
+    )
+    if removed:
+        hooks_state = _codex_hooks_state(tomllib.loads(new_toml))
+    owned_trust_hashes = {
+        key: old_hash for key, old_hash in current_hashes.items()
+        if key in current_keys and isinstance(hooks_state.get(key), Mapping)
+        and hooks_state[key].get("trusted_hash") == old_hash
+    }
     if trust_codex_hooks:
         trust_probe = _inspect_codex_hook_trust(home, cmd, clients=clients)
         rpc_entries: list[tuple[str, str]] = []
+        occupied = False
         if trust_probe.get("source") == "app_server_rpc":
             for item in trust_probe.get("entries", []):
                 key = item.get("key")
@@ -1561,32 +1683,48 @@ def _install_codex(
                     and isinstance(current_hash, str)
                     and current_hash.strip()
                 ):
+                    if key in hooks_state and key not in owned_trust_hashes:
+                        # This position can still hold a user's approval, even
+                        # after a TokenGuard handler has moved to that position.
+                        existing = hooks_state[key]
+                        if (
+                            isinstance(existing, Mapping)
+                            and existing.get("trusted_hash") == current_hash
+                            and existing.get("enabled") is not False
+                        ):
+                            trusted_hook_keys.append(key)
+                        else:
+                            occupied = True
+                        continue
                     rpc_entries.append((key, current_hash))
         if rpc_entries:
-            existing_toml = (
-                _read_text_lossless(config_toml)
-                if config_toml.exists()
-                else ""
+            new_toml, _ = _upsert_codex_hook_trust_toml(
+                new_toml, rpc_entries, config_toml
             )
-            new_toml, trust_changed = _upsert_codex_hook_trust_toml(
-                existing_toml, rpc_entries, config_toml
-            )
-            if trust_changed:
-                backup = _ensure_backup(config_toml, backups)
-                if backup is not None:
-                    backups.append(backup)
-                _atomic_write_text(config_toml, new_toml)
-            for key, _hash in rpc_entries:
+            for key, current_hash in rpc_entries:
                 trusted_hook_keys.append(key)
-                if key not in owned_trust_keys:
-                    owned_trust_keys.append(key)
-        else:
+                owned_trust_hashes[key] = current_hash
+        if occupied:
+            warnings.append("codex_trust_position_occupied")
+        elif not trusted_hook_keys:
             warnings.append("codex_trust_rpc_unavailable")
 
+    trust_changed = new_toml != existing_toml
+    if trust_changed:
+        backup = _ensure_backup(config_toml, backups)
+        if backup is not None:
+            backups.append(backup)
+        _atomic_write_text(config_toml, new_toml)
+
     installed_entries = list(merged["installed_entries"])
-    for key in owned_trust_keys:
+    for key, trusted_hash in owned_trust_hashes.items():
         installed_entries.append(
-            {"kind": _CODEX_TRUST_ENTRY_KIND, "key": key}
+            {
+                "kind": _CODEX_TRUST_ENTRY_KIND,
+                "key": key,
+                "trusted_hash": trusted_hash,
+                "command": cmd,
+            }
         )
 
     any_changed = bool(hooks_changed or config_changed or trust_changed)
@@ -1651,11 +1789,15 @@ def _uninstall_codex(
         legacy_drop_events=frozenset({"PostToolUseFailure"}),
     )
     trust_removed = 0
-    owned_trust_keys = set(_record_owned_codex_trust_keys(previous_record))
-    if owned_trust_keys and config_toml.exists():
+    owned_trust_hashes = (
+        _record_owned_codex_trust_hashes(previous_record)
+        if previous_record is not None and _record_matches_target(previous_record, target, "codex")
+        else {}
+    )
+    if owned_trust_hashes and config_toml.exists():
         toml_text = _read_text_lossless(config_toml)
         new_toml, trust_removed = _remove_codex_hook_trust_toml(
-            toml_text, owned_trust_keys, config_toml
+            toml_text, owned_trust_hashes, config_toml
         )
         if trust_removed > 0:
             _atomic_write_text(config_toml, new_toml)
@@ -2073,9 +2215,7 @@ def _verify_json_hooks(
     missing: list[str] = []
     for event in events:
         entries = hooks_obj.get(event)
-        if not isinstance(entries, list) or not _hooks_contain_command(
-            entries, cmd
-        ):
+        if not _hooks_contain_command(entries, cmd, event=event):
             missing.append(event)
     return True, missing, []
 
@@ -2139,7 +2279,7 @@ def verify_host_installations(
         codex_warnings.append("codex_hooks_explicitly_disabled")
     codex_clients = _detect_codex_clients()
     codex_trust = _inspect_codex_hook_trust(
-        codex_root, codex_cmd, clients=codex_clients
+        codex_root, codex_cmd, clients=codex_clients, state_dir=cfg.state_dir
     )
     hook_trust_status = str(codex_trust.get("status") or "unknown")
     untrusted_hook_keys = list(codex_trust.get("untrusted_hook_keys") or [])

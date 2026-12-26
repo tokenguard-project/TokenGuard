@@ -101,6 +101,7 @@ _NATIVE_INPUT_EVENTS = frozenset(
         "UserPromptSubmit",
         "PreCompact",
         "PostCompact",
+        "SubagentStart",
         "SubagentStop",
     }
 )
@@ -1547,6 +1548,8 @@ class CodexOnlineHookBridge:
             # A PreCompact only announces a planned compaction.  The host may
             # cancel it or fail before completion, so it must never turn into a
             # reset: nothing is cleared without the PostCompact credential.
+            return {}, []
+        if ev.hook_event_name == "SubagentStart":
             return {}, []
         if ev.hook_event_name == "SubagentStop":
             session.boundary(turn=ev.turn_id, kind="turn_end")

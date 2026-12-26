@@ -171,7 +171,7 @@ def sanitize_active_response(
         sanitized = normalized
         body = sanitized
 
-    if canonical == "claude" and event_name == "Stop":
+    if canonical == "claude" and event_name in {"Stop", "SubagentStop"}:
         had_output = bool(body.get("output"))
         had_deliveries = bool(normalized.get("delivery_ids")) or bool(
             normalized.get("written_delivery_ids")
@@ -185,7 +185,7 @@ def sanitize_active_response(
         meta["suppressed_stop_block"] = had_output or had_deliveries
         return sanitized, meta
 
-    if canonical == "codex" and event_name == "Stop":
+    if canonical == "codex" and event_name in {"Stop", "SubagentStop"}:
         specific = body.get("hookSpecificOutput")
         blocked = body.get("decision") == "block" or (
             isinstance(specific, Mapping)

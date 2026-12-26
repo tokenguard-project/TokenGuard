@@ -1051,7 +1051,6 @@ def test_installer_windows_hook_command_cmd_vs_powershell_and_win_compat(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(installer, "_is_windows", lambda: True)
-    monkeypatch.setattr(installer, "format_windows_hook_command", None)
 
     cmd_default = installer.build_codex_hook_command(
         "C:/Program Files/Python311/python.exe",
@@ -1059,7 +1058,8 @@ def test_installer_windows_hook_command_cmd_vs_powershell_and_win_compat(
         "C:/Users/me/.tokenguard",
     )
     assert not cmd_default.startswith("& ")
-    assert cmd_default.startswith('"C:/Program Files/Python311/python.exe"')
+    assert '"C:/Program Files/Python311/python.exe"' in cmd_default
+    assert cmd_default.startswith("(") and cmd_default.endswith(")")
 
     cmd_ps = installer.build_codex_hook_command(
         "C:/Program Files/Python311/python.exe",
@@ -1067,29 +1067,14 @@ def test_installer_windows_hook_command_cmd_vs_powershell_and_win_compat(
         "C:/Users/me/.tokenguard",
         shell="powershell",
     )
-    assert cmd_ps.startswith('& "C:/Program Files/Python311/python.exe"')
+    assert cmd_ps.startswith("& 'C:/Program Files/Python311/python.exe'")
 
-    calls: list[dict[str, Any]] = []
-
-    def _fake_win_compat(
-        python_exe: Any,
-        hook_client_path: Any,
-        state_dir: Any,
-        *,
-        host: str,
-        shell: str = "cmd",
-    ) -> str:
-        calls.append({"host": host, "shell": shell})
-        return f"CUSTOM_WIN_CMD {host} {shell}"
-
-    monkeypatch.setattr(
-        installer, "format_windows_hook_command", _fake_win_compat
+    cmd_claude = installer.build_claude_hook_command(
+        "C:/Program Files/Python311/python.exe",
+        "C:/repo/hook_client.py",
+        "C:/Users/me/.tokenguard",
     )
-    assert (
-        installer.build_codex_hook_command("py", "hc.py", "state", shell="cmd")
-        == "CUSTOM_WIN_CMD codex cmd"
-    )
-    assert calls == [{"host": "codex", "shell": "cmd"}]
+    assert cmd_claude.startswith("'C:/Program Files/Python311/python.exe'")
 
 
 # ---------------------------------------------------------------------------

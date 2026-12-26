@@ -262,6 +262,7 @@ _SINGLE_TARGET_OPERATIONS = frozenset(
 _READ_TOOL_NAMES = frozenset(
     {"read", "read_file", "glob", "grep", "ls", "view", "list_dir", "find_files"}
 )
+_PATCH_INPUT_FIELDS = ("patch", "input", "command", "patchText")
 _WRITE_TOOL_NAMES = frozenset(
     {
         "write",
@@ -270,6 +271,7 @@ _WRITE_TOOL_NAMES = frozenset(
         "edit_file",
         "multiedit",
         "notebookedit",
+        "notebook_edit",
         "apply_patch",
         "create_file",
         "delete_file",
@@ -1960,6 +1962,13 @@ class ExplicitConstraintProof:
 
 
 @dataclass(frozen=True)
+class _StructuredBan(Ban):
+    """A validated ban whose paths are relative to the issuing workspace."""
+
+    origin_cwd: str | None = None
+
+
+@dataclass(frozen=True)
 class IntentSnapshot:
     """Authoritative governor-owned dual-intent snapshot for the current scope."""
 
@@ -1974,6 +1983,37 @@ class IntentSnapshot:
     lifted_constraint_ids: tuple[str, ...] = ()
     lifted_scopes: tuple[str, ...] = ()
     turn_relation: str = "new"
+    structured_bans: tuple[_StructuredBan, ...] = ()
+    structured_bans_authoritative: bool = False
+    structured_bans_event_id: str = ""
+    published_epoch: int = 0
+
+
+def _structured_bans_from_parsed(
+    raw_bans: Sequence[Mapping[str, Any]],
+    *,
+    origin_cwd: str | None,
+    previous_bans: Sequence[_StructuredBan],
+) -> tuple[_StructuredBan, ...]:
+    previous_by_scope = {
+        replace(ban, origin_cwd=None): ban for ban in previous_bans if ban.origin_cwd
+    }
+    # Ban.__post_init__ computes the canonical ID used by the balance loop.
+    bans = []
+    for raw in raw_bans:
+        ban = _StructuredBan(
+            kind=raw["kind"],
+            quote=raw["quote"],
+            paths=tuple(raw["paths"]),
+            only=tuple(raw["only"]),
+            runs=frozenset(raw["runs"]),
+        )
+        if ban in previous_by_scope:
+            ban = previous_by_scope[ban]
+        elif origin_cwd and (ban.paths or ban.only):
+            ban = replace(ban, origin_cwd=origin_cwd)
+        bans.append(ban)
+    return tuple(bans)
 
 
 def _valid_config_digest(value: object) -> str | None:
@@ -2407,7 +2447,7 @@ class OnlineGovernor:
             if lever_names
             else None
         )
-        self._request_kind_cache_lock = threading.Lock()
+        self._request_kind_cache_lock = threading.RLock()
         self._request_kind_cache: dict[
             tuple[int, int, str, str], tuple[dict[str, Any] | None, str, str]
         ] = {}
@@ -2415,12 +2455,17 @@ class OnlineGovernor:
             tuple[int, int, str, str], threading.Event
         ] = {}
         self._request_kind_status: dict[tuple[int, int, str, str], str] = {}
+        self._turn_prefetch: (
+            tuple[tuple[int, int, str, str], threading.Thread] | None
+        ) = None
+        self._ban_publication_deadlines: dict[tuple[int, int, str, str], float] = {}
         # P0-4 / P1-4: single authoritative dual-intent snapshot owned by
         # the governor; async workers publish immutable snapshots that are
         # atomically applied on scope entry only when (generation, epoch) match.
         self._inherited_parent_bans: list[Ban] = []
         self._parent_constraints: tuple[str, ...] = ()
         self._intent_snapshot: IntentSnapshot = IntentSnapshot()
+        self._intent_workspace_cwd: str | None = None
         self._intent_revision: int = 0
         self._published_intent_snapshot: (
             tuple[int, int, IntentSnapshot, bool] | None
@@ -3363,6 +3408,7 @@ class OnlineGovernor:
                 save_pending=True,
             )
 
+        self._await_v30_bans(tool_name, tool_input, cwd, path_platform)
         e2_floor_allowed = (
             "pre_tool_deny" in self._host_capabilities
             and attempt_id not in self._started_attempts
@@ -4342,13 +4388,36 @@ class OnlineGovernor:
         )
 
     @staticmethod
+    def _constraint_path_key(
+        raw: str, *, cwd: str | None, path_platform: Platform | None
+    ) -> str:
+        """Resolve lexical parent segments for constraint matching."""
+        path = raw.strip()
+        invalid = ("\x00", "\x1f")
+        if not path or any(char in path for char in invalid):
+            return ""
+        platform = path_platform or (
+            "windows" if PureWindowsPath(cwd or path).drive else "posix"
+        )
+        paths = ntpath if platform == "windows" else posixpath
+        if platform == "windows" and ntpath.splitdrive(path)[0] and not ntpath.isabs(path):
+            # Drive-relative paths depend on per-drive state.
+            return ""
+        if cwd and not any(char in cwd for char in invalid):
+            base = tool_path_key(paths.normpath(cwd.strip()), path_platform=platform)
+            if base:
+                path = paths.join(base, path)
+        return tool_path_key(paths.normpath(path), path_platform=platform)
+
+    @classmethod
     def _normalize_constraint_path(
+        cls,
         raw: str, *, cwd: str | None, path_platform: Platform | None
     ) -> str:
         cleaned = raw.strip().lstrip("`'\"").rstrip("`'\".,;:)")
         if not cleaned:
             return ""
-        key = tool_path_key(cleaned, cwd=cwd, path_platform=path_platform)
+        key = cls._constraint_path_key(cleaned, cwd=cwd, path_platform=path_platform)
         if key:
             return key
         return cleaned.replace("\\", "/").rstrip("/")
@@ -4432,7 +4501,11 @@ class OnlineGovernor:
     ) -> dict[str, Any]:
         """Scan trusted observed user prompt events for verbatim mechanical prohibitions."""
 
-        if self._policy.focused_feedback or self._inherited_parent_bans:
+        if (
+            self._policy.focused_feedback
+            or self._inherited_parent_bans
+            or self._is_v30_dual_intent()
+        ):
             return self._read_user_bans(cwd=cwd, path_platform=path_platform)
         no_write: tuple[str, str] | None = None
         no_exec: tuple[str, str] | None = None
@@ -4540,11 +4613,9 @@ class OnlineGovernor:
     ) -> None:
         """Bind the parent's trusted prohibitions independently of delegated text."""
         self._apply_published_intent_snapshot()
-        known = {ban.constraint_id for ban in self._inherited_parent_bans}
         for ban in bans:
-            if ban.constraint_id not in known:
+            if not any(self._same_standing_ban(ban, known) for known in self._inherited_parent_bans):
                 self._inherited_parent_bans.append(replace(ban))
-                known.add(ban.constraint_id)
         self._parent_constraints = tuple(dict.fromkeys((
             *self._parent_constraints,
             *(ban.quote for ban in self._inherited_parent_bans),
@@ -4570,7 +4641,8 @@ class OnlineGovernor:
         write_lifts: set[str] = set()
         content_only_seen = False
         standing = self._scan_standing_bans_raw()
-        for ev in self._session._builder.observed_events:
+        events = self._session._builder.observed_events if self._uses_legacy_bans() else ()
+        for ev in events:
             if not self._is_trusted_user_prompt(ev):
                 continue
             text = str(
@@ -4613,13 +4685,14 @@ class OnlineGovernor:
             else:
                 exec_lifts = {cmd for cmd in exec_lifts if not ban.covers(cmd)}
         writes = [(ev_id, ban) for ev_id, ban in standing if ban.kind == "write"]
-        no_write_entry = next(
+        no_write_entry = max(
             (
                 (ev_id, ban)
                 for ev_id, ban in reversed(writes)
                 if not ban.paths and not ban.only
             ),
-            None,
+            key=lambda entry: isinstance(entry[1], _StructuredBan),
+            default=None,
         )
         return {
             "no_write": (
@@ -4631,6 +4704,9 @@ class OnlineGovernor:
                 no_write_entry[1].constraint_id
                 if no_write_entry is not None
                 else ""
+            ),
+            "structured_no_write": (
+                no_write_entry is not None and isinstance(no_write_entry[1], _StructuredBan)
             ),
             "no_exec": None,
             "exec_bans": [entry for entry in standing if entry[1].kind == "exec"],
@@ -4657,6 +4733,28 @@ class OnlineGovernor:
             return False
         places = {"cwd": cwd, "path_platform": path_platform}
 
+        if isinstance(ban, _StructuredBan):
+            platform = path_platform or (
+                "windows" if PureWindowsPath(ban.origin_cwd or cwd or target).drive else "posix"
+            )
+            target_key = self._constraint_path_key(target, cwd=cwd, path_platform=platform)
+
+            def matches(path: str) -> bool:
+                if path.strip() in {"*", "**"}:
+                    return True
+                scope_key = self._constraint_path_key(
+                    path, cwd=ban.origin_cwd, path_platform=platform
+                )
+                return bool(scope_key and (
+                    target_key == scope_key or target_key.startswith(scope_key.rstrip("/") + "/")
+                ))
+
+            return (
+                any(map(matches, ban.paths))
+                or bool(ban.only and (not target_key or not any(map(matches, ban.only))))
+                or not (ban.paths or ban.only)
+            )
+
         def named(paths: tuple[str, ...]) -> bool:
             return any(
                 self._target_is_forbidden_path(target, path, rooted=True, **places)
@@ -4665,6 +4763,8 @@ class OnlineGovernor:
 
         if ban.paths:
             return named(ban.paths) and not named(ban.only)
+        if ban.only and not self._constraint_path_key(target, **places):
+            return True
         return not (
             any(
                 self._path_matches_forbidden(target, path, rooted=True, **places)
@@ -4685,6 +4785,8 @@ class OnlineGovernor:
             "edit",
             "edit_file",
             "multiedit",
+            "notebookedit",
+            "notebook_edit",
             "str_replace_editor",
             "str_replace_based_edit_tool",
             "replace_file_content",
@@ -4703,7 +4805,7 @@ class OnlineGovernor:
         ):
             return "edit"
         if low_tool == "apply_patch":
-            patch = args.get("patch") or args.get("input") or args.get("command")
+            patch = next((args[key] for key in _PATCH_INPUT_FIELDS if args.get(key)), None)
             if isinstance(patch, str):
                 added = "*** Add File:" in patch
                 removed = "*** Delete File:" in patch
@@ -4751,7 +4853,7 @@ class OnlineGovernor:
     def _scoped_write_proof(
         self,
         constraints: Mapping[str, Any],
-        targets: list[str],
+        targets: Sequence[str | None],
         operation: str,
         *,
         cwd: str | None,
@@ -4762,11 +4864,13 @@ class OnlineGovernor:
 
         places = {"cwd": cwd, "path_platform": path_platform}
         for ev_id, ban in constraints.get("scoped_writes", ()):
-            for target in targets:
+            for target in targets or (None,):
+                if target is None and not ban.only:
+                    continue
                 if self._ban_covers_target(
-                    ban, target, operation=write_op, **places
+                    ban, target or "", operation=write_op, **places
                 ) and not any(
-                    self._path_matches_forbidden(target, lift, rooted=True, **places)
+                    target and self._path_matches_forbidden(target, lift, rooted=True, **places)
                     for lift in constraints["write_lifts"]
                 ):
                     return ExplicitConstraintProof(
@@ -4894,6 +4998,7 @@ class OnlineGovernor:
         forbidden_paths = constraints["forbidden_paths"]
         exec_lifts = constraints["exec_lifts"]
         write_lifts = constraints.get("write_lifts", frozenset())
+        structured_no_write = constraints.get("structured_no_write", False)
         if (
             no_write is None
             and no_exec is None
@@ -4939,18 +5044,19 @@ class OnlineGovernor:
                 t = self._identity_target(identity)
                 if t:
                     candidate_targets.append(t)
-            for key in ("file_path", "filePath", "path", "target_file", "filepath", "filename"):
+            for key in self._PROOF_PATH_KEYS:
                 val = args.get(key)
                 if isinstance(val, str) and val.strip():
                     candidate_targets.append(val.strip())
             if low_tool == "apply_patch":
-                for key in ("patch", "input", "command"):
+                for key in _PATCH_INPUT_FIELDS:
                     patch = args.get(key)
                     if isinstance(patch, str):
                         candidate_targets.extend(_patch_targets(patch))
             if (
                 self._policy.verified_feedback
                 and no_write is not None
+                and not structured_no_write
                 and candidate_targets
                 and not self._forbids_any_write(*no_write)
                 and all(
@@ -5055,7 +5161,7 @@ class OnlineGovernor:
                 or (cmd_class != "read_only" and _command_has_classified_write(cmd))
             )
             no_exec_id = ""
-            if self._policy.focused_feedback:
+            if self._policy.focused_feedback or self._is_v30_dual_intent():
                 matched_exec = next(
                     (
                         (ev_id, ban)
@@ -5077,6 +5183,7 @@ class OnlineGovernor:
             if (
                 self._policy.verified_feedback
                 and not self._policy.focused_feedback
+                and not self._is_v30_dual_intent()
                 and effective_no_exec is not None
                 and not _exec_ban_covers(
                     self._user_prompt_text(*effective_no_exec), cmd
@@ -5107,14 +5214,19 @@ class OnlineGovernor:
                 )
             if has_write_effect:
                 write_targets = [w["path"] for w in writes if w.get("path")]
+                scoped_targets: Sequence[str | None] = write_targets
                 no_write_targets: list[str | None] = list(write_targets)
                 first_path = writes[0]["path"] if writes else cwd
                 if self._policy.verified_feedback:
                     found = list(
                         shell_write_targets(cmd, _parse_shell_mutation_targets)
                     )
+                    scoped_targets = found
                     write_targets = [tgt for tgt in found if tgt is not None]
-                    if no_write is not None and not self._forbids_any_write(*no_write):
+                    if (
+                        no_write is not None and not structured_no_write
+                        and not self._forbids_any_write(*no_write)
+                    ):
                         # An unknown place (None) of a certain write is still a
                         # write; only a known temp-folder target is not a user file.
                         no_write_targets = [
@@ -5151,7 +5263,7 @@ class OnlineGovernor:
                             )
                 scoped = self._scoped_write_proof(
                     constraints,
-                    write_targets,
+                    scoped_targets,
                     "shell_write",
                     cwd=cwd,
                     path_platform=path_platform,
@@ -5623,7 +5735,7 @@ class OnlineGovernor:
             return (), True
         if tool == "apply_patch":
             patches: list[str] = []
-            for key in ("patch", "input", "command"):
+            for key in _PATCH_INPUT_FIELDS:
                 value = args.get(key)
                 if isinstance(value, str) and value.strip():
                     if value not in patches:
@@ -5648,16 +5760,7 @@ class OnlineGovernor:
             if tool in _WRITE_TOOL_NAMES and subcommand == "view":
                 return (), True
             paths: list[str] = []
-            for key in (
-                "file_path",
-                "filePath",
-                "path",
-                "target_file",
-                "filepath",
-                "filename",
-                "notebook_path",
-                "file",
-            ):
+            for key in (*cls._PROOF_PATH_KEYS, "file"):
                 value = args.get(key)
                 if isinstance(value, str) and value.strip():
                     cleaned = value.strip()
@@ -6424,6 +6527,7 @@ class OnlineGovernor:
         "target_file",
         "filepath",
         "filename",
+        "notebook_path",
     )
     _PROOF_WRITE_CONTENT_KEYS = ("content", "text", "new_content", "file_text")
     _PROOF_READ_SPAN_KEYS = (
@@ -8542,7 +8646,7 @@ class OnlineGovernor:
     ) -> str | None:
         if not isinstance(tool_input, Mapping):
             return None
-        for key in ("file_path", "filePath", "path", "target_file"):
+        for key in ("file_path", "filePath", "path", "target_file", "notebook_path"):
             value = tool_input.get(key)
             if isinstance(value, str) and value.strip():
                 return value
@@ -11874,7 +11978,32 @@ class OnlineGovernor:
         self._apply_published_intent_snapshot()
         return self._intent_snapshot
 
-    def _scan_standing_bans_raw(
+    def _v30_ban_client_enabled(self) -> bool:
+        semantics = getattr(self._session, "_semantics", None)
+        return (
+            self._is_v30_dual_intent()
+            and getattr(semantics, "f6_client", None) is not None
+        )
+
+    def _uses_legacy_bans(self) -> bool:
+        return not (
+            self._v30_ban_client_enabled() or self._intent_snapshot.structured_bans_authoritative
+        )
+
+    def _scan_standing_bans_raw(self) -> list[tuple[str, Ban]]:
+        if self._uses_legacy_bans():
+            return self._replay_legacy_bans()
+        snapshot = self._intent_snapshot
+        return self._structured_standing_bans(
+            snapshot.structured_bans, snapshot.structured_bans_event_id,
+        )
+
+    def _structured_standing_bans(
+        self, bans: Sequence[_StructuredBan], event_id: str,
+    ) -> list[tuple[str, Ban]]:
+        return self._include_parent_bans([(event_id or "llm-intent", ban) for ban in bans])
+
+    def _replay_legacy_bans(
         self,
         *,
         pending_lift: tuple[int, tuple[str, ...], tuple[str, ...]] | None = None,
@@ -11917,21 +12046,46 @@ class OnlineGovernor:
             ):
                 standing = [entry for entry in standing if entry[1].kind != "exec"]
             standing.extend((ev.event_id, ban) for ban in read_bans(text))
+        return self._include_parent_bans(standing)
+
+    @staticmethod
+    def _same_standing_ban(left: Ban, right: Ban) -> bool:
+        # Structured enforcement distinguishes case and workspace even when stable IDs coincide.
+        if isinstance(left, _StructuredBan) or isinstance(right, _StructuredBan):
+            return left == right
+        return left.constraint_id == right.constraint_id
+
+    def _include_parent_bans(
+        self, standing: list[tuple[str, Ban]]
+    ) -> list[tuple[str, Ban]]:
         inherited = [
             (f"parent:{ban.constraint_id}", ban) for ban in self._inherited_parent_bans
         ]
-        inherited_ids = {ban.constraint_id for _, ban in inherited}
+
+        def inherited_copy(ban: Ban, parent: Ban) -> bool:
+            # A model can echo the inherited record from its prior context.
+            if isinstance(ban, _StructuredBan) and isinstance(parent, _StructuredBan):
+                return replace(ban, origin_cwd=parent.origin_cwd) == parent
+            return self._same_standing_ban(ban, parent)
+
         return inherited + [
-            entry for entry in standing if entry[1].constraint_id not in inherited_ids
+            (event_id, ban) for event_id, ban in standing
+            if not any(inherited_copy(ban, parent) for _, parent in inherited)
         ]
 
+    def _latest_trusted_user_event(self) -> ReplayEvent | None:
+        return next((
+            ev for ev in reversed(self._session._builder.observed_events)
+            if self._is_trusted_user_prompt(ev)
+        ), None)
+
     def _latest_observed_user_prompt(self) -> str | None:
-        for ev in reversed(self._session._builder.observed_events):
-            if self._is_trusted_user_prompt(ev):
-                return self._normalize_request_kind_key(str(
-                    ev.visible_text if ev.visible_text is not None else (ev.content or "")
-                ))
-        return None
+        ev = self._latest_trusted_user_event()
+        if ev is None:
+            return None
+        return self._normalize_request_kind_key(str(
+            ev.visible_text if ev.visible_text is not None else (ev.content or "")
+        ))
 
     @staticmethod
     def _prior_context_digest(
@@ -11972,13 +12126,25 @@ class OnlineGovernor:
         prior_constraints_list: list[str] = []
         seen_c: set[str] = set()
         standing = self._scan_standing_bans_raw()
+        structured = not self._uses_legacy_bans()
         for _ev_id, ban in standing:
-            entry = (
-                f"[{ban.constraint_id}] {ban.quote}"
-                if ban.constraint_id
-                else ban.quote
-            )
-            key_c = entry.casefold()
+            if structured or isinstance(ban, _StructuredBan):
+                entry = json.dumps(
+                    {
+                        "constraint_id": ban.constraint_id,
+                        "kind": ban.kind,
+                        "quote": ban.quote,
+                        "paths": ban.paths,
+                        "only": ban.only,
+                        "runs": sorted(ban.runs),
+                    },
+                    ensure_ascii=False,
+                )
+            else:
+                entry = (
+                    f"[{ban.constraint_id}] {ban.quote}" if ban.constraint_id else ban.quote
+                )
+            key_c = entry if structured or isinstance(ban, _StructuredBan) else entry.casefold()
             if entry and key_c not in seen_c:
                 seen_c.add(key_c)
                 prior_constraints_list.append(entry)
@@ -12065,35 +12231,58 @@ class OnlineGovernor:
                 items = prior_items
         else:
             active_goal = goal_phrase(latest_message) or prior_goal
+        prior = self._intent_snapshot
         trusted = (
             epoch > 0
             and self._is_v30_dual_intent()
             and self._latest_observed_user_prompt() == latest_message
         )
-        if trusted:
-            lifted_ids, lifted_scopes = guarded_semantic_lifts(
-                latest_message,
-                (ban for _, ban in self._scan_standing_bans_raw()),
-                lifted_ids,
-                lifted_scopes,
-            )
-        else:
-            lifted_ids, lifted_scopes = (), ()
-        standing = self._scan_standing_bans_raw(
-            pending_lift=(epoch, lifted_ids, lifted_scopes)
+        raw_bans = answer.get("bans")
+        replaces_bans = (
+            trusted and answer.get("bans_status") == "valid" and isinstance(raw_bans, list)
         )
+        structured_bans = prior.structured_bans
+        bans_event_id = prior.structured_bans_event_id
+        if replaces_bans:
+            structured_bans = _structured_bans_from_parsed(
+                raw_bans, origin_cwd=self._intent_workspace_cwd, previous_bans=structured_bans,
+            )
+            user_event = self._latest_trusted_user_event()
+            bans_event_id = user_event.event_id if user_event is not None else ""
+        if not trusted or (not replaces_bans and not self._uses_legacy_bans()):
+            lifted_ids, lifted_scopes = (), ()
+        if replaces_bans or not self._uses_legacy_bans():
+            standing = self._structured_standing_bans(structured_bans, bans_event_id)
+        else:
+            if trusted:
+                lifted_ids, lifted_scopes = guarded_semantic_lifts(
+                    latest_message,
+                    (ban for _, ban in self._replay_legacy_bans()),
+                    lifted_ids,
+                    lifted_scopes,
+                )
+            standing = self._replay_legacy_bans(
+                pending_lift=(epoch, lifted_ids, lifted_scopes)
+            )
         # Deterministic entries in the prior context carry IDs. Replay the
         # current bans instead of restoring the quotes of released bans.
         prior_semantic = []
         prior_deterministic = set()
         for summary in prior_constraints:
-            if re.match(r"^\[(?:no_write|no_exec|forbidden_path):", summary):
+            if summary.startswith('{"constraint_id":'):
+                try:
+                    quote = json.loads(summary)["quote"]
+                except (ValueError, KeyError):
+                    prior_semantic.append(summary)
+                    continue
+            elif re.match(r"^\[(?:no_write|no_exec|forbidden_path):", summary):
                 quote = summary.split("] ", 1)[-1]
-                prior_deterministic.update(
-                    item.casefold() for item in constraint_summaries((quote,))
-                )
             else:
                 prior_semantic.append(summary)
+                continue
+            prior_deterministic.update(
+                item.casefold() for item in constraint_summaries((quote,))
+            )
         if raw_constraints is None:
             constraints = tuple(prior_semantic)
         constraints = constraint_summaries((
@@ -12114,6 +12303,10 @@ class OnlineGovernor:
             lifted_constraint_ids=lifted_ids,
             lifted_scopes=lifted_scopes,
             turn_relation=turn_relation,
+            structured_bans=structured_bans,
+            structured_bans_authoritative=replaces_bans or prior.structured_bans_authoritative,
+            structured_bans_event_id=bans_event_id,
+            published_epoch=epoch if trusted else prior.published_epoch,
         )
 
     def _apply_intent_snapshot_to_levers(
@@ -12170,11 +12363,12 @@ class OnlineGovernor:
                 and snapshot.revision < self._intent_snapshot.revision
             ):
                 return
-            self._intent_snapshot = snapshot
+            self._intent_snapshot = self._bind_structured_ban_paths(snapshot)
             if (
                 is_trusted_user
                 and pub_epoch > 0
                 and self._is_v30_dual_intent()
+                and self._uses_legacy_bans()
                 and (snapshot.lifted_constraint_ids or snapshot.lifted_scopes)
             ):
                 prev_ids, prev_scopes = self._semantic_ban_lifts.get(
@@ -12187,7 +12381,111 @@ class OnlineGovernor:
                     dict.fromkeys((*prev_scopes, *snapshot.lifted_scopes))
                 )
                 self._semantic_ban_lifts[pub_epoch] = (merged_ids, merged_scopes)
-            self._apply_intent_snapshot_to_levers(snapshot)
+            self._apply_intent_snapshot_to_levers(self._intent_snapshot)
+
+    def _bind_structured_ban_paths(self, snapshot: IntentSnapshot) -> IntentSnapshot:
+        cwd = self._intent_workspace_cwd
+        if not cwd:
+            return snapshot
+        bans = tuple(
+            replace(ban, origin_cwd=cwd)
+            if ban.origin_cwd is None and (ban.paths or ban.only) else ban
+            for ban in snapshot.structured_bans
+        )
+        if bans == snapshot.structured_bans:
+            return snapshot
+        return replace(snapshot, structured_bans=bans)
+
+    @staticmethod
+    def _ban_wait_timeout(semantics: Any) -> float:
+        try:
+            step_timeout = semantics.step_timeout_s
+        except AttributeError:
+            step_timeout = getattr(semantics, "timeout_s", None)
+        try:
+            return max(0.0, min(4.5, float(step_timeout or 4.5)))
+        except (TypeError, ValueError):
+            return 4.5
+
+    def _await_v30_bans(
+        self,
+        tool_name: str,
+        tool_input: Mapping[str, object] | None,
+        cwd: str | None,
+        path_platform: Platform | None,
+    ) -> None:
+        if not self._v30_ban_client_enabled():
+            return
+        if cwd and self._intent_workspace_cwd is None:
+            with self._request_kind_cache_lock:
+                if self._intent_workspace_cwd is None:
+                    self._intent_workspace_cwd = cwd
+                    self._intent_snapshot = self._bind_structured_ban_paths(self._intent_snapshot)
+        self._apply_published_intent_snapshot()
+        snapshot = self._intent_snapshot
+        epoch = self._current_user_prompt_epoch()
+        if (
+            not epoch
+            or snapshot.request_epoch != epoch
+            or snapshot.published_epoch == epoch
+        ):
+            return
+        tool = tool_name.strip().casefold()
+        if tool in _READ_TOOL_NAMES:
+            return
+        args = tool_input or {}
+        if (
+            tool in _WRITE_TOOL_NAMES
+            and str(args.get("command") or "").strip().casefold() == "view"
+        ):
+            return
+        if tool not in _WRITE_TOOL_NAMES and tool not in _SHELL_TOOL_NAMES:
+            identity = generic_tool_identity(
+                tool_name, tool_input, cwd=cwd, path_platform=path_platform
+            )
+            if identity is None or identity.operation not in {"file_edit", "shell"}:
+                return
+
+        latest = snapshot.latest_user_message
+        if not latest:
+            return
+        prior_digest = self._get_or_init_turn_prior_context(epoch)[3]
+        key = (self._scope[4], epoch, prior_digest, latest)
+        with self._request_kind_cache_lock:
+            launched = key in self._request_kind_status
+            publication = self._request_kind_inflight.get(key)
+            wait_deadline = self._ban_publication_deadlines.get(key)
+        if not launched:
+            self.prefetch_request_kind_async(latest)
+            with self._request_kind_cache_lock:
+                publication = self._request_kind_inflight.get(key)
+                wait_deadline = self._ban_publication_deadlines.get(key)
+        if publication is not None and wait_deadline is not None:
+            semantics = self._session._semantics
+            deadline = getattr(semantics, "deadline", None)
+            if callable(deadline):
+                wait_deadline = min(wait_deadline, float(deadline()))
+            remaining = wait_deadline - time.monotonic()
+            if self._hook_started_at is not None:
+                hook_elapsed = time.perf_counter() - self._hook_started_at
+                remaining = min(remaining, self._ban_wait_timeout(semantics) - hook_elapsed)
+            if remaining > 0:
+                publication.wait(timeout=remaining)
+        self._apply_published_intent_snapshot()
+
+    def _set_request_kind_status(
+        self, key: tuple[int, int, str, str], status: str
+    ) -> None:
+        """Record status and evict finished turns under the request-kind lock."""
+        self._request_kind_status[key] = status
+        if len(self._request_kind_status) <= 32:
+            return
+        terminal = {"answered", "done", "error", "expired", "failed", "timeout"}
+        for oldest, previous in tuple(self._request_kind_status.items()):
+            if previous in terminal:
+                del self._request_kind_status[oldest]
+                if len(self._request_kind_status) <= 32:
+                    break
 
     def prefetch_request_kind_async(
         self,
@@ -12214,19 +12512,26 @@ class OnlineGovernor:
             raw_latest = self._intent_snapshot.latest_user_message
         norm_latest = self._normalize_request_kind_key(raw_latest)
         semantics = getattr(self._session, "_semantics", None)
+        dual_v30 = self._is_v30_dual_intent()
         if (
-            levers is None
-            or "request_kind" not in levers._levers
-            or not norm_latest
+            not norm_latest
             or getattr(semantics, "f6_client", None) is None
+            or (
+                not dual_v30
+                and (levers is None or "request_kind" not in levers._levers)
+            )
         ):
             return None
 
         captured_generation = self._scope[4]
         captured_epoch = current_epoch
         captured_is_trusted_user = (
-            captured_epoch > 0 and (self._latest_observed_user_prompt() is not None)
+            captured_epoch > 0 and self._latest_observed_user_prompt() == norm_latest
         )
+        if dual_v30 and (
+            not captured_is_trusted_user or not self._v30_ban_client_enabled()
+        ):
+            return None
         prior_goal, prior_items, prior_constraints, prior_digest = (
             self._get_or_init_turn_prior_context(captured_epoch)
         )
@@ -12237,16 +12542,29 @@ class OnlineGovernor:
             norm_latest,
         )
         with self._request_kind_cache_lock:
+            # The session adapter may explicitly request the worker already
+            # launched by the lifecycle hook. Hand it back once for joining.
+            if self._turn_prefetch is not None and self._turn_prefetch[0] == cache_key:
+                _, worker = self._turn_prefetch
+                self._turn_prefetch = None
+                return worker if latest_message is None else None
             if (
                 cache_key in self._request_kind_cache
                 or cache_key in self._request_kind_inflight
+                or (dual_v30 and self._request_kind_status.get(cache_key) == "failed")
             ):
                 return None
+            wait_deadline = None
+            if dual_v30:
+                wait_deadline = time.monotonic() + self._ban_wait_timeout(semantics)
+                deadline = getattr(semantics, "deadline", None)
+                if callable(deadline):
+                    wait_deadline = min(wait_deadline, float(deadline()))
+                self._ban_publication_deadlines[cache_key] = wait_deadline
             done_event = threading.Event()
             self._request_kind_inflight[cache_key] = done_event
-            self._request_kind_status[cache_key] = "pending"
+            self._set_request_kind_status(cache_key, "pending")
 
-        dual_v30 = self._is_v30_dual_intent()
         checklist_guided = bool(
             getattr(self._policy, "checklist_guided", False)
         )
@@ -12279,7 +12597,9 @@ class OnlineGovernor:
                     ):
                         # Stale async result from an older turn/generation:
                         # never overwrite newer turn state.
-                        self._request_kind_status[cache_key] = "expired"
+                        self._set_request_kind_status(cache_key, "expired")
+                    elif wait_deadline is not None and time.monotonic() >= wait_deadline:
+                        self._set_request_kind_status(cache_key, "failed")
                     elif answer is not None:
                         if len(self._request_kind_cache) >= 32:
                             oldest = next(iter(self._request_kind_cache))
@@ -12290,7 +12610,7 @@ class OnlineGovernor:
                             outcome,
                             reason,
                         )
-                        self._request_kind_status[cache_key] = "answered"
+                        self._set_request_kind_status(cache_key, "answered")
                         snapshot = self._build_snapshot_from_answer(
                             epoch=captured_epoch,
                             latest_message=norm_latest,
@@ -12306,14 +12626,15 @@ class OnlineGovernor:
                             captured_is_trusted_user,
                         )
                     else:
-                        self._request_kind_status[cache_key] = "failed"
+                        self._set_request_kind_status(cache_key, "failed")
             except Exception:  # noqa: BLE001 - prefetch must fail open
                 with self._request_kind_cache_lock:
                     if self._request_kind_status.get(cache_key) == "pending":
-                        self._request_kind_status[cache_key] = "failed"
+                        self._set_request_kind_status(cache_key, "failed")
             finally:
                 with self._request_kind_cache_lock:
                     self._request_kind_inflight.pop(cache_key, None)
+                    self._ban_publication_deadlines.pop(cache_key, None)
                 done_event.set()
 
         thread = threading.Thread(
@@ -12321,7 +12642,19 @@ class OnlineGovernor:
             name="tokenguard-reqkind-prefetch",
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except RuntimeError:
+            with self._request_kind_cache_lock:
+                self._request_kind_inflight.pop(cache_key, None)
+                self._ban_publication_deadlines.pop(cache_key, None)
+                self._set_request_kind_status(cache_key, "failed")
+            done_event.set()
+            return None
+        if dual_v30:
+            with self._request_kind_cache_lock:
+                if captured_epoch == self._intent_snapshot.request_epoch:
+                    self._turn_prefetch = (cache_key, thread)
         return thread
 
     def _staged_verify_json(
@@ -12386,11 +12719,16 @@ class OnlineGovernor:
             cached = self._request_kind_cache.get(cache_key)
             status = self._request_kind_status.get(cache_key)
             inflight = self._request_kind_inflight.get(cache_key)
+            wait_deadline = self._ban_publication_deadlines.get(cache_key)
         if cached is None and inflight is not None:
             # Tiny bounded handoff for a worker thread that already returned
             # from the LLM and is merely acquiring the cache lock (never 3s,
             # and never fires a duplicate sync LLM call if still pending).
-            inflight.wait(timeout=0.05)
+            timeout = 0.05
+            if wait_deadline is not None:
+                timeout = min(timeout, wait_deadline - time.monotonic())
+            if timeout > 0:
+                inflight.wait(timeout=timeout)
             with self._request_kind_cache_lock:
                 cached = self._request_kind_cache.get(cache_key)
                 status = self._request_kind_status.get(cache_key)
@@ -12437,7 +12775,7 @@ class OnlineGovernor:
                         outcome,
                         reason,
                     )
-                    self._request_kind_status[cache_key] = "answered"
+                    self._set_request_kind_status(cache_key, "answered")
                     if dual_v30 and (generation, epoch) == (
                         self._scope[4], self._current_user_prompt_epoch()
                     ):
@@ -12456,7 +12794,7 @@ class OnlineGovernor:
                             (self._latest_observed_user_prompt() is not None),
                         )
                 else:
-                    self._request_kind_status[cache_key] = "failed"
+                    self._set_request_kind_status(cache_key, "failed")
         # The prefetch can publish between the initial lookup and the handoff.
         self._apply_published_intent_snapshot()
         kind = answer["kind"] if answer else "unclear"
@@ -12751,7 +13089,7 @@ class OnlineGovernor:
         if low_tool in _WRITE_TOOL_NAMES:
             patched = re.findall(
                 r"^\*\*\* (?:Add|Update|Delete) File: (.+)$",
-                str(input_map.get("input") or input_map.get("patch") or ""),
+                str(input_map.get("input") or input_map.get("patch") or input_map.get("patchText") or ""),
                 re.MULTILINE,
             )
             if patched:
@@ -13414,12 +13752,12 @@ class OnlineGovernor:
                 self._balance.invalidate_targets(self.session_id, None)
         if self.proof_epoch != prior_proof_epoch:
             self._write_mutation_seq += 1
-        is_trusted_user = self._is_trusted_user_prompt(event)
-        cleaned_user_text = ""
-        prior_ctx_for_new_turn: (
-            tuple[str, tuple[str, ...], tuple[str, ...], str] | None
-        ) = None
-        if is_trusted_user:
+        if not self._is_trusted_user_prompt(event):
+            self._session.on_lifecycle_event(event)
+            return
+
+        # Keep publication and the user-epoch transition under the same lock.
+        with self._request_kind_cache_lock:
             # Fold any completed snapshot from the previous turn BEFORE we
             # advance the epoch and capture prior context for the new turn.
             self._apply_published_intent_snapshot()
@@ -13452,51 +13790,66 @@ class OnlineGovernor:
                 # Short acks/continuations keep the active request and checklist
                 # (enforced inside begin_request and set_request).
                 self._staged_levers.begin_request(cleaned_user_text)
-        self._session.on_lifecycle_event(event)
-        if is_trusted_user:
+            self._session.on_lifecycle_event(event)
             new_epoch = self._current_user_prompt_epoch()
-            with self._request_kind_cache_lock:
-                # Discard any unpublished stale snapshot from an older turn.
-                self._published_intent_snapshot = None
-                if prior_ctx_for_new_turn is not None:
-                    if len(self._turn_prior_context) >= 32:
-                        oldest = next(iter(self._turn_prior_context))
-                        self._turn_prior_context.pop(oldest, None)
-                    self._turn_prior_context[new_epoch] = prior_ctx_for_new_turn
-                prior = self._intent_snapshot
-                is_short_cont = bool(
-                    prior.active_goal
-                    and (
-                        not cleaned_user_text
-                        or _is_short_continuation_reply(cleaned_user_text)
-                    )
+            # Discard any unpublished stale snapshot from an older turn.
+            self._published_intent_snapshot = None
+            self._turn_prefetch = None
+            if len(self._turn_prior_context) >= 32:
+                oldest = next(iter(self._turn_prior_context))
+                self._turn_prior_context.pop(oldest, None)
+            self._turn_prior_context[new_epoch] = prior_ctx_for_new_turn
+            prior = self._intent_snapshot
+            if event.cwd:
+                self._intent_workspace_cwd = event.cwd
+            is_short_cont = bool(
+                prior.active_goal
+                and (
+                    not cleaned_user_text
+                    or _is_short_continuation_reply(cleaned_user_text)
                 )
-                active_goal = (
-                    prior.active_goal
-                    if is_short_cont
-                    else (goal_phrase(cleaned_user_text) or prior.active_goal)
+            )
+            active_goal = (
+                prior.active_goal
+                if is_short_cont
+                else (goal_phrase(cleaned_user_text) or prior.active_goal)
+            )
+            items = prior.items if is_short_cont else ()
+            standing = (
+                self._structured_standing_bans(
+                    prior.structured_bans, prior.structured_bans_event_id,
                 )
-                items = prior.items if is_short_cont else ()
-                standing_quotes = constraint_summaries((
-                    *(ban.quote for _, ban in self._scan_standing_bans_raw()),
-                    *self._parent_constraints,
-                ))
-                self._intent_revision += 1
-                self._intent_snapshot = IntentSnapshot(
-                    request_epoch=new_epoch,
-                    revision=self._intent_revision,
-                    active_goal=active_goal,
-                    latest_user_message=cleaned_user_text,
-                    kind="",
-                    first=(prior.first if is_short_cont else ""),
-                    items=items,
-                    constraints=standing_quotes,
-                    lifted_constraint_ids=(),
-                    lifted_scopes=(),
-                    turn_relation=("continue" if is_short_cont else "new"),
+                if not self._uses_legacy_bans()
+                else self._replay_legacy_bans()
+            )
+            standing_quotes = constraint_summaries((
+                *(ban.quote for _, ban in standing),
+                *self._parent_constraints,
+            ))
+            self._intent_revision += 1
+            self._intent_snapshot = IntentSnapshot(
+                request_epoch=new_epoch,
+                revision=self._intent_revision,
+                active_goal=active_goal,
+                latest_user_message=cleaned_user_text,
+                kind="",
+                first=(prior.first if is_short_cont else ""),
+                items=items,
+                constraints=standing_quotes,
+                lifted_constraint_ids=(),
+                lifted_scopes=(),
+                turn_relation=("continue" if is_short_cont else "new"),
+                structured_bans=prior.structured_bans,
+                structured_bans_authoritative=prior.structured_bans_authoritative,
+                structured_bans_event_id=prior.structured_bans_event_id,
+                published_epoch=prior.published_epoch,
+            )
+        if self._is_v30_dual_intent():
+            self._apply_intent_snapshot_to_levers(self._intent_snapshot)
+            if self._v30_ban_client_enabled() and cleaned_user_text:
+                self.prefetch_request_kind_async(
+                    cleaned_user_text, event_id=event.event_id
                 )
-            if self._is_v30_dual_intent():
-                self._apply_intent_snapshot_to_levers(self._intent_snapshot)
 
     # -- finalize -----------------------------------------------------------
 
@@ -14493,19 +14846,12 @@ class OnlineGovernor:
             target = self._identity_target(identity)
             if target:
                 candidates.append(target)
-        for key in (
-            "file_path",
-            "filePath",
-            "path",
-            "target_file",
-            "filepath",
-            "filename",
-        ):
+        for key in self._PROOF_PATH_KEYS:
             value = args.get(key)
             if isinstance(value, str) and value.strip():
                 candidates.append(value.strip())
         if tool == "apply_patch":
-            for key in ("patch", "input", "command"):
+            for key in _PATCH_INPUT_FIELDS:
                 patch = args.get(key)
                 if isinstance(patch, str):
                     candidates.extend(_patch_targets(patch))

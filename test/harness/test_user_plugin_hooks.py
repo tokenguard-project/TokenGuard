@@ -1254,3 +1254,76 @@ def test_fail_open_log_rotates_when_oversized(
     assert (sub_state / f"{FAIL_OPEN_LOG_FILENAME}.1").is_file()
     assert sub_log.is_file()
     assert sub_log.stat().st_size < 512
+
+
+def test_non_blocking_claude_hook_never_emits_policy_block_wording_or_subagent_stop_output(
+    live_claude_daemon: UserPluginDaemon,
+    tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+
+    from src.engine.agent_adapters.claude_online import render_claude_hook_output
+
+    for block_msg in (
+        "Policy block (not tool error): may violate user constraint.",
+        "Blocked: repeated call.",
+        "The online governor denied this call.",
+    ):
+        decision = SimpleNamespace(
+            allow_execution=False,
+            action="block_pre",
+            hit=None,
+            balance=None,
+            audit=None,
+            payload=SimpleNamespace(message=block_msg),
+        )
+        assert (
+            render_claude_hook_output(
+                decision, hook_event_name="PreToolUse", forbid_deny=True  # type: ignore[arg-type]
+            )
+            == {}
+        )
+        assert (
+            render_claude_hook_output(
+                decision, hook_event_name="SubagentStop"  # type: ignore[arg-type]
+            )
+            == {}
+        )
+        assert (
+            render_claude_hook_output(
+                decision, hook_event_name="Stop"  # type: ignore[arg-type]
+            )
+            == {}
+        )
+
+    # Live Claude hook_client subprocess: SubagentStop must emit {} cleanly.
+    _live_claude_hook(
+        live_claude_daemon,
+        tmp_path,
+        "UserPromptSubmit",
+        prompt="Inspect files. Do not edit anything.",
+    )
+    _live_claude_hook(
+        live_claude_daemon,
+        tmp_path,
+        "PreToolUse",
+        tool_name="Agent",
+        tool_use_id="ag-live-1",
+        tool_input={"prompt": "Read README", "subagent_type": "Explore"},
+    )
+    start_out = _live_claude_hook(
+        live_claude_daemon,
+        tmp_path,
+        "SubagentStart",
+        agent_id="sub-live-1",
+        agent_type="Explore",
+    )
+    assert start_out["hookSpecificOutput"]["hookEventName"] == "SubagentStart"
+    stop_out = _live_claude_hook(
+        live_claude_daemon,
+        tmp_path,
+        "SubagentStop",
+        agent_id="sub-live-1",
+        last_assistant_message="Summary ready.",
+    )
+    assert stop_out == {}
