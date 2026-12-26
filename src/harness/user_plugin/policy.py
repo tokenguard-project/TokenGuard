@@ -7,6 +7,7 @@ wrapper so a slow or failing provider can never block or crash a user hook.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import hashlib
 import json
@@ -70,9 +71,12 @@ from src.harness.user_plugin.config import (
     resolve_api_key,
 )
 
-FULL_PRESET: str = "W1-MATURE-V29"
+V29_PRESET: str = "W1-MATURE-V29"
 V30_PRESET: str = "W1-MATURE-V30"
-LOCAL_ONLY_PRESET: str = "RQ5-V29-LOCAL"
+FULL_PRESET: str = V30_PRESET
+LOCAL_ONLY_V29_PRESET: str = "RQ5-V29-LOCAL"
+LOCAL_ONLY_V30_PRESET: str = "RQ5-V30-LOCAL"
+LOCAL_ONLY_PRESET: str = LOCAL_ONLY_V30_PRESET
 DEFAULT_RUN_TIMEOUT_S: float = 3600.0
 
 _LIVE_PROVIDER_INIT_LOCK = threading.Lock()
@@ -105,21 +109,27 @@ def _run_bounded(
     kwargs: dict[str, Any],
     *,
     timeout_s: float,
+    on_finish: Callable[[], None] | None = None,
 ) -> tuple[str, Any, float]:
     """Run *fn* in a daemon thread and wait at most *timeout_s*.
 
     A daemon thread (not a ``ThreadPoolExecutor`` context) is used on purpose:
     the executor's ``__exit__`` would call ``shutdown(wait=True)`` and block
-    for the full slow call even after ``TimeoutError``.
+    for the full slow call even after ``TimeoutError``. The worker runs
+    ``on_finish`` after the call settles, including after a caller timeout.
     """
 
     holder: dict[str, Any] = {}
+    ctx = contextvars.copy_context()
 
     def _target() -> None:
         try:
-            holder["value"] = fn(*args, **kwargs)
+            holder["value"] = ctx.run(fn, *args, **kwargs)
         except BaseException as exc:  # noqa: BLE001 - fail open on any error
             holder["error"] = exc
+        finally:
+            if on_finish is not None:
+                on_finish()
 
     thread = threading.Thread(target=_target, daemon=True)
     started = time.monotonic()
@@ -490,29 +500,21 @@ def graph_context_for(
 def _is_v30_unavailable_error(exc: Exception) -> bool:
     """Return True only when *exc* indicates that V30 is not registered."""
 
-    if isinstance(exc, KeyError):
-        detail = str(exc.args[0] if exc.args else exc).strip().lower()
-        return (
-            detail in {"w1-mature-v30", "w1_mature_v30", "v30"}
-            or "w1-mature-v30" in detail
-            or "w1_mature_v30" in detail
-            or "unavailable" in detail
-            or "unknown" in detail
-        )
-    if isinstance(exc, ValueError):
-        detail = str(exc).strip().lower()
-        return (
-            detail == "invalid_stage25_variant"
-            or detail.startswith("invalid_stage25_variant")
-            or "unknown_stage25_variant" in detail
-            or "v30_unavailable" in detail
-            or "v30 unavailable" in detail
-            or (
-                "unknown" in detail
-                and any(tok in detail for tok in ("variant", "preset", "v30"))
-            )
-        )
-    return False
+    if len(exc.args) != 1 or not isinstance(exc.args[0], str):
+        return False
+    detail = exc.args[0].strip().lower()
+    if isinstance(exc, ValueError) and detail == "invalid_stage25_variant":
+        return True
+    if not isinstance(exc, (KeyError, ValueError)):
+        return False
+    name = V30_PRESET.lower()
+    if isinstance(exc, KeyError) and detail in {name, name.replace("-", "_")}:
+        return True
+    return detail in {
+        f"unknown preset: {name}",
+        f"unregistered preset: {name}",
+        f"unknown_stage25_variant: {name}",
+    }
 
 
 def _resolve_base_policy(preset: str) -> tuple[str, OnlinePolicyConfig]:
@@ -522,6 +524,8 @@ def _resolve_base_policy(preset: str) -> tuple[str, OnlinePolicyConfig]:
         except (ValueError, KeyError) as exc:
             if not _is_v30_unavailable_error(exc):
                 raise
+            base = build_stage25_policy(V29_PRESET)
+            return base.stage25_variant or V29_PRESET, base
     base = build_stage25_policy(preset)
     return base.stage25_variant or preset, base
 
@@ -575,9 +579,13 @@ def resolve_policy(
     key_configured = api_key is not None
     semantic_mode = effective_semantic_mode(cfg, environ)
     resolved_preset, base = _resolve_base_policy(cfg.preset)
+    is_v30 = base.stage25_variant == V30_PRESET
     base = apply_active_policy_overrides(cfg, base)
 
     if semantic_mode == "local_only":
+        effective_preset = (
+            LOCAL_ONLY_V30_PRESET if is_v30 else LOCAL_ONLY_V29_PRESET
+        )
         policy_config = dataclasses.replace(
             base,
             ablation_arm=AblationArm.NO_INTENT,
@@ -586,7 +594,7 @@ def resolve_policy(
             enable_exploration_drift_semantic=False,
             staged_enable_semantic=False,
             max_intent_llm_calls_per_run=0,
-            stage25_variant=LOCAL_ONLY_PRESET,
+            stage25_variant=effective_preset,
         )
         run_deadline = time.monotonic() + DEFAULT_RUN_TIMEOUT_S
         semantic_runtime = SemanticRuntime(
@@ -600,7 +608,6 @@ def resolve_policy(
             next_id=lambda: f"up_local_{uuid.uuid4().hex[:12]}",
             test_only=False,
         )
-        effective_preset = LOCAL_ONLY_PRESET
         arm = AblationArm.NO_INTENT
     else:
         assert api_key is not None
@@ -761,6 +768,9 @@ __all__ = [
     "DEFAULT_RUN_TIMEOUT_S",
     "FULL_PRESET",
     "LOCAL_ONLY_PRESET",
+    "LOCAL_ONLY_V29_PRESET",
+    "LOCAL_ONLY_V30_PRESET",
+    "V29_PRESET",
     "V30_PRESET",
     "PolicyResolution",
     "apply_active_policy_overrides",

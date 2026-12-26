@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 SCHEMA_VERSION: int = 1
-DEFAULT_PRESET: str = "W1-MATURE-V29"
+DEFAULT_PRESET: str = "W1-MATURE-V30"
 DEFAULT_API_KEY_ENV: str = "DEEPSEEK_API_KEY"
 DEFAULT_API_BASE_URL: str = "https://api.deepseek.com"
 DEFAULT_BUILTIN_API_KEY: str = ""

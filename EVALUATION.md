@@ -91,8 +91,8 @@ Verifies:
 Runs paired `observe` vs `active` arms on the multi-turn dataset in isolated temp directories and grades every arm with the external `pytest` suite:
 
 ```bash
-# Codex live paired A/B (e.g. gpt-5.6-sol)
-python -B tools/eval_demo/run_ab_eval.py --host codex --model gpt-5.6-sol
+# Codex live paired A/B (uses your configured Codex default model; pass --model <id> to override)
+python -B tools/eval_demo/run_ab_eval.py --host codex
 
 # Claude Code live paired A/B
 python -B tools/eval_demo/run_ab_eval.py --host claude
@@ -102,7 +102,7 @@ python -B tools/eval_demo/run_ab_eval.py --host claude
 
 $$\text{Net\_Savings\_Pct} = \frac{\text{Observe\_Total\_Tokens} - (\text{Active\_Main\_Tokens} + \text{Active\_Aux\_DeepSeek\_Tokens})}{\text{Observe\_Total\_Tokens}}$$
 
-**Verified Live Codex Result (`W1-MATURE-V30`, `gpt-5.6-sol`, 14 turns total)**:
+**Reference Live Codex Result (`W1-MATURE-V30`, Codex CLI, 14 turns total)**:
 - `task_01_ledger_multiturn`: `400,942 → 239,591` (**-40.24%** net tokens, `-20.6%` wall time, external pytest PASS/PASS, `fail_open=0`)
 - `task_02_readonly_to_edit_pivot`: `196,276 → 148,310` (**-24.44%** net tokens, `-16.7%` wall time, external pytest PASS/PASS, `fail_open=0`)
 - **Overall**: `597,218 → 387,901` (**-35.05%** net tokens, **-19.25%** wall time, **100% PASS**, **0 fail-opens**)

@@ -1425,3 +1425,144 @@ def test_dsh_reasoning_tokens_none_when_all_none(tmp_path: Path) -> None:
     assert snap.total_tokens == 180
     assert snap.scope_breakdown is not None
     assert snap.scope_breakdown["subagent_file_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 3-host 2026 pricing catalog, LiteLLM cache sync, family fallback & USD/CNY
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_id"),
+    [
+        ("claude-opus-5-6", "claude-opus-5-6"),
+        ("claude-opus-5-5", "claude-opus-5-5"),
+        ("claude-sonnet-5-6", "claude-sonnet-5-6"),
+        ("claude-sonnet-5-5", "claude-sonnet-5-5"),
+        ("claude-haiku-5-5", "claude-haiku-5-5"),
+        ("claude-fable-5-2", "claude-fable-5-2"),
+        ("claude-opus-4-6[1m]", "claude-opus-4-6"),
+        ("gpt-6.3-astra", "gpt-6.3-astra"),
+        ("gpt-6.2-astra", "gpt-6.2-astra"),
+        ("gpt-6.2-sol", "gpt-6.2-sol"),
+        ("gpt-6.1-sol", "gpt-6.1-sol"),
+        ("gpt-6-luna", "gpt-6-luna"),
+        ("gpt-5.4", "gpt-5.4"),
+        ("gpt-5.3-codex", "gpt-5.3-codex"),
+        ("gpt-5.2-codex", "gpt-5.2-codex"),
+        ("gpt-5.1-codex-mini", "gpt-5.1-codex-mini"),
+        ("deepseek-v4.1-flash", "deepseek-v4.1-flash"),
+        ("deepseek-flash[1m]", "deepseek-flash"),
+    ],
+)
+def test_three_host_2026_models_and_context_suffix_pricing(
+    model: str, expected_id: str
+) -> None:
+    price, source = usage_mod.resolve_model_price(model)
+    assert price is not None
+    assert source == "builtin"
+    assert price.model_id == expected_id
+    est = usage_mod.estimate_cost_dual(
+        model,
+        input_tokens=1_000_000,
+        output_tokens=1_000_000,
+        usd_to_cny_rate=6.68,
+    )
+    assert est.usd == round(price.input_per_1m + price.output_per_1m, 8)
+    assert est.cny == round(est.usd * 6.68, 8)
+    assert est.price_source == "builtin"
+
+
+def test_pricing_three_tier_resolution_litellm_cache_and_family_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_dir = tmp_path / "state"
+    fake_catalog = {
+        "claude-opus-6-0": {
+            "input_cost_per_token": 6e-6,
+            "output_cost_per_token": 30e-6,
+            "cache_read_input_token_cost": 0.3e-6,
+            "cache_creation_input_token_cost": 7.5e-6,
+        },
+        "openai/gpt-6.4-astra": {
+            "input_cost_per_token": 9e-6,
+            "output_cost_per_token": 45e-6,
+            "cache_read_input_token_cost": 0.45e-6,
+        },
+        "unrelated-vendor/foo-1": {
+            "input_cost_per_token": 1e-6,
+            "output_cost_per_token": 2e-6,
+        },
+    }
+
+    class _FakeResp:
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_exc: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps(fake_catalog).encode("utf-8")
+
+    monkeypatch.setattr(
+        usage_mod.urllib.request, "urlopen", lambda req, timeout=5.0: _FakeResp()
+    )
+
+    assert usage_mod.refresh_litellm_pricing_cache(state_dir) is True
+    cache_file = usage_mod.pricing_cache_path(state_dir)
+    assert cache_file.is_file()
+    cached_payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    assert "claude-opus-6-0" in cached_payload["models"]
+    assert "gpt-6.4-astra" in cached_payload["models"]
+    assert "foo-1" not in cached_payload["models"]
+
+    # Tier 1: LiteLLM local cache hit
+    est_cached = usage_mod.estimate_cost_dual(
+        "claude-opus-6-0",
+        input_tokens=500_000,
+        output_tokens=100_000,
+        state_dir=state_dir,
+        usd_to_cny_rate=7.0,
+    )
+    assert est_cached.price_source == "litellm_cache"
+    assert est_cached.usd == pytest.approx(6.0)
+    assert est_cached.cny == pytest.approx(42.0)
+
+    # Tier 3: Future version not in cache falls back to family rate
+    est_family = usage_mod.estimate_cost_dual(
+        "claude-sonnet-7-0",
+        input_tokens=1_000_000,
+        output_tokens=0,
+        state_dir=state_dir,
+        usd_to_cny_rate=6.68,
+    )
+    assert est_family.price_source == "family_fallback"
+    assert est_family.matched_model == "claude-sonnet-5-6"
+    assert est_family.usd == pytest.approx(2.0)
+    assert est_family.cny == pytest.approx(13.36)
+
+    # Unknown model NEVER silently falls back to DeepSeek
+    est_unknown = usage_mod.estimate_cost_dual(
+        "totally-unknown-xyz-99",
+        input_tokens=10_000,
+        output_tokens=1_000,
+        state_dir=state_dir,
+    )
+    assert est_unknown.usd is None
+    assert est_unknown.cny is None
+    assert est_unknown.price_source == "unknown"
+
+
+def test_pricing_sync_network_failure_fails_open_and_env_fx_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise OSError("offline")
+
+    monkeypatch.setattr(usage_mod.urllib.request, "urlopen", _boom)
+    assert usage_mod.refresh_litellm_pricing_cache(tmp_path / "offline") is False
+
+    monkeypatch.setenv("TOKENGUARD_USD_TO_CNY", "7.25")
+    assert usage_mod.get_usd_to_cny_rate() == pytest.approx(7.25)
+    assert usage_mod.usd_to_cny(2.0) == pytest.approx(14.5)

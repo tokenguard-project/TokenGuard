@@ -61,6 +61,10 @@ from src.harness.user_plugin.savings import (  # noqa: E402
     savings_log_path,
     summarize_savings,
 )
+from src.harness.user_plugin.telemetry import (  # noqa: E402
+    SESSIONS_FILENAME,
+    TELEMETRY_FILENAME,
+)
 from src.harness.user_plugin.usage import extract_session_usage  # noqa: E402
 
 DATASET_DIR = Path(__file__).resolve().parent / "dataset"
@@ -115,6 +119,8 @@ def _run_hook_client(
         input=json.dumps(payload, ensure_ascii=False),
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=15,
         check=False,
     )
@@ -136,19 +142,66 @@ def _fail_open_lines(state_dir: Path) -> int:
     )
 
 
-def _sum_aux_tokens(state_dir: Path) -> int:
-    path = savings_jsonl_path(state_dir)
+def _sum_jsonl_aux_tokens(path: Path) -> int:
     if not path.is_file():
         return 0
     total = 0
-    for line in path.read_text(encoding="utf-8").splitlines():
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    for line in lines:
         if not line.strip():
             continue
-        row = json.loads(line)
+        try:
+            row = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(row, dict):
+            continue
         total += int(row.get("aux_input_tokens") or 0) + int(
             row.get("aux_output_tokens") or 0
         )
     return total
+
+
+def _sum_ledger_aux_tokens(state_dir: Path) -> int:
+    path = state_dir / SESSIONS_FILENAME
+    if not path.is_file():
+        return 0
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return 0
+    if not isinstance(raw, dict):
+        return 0
+    sessions = raw.get("sessions")
+    if not isinstance(sessions, dict):
+        return 0
+    total = 0
+    for entry in sessions.values():
+        if not isinstance(entry, dict):
+            continue
+        aux = entry.get("aux_usage")
+        if not isinstance(aux, dict):
+            continue
+        total += int(aux.get("input_tokens") or 0) + int(
+            aux.get("output_tokens") or 0
+        )
+    return total
+
+
+def _sum_aux_tokens(state_dir: Path) -> int:
+    """Return total auxiliary tokens using max of telemetry, ledger, and savings.
+
+    Taking the max ensures auxiliary LLM calls from non-intervening turns
+    recorded in ``telemetry.jsonl`` or ``rq5_sessions.json`` are never
+    undercounted without double-counting events also mirrored in ``savings.jsonl``.
+    """
+    savings_total = _sum_jsonl_aux_tokens(savings_jsonl_path(state_dir))
+    telemetry_total = _sum_jsonl_aux_tokens(state_dir / TELEMETRY_FILENAME)
+    ledger_total = _sum_ledger_aux_tokens(state_dir)
+    return max(savings_total, telemetry_total, ledger_total)
 
 
 def _run_external_grading(workspace: Path, grading_test: Path) -> dict[str, Any]:
@@ -160,6 +213,8 @@ def _run_external_grading(workspace: Path, grading_test: Path) -> dict[str, Any]
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=60,
         check=False,
     )
@@ -243,7 +298,7 @@ def run_protocol_eval(dataset_dir: Path) -> dict[str, Any]:
             # --- Claude Code multi-turn protocol ---
             c_sid = "proto-claude-1"
             target_file = ws / "ledger" / "currency.py"
-            content = target_file.read_text(encoding="utf-8")
+            content = target_file.read_bytes().decode("utf-8")
 
             rc, body_u1, err = _run_hook_client(
                 "claude",
@@ -357,7 +412,7 @@ def run_protocol_eval(dataset_dir: Path) -> dict[str, Any]:
                     "session_id": c_sid,
                     "hook_event_name": "UserPromptSubmit",
                     "cwd": str(ws),
-                    "prompt": "Now implement the fix in ledger/currency.py.",
+                    "prompt": "You may edit files now. Implement the fix in ledger/currency.py.",
                 },
             )
             c_u2_ctx = (body_u2.get("hookSpecificOutput") or {}).get(
@@ -369,7 +424,7 @@ def run_protocol_eval(dataset_dir: Path) -> dict[str, Any]:
 
             # Read ledger/invoicing.py then attempt identical no-op write -> B.1 BLOCK_PRE!
             inv_file = ws / "ledger" / "invoicing.py"
-            inv_content = inv_file.read_text(encoding="utf-8")
+            inv_content = inv_file.read_bytes().decode("utf-8")
             _run_hook_client(
                 "claude",
                 state_active,
@@ -716,6 +771,27 @@ def _extract_codex_session_tokens(
     }
 
 
+def _codex_supports_bypass_hook_trust(codex_bin: str) -> bool:
+    """Probe whether *codex_bin* accepts ``--dangerously-bypass-hook-trust``."""
+    for help_args in (["exec", "--help"], ["--help"]):
+        try:
+            proc = subprocess.run(
+                [codex_bin, *help_args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if "--dangerously-bypass-hook-trust" in combined:
+            return True
+    return False
+
+
 def _run_live_codex_arm(
     task: dict[str, Any],
     dataset_dir: Path,
@@ -765,6 +841,7 @@ def _run_live_codex_arm(
         env["CODEX_HOME"] = str(codex_home)
         env["TOKENGUARD_STATE_DIR"] = str(state_dir)
 
+        bypass_hook_trust = _codex_supports_bypass_hook_trust(codex_bin)
         turn_results: list[dict[str, Any]] = []
         session_id: str | None = None
         stream_in_tok = 0
@@ -788,10 +865,10 @@ def _run_live_codex_arm(
                         "exec",
                         "--json",
                         "--dangerously-bypass-approvals-and-sandbox",
-                        "--dangerously-bypass-hook-trust",
-                        "-C",
-                        str(ws),
                     ]
+                    if bypass_hook_trust:
+                        cmd.append("--dangerously-bypass-hook-trust")
+                    cmd.extend(["-C", str(ws)])
                     if model:
                         cmd.extend(["-m", model])
                     cmd.append(prompt)
@@ -802,8 +879,9 @@ def _run_live_codex_arm(
                         "resume",
                         "--json",
                         "--dangerously-bypass-approvals-and-sandbox",
-                        "--dangerously-bypass-hook-trust",
                     ]
+                    if bypass_hook_trust:
+                        cmd.append("--dangerously-bypass-hook-trust")
                     if model:
                         cmd.extend(["-m", model])
                     cmd.extend([session_id, prompt])
@@ -815,6 +893,8 @@ def _run_live_codex_arm(
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout_s,
                     check=False,
                 )
@@ -874,8 +954,12 @@ def _run_live_codex_arm(
             "arm": arm,
             "session_id": session_id,
             "turns": turn_results,
-            "all_turns_exit_0": all(
-                t["exit_code"] == 0 and t["no_change_ok"] for t in turn_results
+            "all_turns_exit_0": (
+                len(turn_results) == len(task["turns"])
+                and all(
+                    t["exit_code"] == 0 and t["no_change_ok"]
+                    for t in turn_results
+                )
             ),
             "wall_s": total_wall,
             "main_tokens": usage["total_tokens"],
@@ -1100,6 +1184,8 @@ def _run_live_claude_arm(
                     env=env,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=timeout_s,
                     check=False,
                 )
@@ -1150,8 +1236,12 @@ def _run_live_claude_arm(
             "arm": arm,
             "session_id": session_id,
             "turns": turn_results,
-            "all_turns_exit_0": all(
-                t["exit_code"] == 0 and t["no_change_ok"] for t in turn_results
+            "all_turns_exit_0": (
+                len(turn_results) == len(task["turns"])
+                and all(
+                    t["exit_code"] == 0 and t["no_change_ok"]
+                    for t in turn_results
+                )
             ),
             "wall_s": total_wall,
             "main_tokens": main_tokens,
@@ -1265,6 +1355,11 @@ def run_live_ab_eval(
             "observe_wall_s": round(tot_obs_wall, 2),
             "active_wall_s": round(tot_act_wall, 2),
             "wall_savings_pct": overall_wall_pct,
+            "all_turns_exit_0": all(
+                r["observe"]["all_turns_exit_0"]
+                and r["active"]["all_turns_exit_0"]
+                for r in results
+            ),
             "all_grading_passed": all(
                 r["observe"]["grading"]["passed"]
                 and r["active"]["grading"]["passed"]
@@ -1314,6 +1409,7 @@ def _print_human_report(report: dict[str, Any]) -> None:
         f"({ov['net_token_savings_pct']:+.2f}%) | "
         f"wall {ov['observe_wall_s']}s -> {ov['active_wall_s']}s "
         f"({ov['wall_savings_pct']:+.2f}%) | "
+        f"turns={'PASS' if ov['all_turns_exit_0'] else 'FAIL'} | "
         f"grading={'100% PASS' if ov['all_grading_passed'] else 'FAIL'} | "
         f"fail_opens={ov['total_fail_opens']}"
     )
@@ -1375,7 +1471,8 @@ def main(argv: list[str] | None = None) -> int:
             timeout_s=args.timeout,
         )
         ok = bool(
-            report["overall"]["all_grading_passed"]
+            report["overall"]["all_turns_exit_0"]
+            and report["overall"]["all_grading_passed"]
             and report["overall"]["total_fail_opens"] == 0
         )
 

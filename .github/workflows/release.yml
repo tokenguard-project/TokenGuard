@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/update (e.g. v0.3.0)"
+        description: "Release tag to create/update (e.g. v0.3.1)"
         required: true
-        default: "v0.3.0"
+        default: "v0.3.1"
         type: string
 
 permissions:
@@ -86,6 +86,9 @@ jobs:
           WORK_DIR="$(mktemp -d)"
           tar -xzf "dist/tokenguard-eval-v${{ steps.ver.outputs.version }}-${{ matrix.platform }}.tar.gz" -C "$WORK_DIR"
           BUNDLE_DIR="${WORK_DIR}/tokenguard-eval-v${{ steps.ver.outputs.version }}-${{ matrix.platform }}"
+          for req in README.md README_ZH.md assets/wechat-group-qr.jpg; do
+            test -s "${BUNDLE_DIR}/${req}" || { echo "Missing or empty required release asset: ${req}"; exit 1; }
+          done
           python -m venv "${WORK_DIR}/venv"
           "${WORK_DIR}/venv/bin/pip" install -q "$BUNDLE_DIR"
           "${WORK_DIR}/venv/bin/tokenguard" --help > /dev/null
@@ -104,6 +107,12 @@ jobs:
             $zipPath = "dist\tokenguard-eval-v${{ steps.ver.outputs.version }}-windows.zip"
             Expand-Archive -Path $zipPath -DestinationPath $workDir -Force
             $bundleDir = Join-Path $workDir "tokenguard-eval-v${{ steps.ver.outputs.version }}-windows"
+            foreach ($req in @("README.md", "README_ZH.md", "assets\wechat-group-qr.jpg")) {
+              $reqPath = Join-Path $bundleDir $req
+              if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf) -or ((Get-Item -LiteralPath $reqPath).Length -le 0)) {
+                throw "Missing or empty required release asset: $req"
+              }
+            }
             $venvDir = Join-Path $workDir "venv"
             python -m venv $venvDir
             & "$venvDir\Scripts\pip.exe" install -q $bundleDir
@@ -179,7 +188,13 @@ jobs:
           ## TokenGuard ${TAG} — Third-Party Evaluation Release (Windows / macOS / Linux)
 
           Self-contained, deterministically packaged, CI-verified evaluation bundles for **Claude Code**, **Codex (CLI & Desktop)**, and **DSH**.
-          All 3 platform archives were built and verified natively on GitHub Actions (\`windows-latest\`, \`macos-latest\`, \`ubuntu-latest\`), including clean Python 3.11 venv installation, dual-host protocol E2E, and Windows named-pipe E2E smoke tests.
+          All 3 platform archives were built and verified natively on GitHub Actions (\`windows-latest\`, \`macos-latest\`, \`ubuntu-latest\`), including bilingual documentation (\`README.md\`, \`README_ZH.md\`, \`assets/wechat-group-qr.jpg\`), automated path-leak hygiene checks, clean Python 3.11 venv installation, dual-host protocol E2E, and Windows named-pipe E2E smoke tests.
+
+          ### Highlights in ${TAG}
+
+          - **Bilingual READMEs & Community Asset**: Bundled English (\`README.md\`) and Simplified Chinese (\`README_ZH.md\`) guides plus \`assets/wechat-group-qr.jpg\`.
+          - **Hardened V30 Non-Destructive Governance**: Deterministic \`B.1\`/\`C.1\`/\`C.2\`/\`E.2\` guards, scoped multi-turn ban lifting, Codex Desktop/CLI auto-trusted hooks, and dual-currency USD/CNY conservative savings reporting with live 3-host pricing sync.
+          - **Deterministic Packaging & Runner Hardening**: Cross-platform deterministic archive permissions, automated text-file path-leak scanning, UTF-8 safe evaluation subprocesses, and strict turn/aux-token accounting in \`run_ab_eval.py\`.
 
           ### Downloads
 

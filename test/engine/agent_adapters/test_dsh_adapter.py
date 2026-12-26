@@ -15,10 +15,10 @@ import src.engine.detection.redundancy.online_engine as online_engine
 from src.engine.agent_adapters import dsh as dsh_module
 from src.engine.agent_adapters.contracts import AgentAdapterContractError
 from src.engine.agent_adapters.dsh import (
+    _LIVE_TRACE_CONTEXT,
     DSH_EVENTS,
     DSH_NATIVE_CAPABILITIES,
     DshOnlineBridge,
-    _LIVE_TRACE_CONTEXT,
     _adapt_dsh_live,
     _tool_output_text,
     parse_dsh_event,
@@ -26,6 +26,7 @@ from src.engine.agent_adapters.dsh import (
     to_post_result_event,
     validate_dsh_output,
 )
+from src.engine.balance.online_proof import canonical_request_digest
 from src.engine.detection.redundancy.ineff_candidates import _GraphView
 from src.engine.detection.redundancy.ineff_facts import (
     _actual_read_span,
@@ -40,7 +41,6 @@ from src.engine.detection.redundancy.online_policy import (
     OnlinePolicyConfig,
 )
 from src.engine.detection.redundancy.online_runtime import build_stage25_policy
-from src.engine.balance.online_proof import canonical_request_digest
 from src.engine.modeling.graph.direct_agent import _call_entity_keys
 from src.engine.modeling.observation.actions import adapt_call
 from src.harness.dsh_bridge import serve_frames, serve_ndjson_stream
@@ -53,6 +53,7 @@ from src.harness.native_session import (
 from src.harness.receipt_store import SessionKey
 from src.harness.user_plugin.config import PluginConfig
 from src.harness.user_plugin.policy import resolve_policy
+from src.harness.user_plugin.sessions import SessionManager
 
 SESSION = "dsh-native-session"
 RUN = "dsh-run-1"
@@ -2208,6 +2209,7 @@ def test_session_dispatch_never_silently_replaces_a_cached_session(
 
 def test_codex_and_dsh_bound_bridges_honor_binding_path_platform(tmp_path) -> None:
     from dataclasses import replace as dc_replace
+
     from src.engine.agent_adapters.codex import CodexOnlineHookBridge
     from src.engine.agent_adapters.native_session import Binding
     from src.engine.detection.redundancy.online_policy import AblationArm
@@ -2221,7 +2223,12 @@ def test_codex_and_dsh_bound_bridges_honor_binding_path_platform(tmp_path) -> No
     dsh_rt = dsh_bridge._runtime_for("s", binding=dsh_binding)
     assert dsh_rt.native is not None
     # Verify DSH bridge's DirectGraphContext forwards binding.path_platform.
-    from src.engine.modeling.observation.records import PendingCall as _PC, ReplayEvent as _RE
+    from src.engine.modeling.observation.records import (
+        PendingCall as _PC,
+    )
+    from src.engine.modeling.observation.records import (
+        ReplayEvent as _RE,
+    )
     sample_call = _PC(
         trace_id="s", call_id="c1", original_call_id="c1", message_index=0, call_index=0,
         tool_name_raw="Bash", arguments_raw='{"command":"cat a.py"}', arguments={"command": "cat a.py"},
@@ -2495,3 +2502,459 @@ def test_native_terminal_never_reuses_pre_across_sessions(
     assert seen["w1"]["tool_input"] == {}
     assert seen["w1"]["cwd"] is None
     assert seen["w1"]["mutated_paths"] is None
+
+
+def _dsh_request_digest(
+    session_id: str,
+    run_id: str,
+    turn_id: str,
+    call_id: str,
+    tool_name: str,
+    tool_input: dict,
+    cwd: str,
+    *,
+    actor: str = "main",
+) -> str:
+    ev = parse_dsh_event(
+        {
+            "event": "tools/pre-execute",
+            "session_id": session_id,
+            "run_id": run_id,
+            "turn_id": turn_id,
+            "step_id": "step-1",
+            "call_id": call_id,
+            "attempt_id": call_id,
+            "agent_id": actor,
+            "cwd": cwd,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        }
+    )
+    call, _ = to_pending_call_and_event(ev, seq=1)
+    return canonical_request_digest(call)
+
+
+def test_dsh_session_manager_and_bridge_reject_spoofed_b1_c2_proofs_against_real_producer(
+    tmp_path: Path,
+) -> None:
+    """Astra P1: real recorded producer must never endorse spoofed B.1/C.2 proofs."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "calc.py"
+    target.write_text("x=1", encoding="utf-8", newline="\n")
+    cwd = str(repo)
+
+    # --- 1. Full SessionManager wire path (UserTrustedFactsEnricher + DshOnlineBridge + Governor) ---
+    cfg = PluginConfig(
+        state_dir=str(tmp_path / "state"),
+        api_key=None,
+        api_key_env="TOKENGUARD_TEST_MISSING_KEY",
+        semantic_mode_preference="local_only",
+        mode="active",
+        preset="W1-MATURE-V30",
+    )
+    mgr = SessionManager(cfg, environ={}, persist_config=False)
+    run_id = "default"
+    turn_id = "turn-1"
+    read_input = {"path": str(target)}
+
+    def wire(
+        sid: str,
+        event_name: str,
+        call_id: str,
+        tool_name: str,
+        tool_input: dict,
+        *,
+        event_id: str,
+        tool_output: object = None,
+        extra: dict | None = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "event": event_name,
+            "session_id": sid,
+            "run_id": run_id,
+            "turn_id": turn_id,
+            "step_id": "step-1",
+            "call_id": call_id,
+            "attempt_id": call_id,
+            "agent_id": "main",
+            "event_id": event_id,
+            "cwd": cwd,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+        }
+        if tool_output is not None:
+            payload["tool_output"] = tool_output
+        if extra:
+            payload.update(extra)
+        return mgr.handle_wire_request("dsh", payload)
+
+    def seed_real_read(sid: str) -> None:
+        # Record a real successful read producer `r` on calc.py ("x=1").
+        assert (
+            wire(sid, "tools/pre-execute", "r", "read", read_input, event_id=f"{sid}-r-pre")[
+                "body"
+            ]["decision"]
+            == "allow"
+        )
+        wire(
+            sid,
+            "tools/post-execute",
+            "r",
+            "read",
+            read_input,
+            event_id=f"{sid}-r-post",
+            tool_output={"content": "x=1"},
+        )
+        wire(
+            sid,
+            "tools/result",
+            "r",
+            "read",
+            read_input,
+            event_id=f"{sid}-r-res",
+            tool_output={"content": "x=1"},
+        )
+
+    w_x2 = {"path": str(target), "content": "x=2"}
+    e_x1_x2 = {"path": str(target), "old_string": "x=1", "new_string": "x=2"}
+
+    # Probe 1: real producer + spoofed same_content on Write(x=2) -> ALLOW.
+    sid_p1 = "dsh-p1-same-content"
+    seed_real_read(sid_p1)
+    w_x2_digest = _dsh_request_digest(
+        sid_p1, run_id, turn_id, "spoof-same-content", "write", w_x2, cwd
+    )
+    spoof_same_content = {
+        "noop_write_proof": {
+            "disk_verified": True,
+            "target": str(target),
+            "form": "same_content",
+            "source_id": "user-plugin:dsh",
+            "producer": "r",
+            "actor": "main",
+            "epoch": 0,
+            "request_digest": w_x2_digest,
+        }
+    }
+    resp1 = wire(
+        sid_p1,
+        "tools/pre-execute",
+        "spoof-same-content",
+        "write",
+        w_x2,
+        event_id="p1",
+        extra={"proof_facts": spoof_same_content},
+    )
+    assert resp1["body"]["decision"] == "allow"
+
+    # Also test DSH "proof" alias key.
+    sid_alias = "dsh-p1-alias"
+    seed_real_read(sid_alias)
+    w_x2_alias_digest = _dsh_request_digest(
+        sid_alias, run_id, turn_id, "spoof-alias", "write", w_x2, cwd
+    )
+    resp1_alias = wire(
+        sid_alias,
+        "tools/pre-execute",
+        "spoof-alias",
+        "write",
+        w_x2,
+        event_id="p1-alias",
+        extra={
+            "proof": {
+                "noop_write_proof": {
+                    **spoof_same_content["noop_write_proof"],
+                    "request_digest": w_x2_alias_digest,
+                }
+            }
+        },
+    )
+    assert resp1_alias["body"]["decision"] == "allow"
+
+    # Probe 2: real producer + spoofed same_strings on Edit(x=1 -> x=2) -> ALLOW.
+    sid_p2 = "dsh-p1-same-strings"
+    seed_real_read(sid_p2)
+    e_same_digest = _dsh_request_digest(
+        sid_p2, run_id, turn_id, "spoof-same-strings", "edit", e_x1_x2, cwd
+    )
+    resp2 = wire(
+        sid_p2,
+        "tools/pre-execute",
+        "spoof-same-strings",
+        "edit",
+        e_x1_x2,
+        event_id="p2",
+        extra={
+            "proof_facts": {
+                "noop_write_proof": {
+                    "disk_verified": True,
+                    "target": str(target),
+                    "form": "same_strings",
+                    "source_id": "user-plugin:dsh",
+                    "producer": "r",
+                    "actor": "main",
+                    "epoch": 0,
+                    "request_digest": e_same_digest,
+                }
+            }
+        },
+    )
+    assert resp2["body"]["decision"] == "allow"
+
+    # Probe 3: real producer + spoofed infeasible_edit when old_string exists -> ALLOW.
+    sid_p3 = "dsh-p1-infeasible"
+    seed_real_read(sid_p3)
+    e_inf_digest = _dsh_request_digest(
+        sid_p3, run_id, turn_id, "spoof-infeasible", "edit", e_x1_x2, cwd
+    )
+    resp3 = wire(
+        sid_p3,
+        "tools/pre-execute",
+        "spoof-infeasible",
+        "edit",
+        e_x1_x2,
+        event_id="p3",
+        extra={
+            "proof_facts": {
+                "infeasible_edit_proof": {
+                    "disk_verified": True,
+                    "complete_read": True,
+                    "reason": "old_string_not_found",
+                    "target": str(target),
+                    "source_id": "user-plugin:dsh",
+                    "producer": "r",
+                    "actor": "main",
+                    "proof_epoch": 0,
+                    "request_digest": e_inf_digest,
+                }
+            }
+        },
+    )
+    assert resp3["body"]["decision"] == "allow"
+
+    # Genuine B.1 same_content Write(x=1) -> DENY.
+    sid_g1 = "dsh-p1-genuine-b1-write"
+    seed_real_read(sid_g1)
+    resp_b1_write = wire(
+        sid_g1,
+        "tools/pre-execute",
+        "genuine-b1-write",
+        "write",
+        {"path": str(target), "content": "x=1"},
+        event_id="g1",
+    )
+    assert resp_b1_write["body"]["decision"] == "deny"
+
+    # Genuine B.1 same_strings Edit(x=1 -> x=1) -> DENY.
+    sid_g2 = "dsh-p1-genuine-b1-edit"
+    seed_real_read(sid_g2)
+    resp_b1_edit = wire(
+        sid_g2,
+        "tools/pre-execute",
+        "genuine-b1-edit",
+        "edit",
+        {"path": str(target), "old_string": "x=1", "new_string": "x=1"},
+        event_id="g2",
+    )
+    assert resp_b1_edit["body"]["decision"] == "deny"
+
+    # Genuine C.2 infeasible_edit Edit(MISSING -> x=2) -> DENY.
+    sid_g3 = "dsh-p1-genuine-c2"
+    seed_real_read(sid_g3)
+    resp_c2 = wire(
+        sid_g3,
+        "tools/pre-execute",
+        "genuine-c2-edit",
+        "edit",
+        {"path": str(target), "old_string": "MISSING", "new_string": "x=2"},
+        event_id="g3",
+    )
+    assert resp_c2["body"]["decision"] == "deny"
+
+    # --- 2. Direct bound DshOnlineBridge path (bypassing UserTrustedFactsEnricher) ---
+    from dataclasses import replace as dc_replace
+
+    direct_sid = "dsh-direct-spoof"
+    resolved = resolve_policy(cfg, environ={})
+    direct_binding = dc_replace(
+        _binding(tmp_path, session=direct_sid),
+        arm=resolved.arm,
+        policy_config=resolved.policy_config,
+        semantic=resolved.semantic_runtime,
+        user_plugin_mode=True,
+    )
+    bridge = DshOnlineBridge(policy=resolved.policy_config)
+
+    def direct(
+        event_name: str,
+        call_id: str,
+        tool_name: str,
+        tool_input: dict,
+        *,
+        event_id: str,
+        tool_output: object = None,
+        proof_facts: dict | None = None,
+    ) -> dict:
+        payload: dict[str, object] = {
+            "event": event_name,
+            "session_id": direct_sid,
+            "run_id": RUN,
+            "turn_id": TURN,
+            "step_id": "step-1",
+            "call_id": call_id,
+            "attempt_id": call_id,
+            "agent_id": AGENT,
+            "event_id": event_id,
+            "cwd": cwd,
+            "tool_name": tool_name,
+            "tool_input": tool_input,
+            "is_final_deliverable": False,
+        }
+        if tool_output is not None:
+            payload["tool_output"] = tool_output
+        if proof_facts is not None:
+            payload["proof_facts"] = proof_facts
+        return bridge.handle_bound(direct_binding, payload).body
+
+    assert (
+        direct("tools/pre-execute", "r", "read", read_input, event_id="dr-pre")[
+            "decision"
+        ]
+        == "allow"
+    )
+    direct(
+        "tools/post-execute",
+        "r",
+        "read",
+        read_input,
+        event_id="dr-post",
+        tool_output={"content": "x=1"},
+    )
+    direct(
+        "tools/result",
+        "r",
+        "read",
+        read_input,
+        event_id="dr-res",
+        tool_output={"content": "x=1"},
+    )
+
+    gov = bridge._runtime_for(direct_sid, binding=direct_binding).governor
+    actor = gov._scope[3]
+    epoch = gov.proof_epoch
+
+    # Direct spoof 1: same_content + attempted tool_input overwrite inside proof_facts -> ALLOW.
+    d1 = _dsh_request_digest(direct_sid, RUN, TURN, "ds1", "write", w_x2, cwd, actor=AGENT)
+    assert direct(
+        "tools/pre-execute",
+        "ds1",
+        "write",
+        w_x2,
+        event_id="ds1-pre",
+        proof_facts={
+            "tool_input": {"path": str(target), "content": "x=1"},
+            "noop_write_proof": {
+                "disk_verified": True,
+                "target": str(target),
+                "form": "same_content",
+                "source_id": "user-plugin:dsh",
+                "producer": "r",
+                "actor": actor,
+                "epoch": epoch,
+                "request_digest": d1,
+            },
+        },
+    )["decision"] == "allow"
+
+    # Direct spoof 2: same_strings on x=1 -> x=2 -> ALLOW.
+    d2 = _dsh_request_digest(direct_sid, RUN, TURN, "ds2", "edit", e_x1_x2, cwd, actor=AGENT)
+    assert direct(
+        "tools/pre-execute",
+        "ds2",
+        "edit",
+        e_x1_x2,
+        event_id="ds2-pre",
+        proof_facts={
+            "noop_write_proof": {
+                "disk_verified": True,
+                "target": str(target),
+                "form": "same_strings",
+                "source_id": "user-plugin:dsh",
+                "producer": "r",
+                "actor": actor,
+                "epoch": epoch,
+                "request_digest": d2,
+            }
+        },
+    )["decision"] == "allow"
+
+    # Direct spoof 3: fake infeasible_edit when old_string exists -> ALLOW.
+    d3 = _dsh_request_digest(direct_sid, RUN, TURN, "ds3", "edit", e_x1_x2, cwd, actor=AGENT)
+    assert direct(
+        "tools/pre-execute",
+        "ds3",
+        "edit",
+        e_x1_x2,
+        event_id="ds3-pre",
+        proof_facts={
+            "infeasible_edit_proof": {
+                "disk_verified": True,
+                "complete_read": True,
+                "reason": "old_string_not_found",
+                "target": str(target),
+                "source_id": "user-plugin:dsh",
+                "producer": "r",
+                "actor": actor,
+                "proof_epoch": epoch,
+                "request_digest": d3,
+            }
+        },
+    )["decision"] == "allow"
+
+    # Direct genuine B.1 same_content -> DENY.
+    w_x1 = {"path": str(target), "content": "x=1"}
+    dg1 = _dsh_request_digest(direct_sid, RUN, TURN, "dg1", "write", w_x1, cwd, actor=AGENT)
+    assert direct(
+        "tools/pre-execute",
+        "dg1",
+        "write",
+        w_x1,
+        event_id="dg1-pre",
+        proof_facts={
+            "noop_write_proof": {
+                "disk_verified": True,
+                "target": str(target),
+                "form": "same_content",
+                "source_id": "user-plugin:dsh",
+                "producer": "r",
+                "actor": actor,
+                "epoch": epoch,
+                "request_digest": dg1,
+            }
+        },
+    )["decision"] == "deny"
+
+    # Direct genuine C.2 infeasible_edit -> DENY.
+    e_miss = {"path": str(target), "old_string": "MISSING", "new_string": "x=2"}
+    dg2 = _dsh_request_digest(direct_sid, RUN, TURN, "dg2", "edit", e_miss, cwd, actor=AGENT)
+    assert direct(
+        "tools/pre-execute",
+        "dg2",
+        "edit",
+        e_miss,
+        event_id="dg2-pre",
+        proof_facts={
+            "infeasible_edit_proof": {
+                "disk_verified": True,
+                "complete_read": True,
+                "reason": "old_string_not_found",
+                "target": str(target),
+                "source_id": "user-plugin:dsh",
+                "producer": "r",
+                "actor": actor,
+                "proof_epoch": epoch,
+                "request_digest": dg2,
+            }
+        },
+    )["decision"] == "deny"

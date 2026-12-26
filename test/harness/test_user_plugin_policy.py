@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+import src.harness.user_plugin.policy as user_plugin_policy
 from src.engine.agent_adapters.claude_online import ClaudeOnlineHookBridge
 from src.engine.agent_adapters.codex import CodexOnlineHookBridge
 from src.engine.agent_adapters.dsh import DshOnlineBridge
@@ -35,6 +36,9 @@ from src.harness.user_plugin.observation import (
 from src.harness.user_plugin.policy import (
     FULL_PRESET,
     LOCAL_ONLY_PRESET,
+    LOCAL_ONLY_V29_PRESET,
+    LOCAL_ONLY_V30_PRESET,
+    V29_PRESET,
     V30_PRESET,
     build_user_plugin_binding,
     build_user_plugin_session,
@@ -66,7 +70,10 @@ def test_local_only_resolution_is_keyless_and_needs_no_semantic_tier(
 
     assert resolution.semantic_mode == "local_only"
     assert resolution.effective_preset == LOCAL_ONLY_PRESET
-    assert resolution.effective_preset == "RQ5-V29-LOCAL"
+    assert resolution.effective_preset == LOCAL_ONLY_V30_PRESET
+    assert resolution.effective_preset == "RQ5-V30-LOCAL"
+    assert resolution.requested_preset == FULL_PRESET == V30_PRESET
+    assert resolution.resolved_base_preset == V30_PRESET
     assert resolution.arm == AblationArm.NO_INTENT
     policy = resolution.policy_config
     assert policy.ablation_arm == AblationArm.NO_INTENT
@@ -84,6 +91,46 @@ def test_local_only_resolution_is_keyless_and_needs_no_semantic_tier(
     assert resolution.semantic_runtime.intent_provider is None
     assert resolution.semantic_runtime.f6_client is None
     assert resolution.semantic_runtime.revision == POLICY_REVISION
+
+
+def test_explicit_local_only_presets_keep_their_version_labels(tmp_path: Path) -> None:
+    for requested, base, label in (
+        (V29_PRESET, V29_PRESET, LOCAL_ONLY_V29_PRESET),
+        ("w1_mature_v29", V29_PRESET, LOCAL_ONLY_V29_PRESET),
+        (V30_PRESET, V30_PRESET, LOCAL_ONLY_PRESET),
+    ):
+        cfg = _cfg(tmp_path, preset=requested, semantic_mode_preference="local_only")
+        resolution = resolve_policy(cfg, environ={})
+
+        assert resolution.requested_preset == requested
+        assert resolution.resolved_base_preset == base
+        assert (
+            resolution.effective_preset
+            == resolution.policy_config.stage25_variant
+            == label
+        )
+
+
+def test_default_preset_does_not_swallow_internal_v30_key_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    build_policy = user_plugin_policy.build_stage25_policy
+    error = KeyError("internal_v30_policy_key")
+
+    def build_with_v30_error(preset: str) -> Any:
+        if preset == V30_PRESET:
+            raise error
+        return build_policy(preset)
+
+    monkeypatch.setattr(
+        user_plugin_policy, "build_stage25_policy", build_with_v30_error
+    )
+
+    with pytest.raises(KeyError) as caught:
+        resolve_policy(_cfg(tmp_path, preset=FULL_PRESET), environ={})
+
+    assert caught.value is error
 
 
 # ---------------------------------------------------------------------------
@@ -407,12 +454,12 @@ def test_full_mode_bounded_timeout_fail_open(tmp_path: Path) -> None:
 def test_v30_local_only_and_normalized_preset_keep_a1_observe_only(
     tmp_path: Path,
 ) -> None:
-    # Default config auto-upgrades to V30 and keeps A.1 = OBSERVE_ONLY in local_only.
+    # Default config resolves directly to V30 and keeps A.1 = OBSERVE_ONLY in local_only.
     local_cfg = _cfg(tmp_path / "local", mode="active")
     local_res = resolve_policy(local_cfg, environ={})
     assert local_res.semantic_mode == "local_only"
-    assert local_res.effective_preset == LOCAL_ONLY_PRESET
-    assert local_res.requested_preset == FULL_PRESET
+    assert local_res.effective_preset == LOCAL_ONLY_PRESET == LOCAL_ONLY_V30_PRESET
+    assert local_res.requested_preset == FULL_PRESET == V30_PRESET
     assert local_res.resolved_base_preset == V30_PRESET
     assert (
         local_res.policy_config.subtype_actions["A.1"]
@@ -427,7 +474,7 @@ def test_v30_local_only_and_normalized_preset_keep_a1_observe_only(
     )
     norm_local_res = resolve_policy(norm_local_cfg, environ={})
     assert norm_local_res.semantic_mode == "local_only"
-    assert norm_local_res.effective_preset == LOCAL_ONLY_PRESET
+    assert norm_local_res.effective_preset == LOCAL_ONLY_V30_PRESET
     assert norm_local_res.requested_preset == "w1_mature_v30"
     assert norm_local_res.resolved_base_preset == V30_PRESET
     assert (
@@ -458,12 +505,47 @@ def test_v30_local_only_and_normalized_preset_keep_a1_observe_only(
         == InterventionAction.OBSERVE_ONLY
     )
 
+    # Explicit canonical W1-MATURE-V29 resolves cleanly to V29 in both modes
+    # with zero regression (A.1 = BLOCK_PRE in active mode).
+    v29_local_cfg = _cfg(tmp_path / "v29-local", preset=V29_PRESET, mode="active")
+    v29_local_res = resolve_policy(v29_local_cfg, environ={})
+    assert v29_local_res.semantic_mode == "local_only"
+    assert v29_local_res.effective_preset == LOCAL_ONLY_V29_PRESET
+    assert v29_local_res.requested_preset == V29_PRESET
+    assert v29_local_res.resolved_base_preset == V29_PRESET
+    assert (
+        v29_local_res.policy_config.subtype_actions["A.1"]
+        == InterventionAction.BLOCK_PRE
+    )
+
+    v29_full_cfg = PluginConfig(
+        state_dir=str(tmp_path / "v29-full"),
+        preset=V29_PRESET,
+        mode="active",
+        api_key_env="TOKENGUARD_TEST_KEY",
+        semantic_timeout_ms=100,
+    )
+    v29_full_res = resolve_policy(
+        v29_full_cfg,
+        environ=environ,
+        semantic_factory=_full_runtime_factory(),
+    )
+    assert v29_full_res.semantic_mode == "full"
+    assert v29_full_res.effective_preset == V29_PRESET
+    assert v29_full_res.requested_preset == V29_PRESET
+    assert v29_full_res.resolved_base_preset == V29_PRESET
+    assert (
+        v29_full_res.policy_config.subtype_actions["A.1"]
+        == InterventionAction.BLOCK_PRE
+    )
+
     # Non-V30 explicit preset reports consistent requested/resolved metadata and keeps
     # active A.1 = BLOCK_PRE.
     v28_cfg = _cfg(tmp_path / "v28", preset="W1-MATURE-V28", mode="active")
     v28_res = resolve_policy(v28_cfg, environ={})
     assert v28_res.requested_preset == "W1-MATURE-V28"
     assert v28_res.resolved_base_preset == "W1-MATURE-V28"
+    assert v28_res.effective_preset == LOCAL_ONLY_V29_PRESET
     assert (
         v28_res.policy_config.subtype_actions["A.1"]
         == InterventionAction.BLOCK_PRE

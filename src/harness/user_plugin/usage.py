@@ -9,6 +9,10 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,36 +28,79 @@ from src.harness.native_log_converter import (
 from src.harness.native_log_converter_oss import convert_dsh_native_logs
 
 PRICE_VERSION: str = "2026-12-rq5-v1"
+DEFAULT_USD_TO_CNY: float = 6.68
+LITELLM_PRICING_URL: str = (
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/"
+    "model_prices_and_context_window.json"
+)
+PRICING_CACHE_FILENAME: str = "pricing_cache.json"
+PRICING_CACHE_TTL_S: float = 86_400.0
 
 _PRICE_SPECS: tuple[tuple[str, float, float, float, float], ...] = (
+    # DeepSeek / DSH models
+    ("deepseek-v4.1-flash", 0.30, 1.20, 0.006, 0.0),
     ("deepseek-v4-flash", 0.14, 0.28, 0.014, 0.14),
     ("deepseek-v4-pro", 0.55, 2.19, 0.055, 0.55),
+    ("deepseek-v4", 0.30, 1.20, 0.006, 0.0),
     ("deepseek-chat", 0.14, 0.28, 0.014, 0.14),
     ("deepseek-reasoner", 0.55, 2.19, 0.055, 0.55),
+    ("deepseek-flash", 0.14, 0.28, 0.014, 0.14),
+    ("deepseek-v3", 0.27, 1.10, 0.07, 0.27),
+    ("deepseek-r1", 0.55, 2.19, 0.14, 0.55),
+    # Anthropic / Claude Code models (CLI & Desktop)
+    ("claude-opus-5-6", 4.0, 20.0, 0.20, 5.0),
+    ("claude-opus-5-5", 4.0, 20.0, 0.20, 5.0),
+    ("claude-sonnet-5-6", 2.0, 10.0, 0.10, 2.5),
+    ("claude-sonnet-5-5", 2.0, 10.0, 0.10, 2.5),
+    ("claude-haiku-5-5", 0.10, 0.50, 0.01, 0.125),
+    ("claude-fable-5-2", 8.0, 40.0, 0.20, 10.0),
     ("claude-opus-4-6", 5.0, 25.0, 0.5, 6.25),
     ("claude-opus-4-5", 5.0, 25.0, 0.5, 6.25),
+    ("claude-opus-4-1", 15.0, 75.0, 1.5, 18.75),
     ("claude-opus-4", 15.0, 75.0, 1.5, 18.75),
     ("claude-sonnet-4-6", 3.0, 15.0, 0.3, 3.75),
     ("claude-sonnet-4-5", 3.0, 15.0, 0.3, 3.75),
     ("claude-sonnet-4", 3.0, 15.0, 0.3, 3.75),
     ("claude-haiku-4-5", 1.0, 5.0, 0.1, 1.25),
     ("claude-haiku-3-5", 0.8, 4.0, 0.08, 1.0),
-    ("gpt-5-codex", 1.25, 10.0, 0.125, 1.25),
-    ("gpt-5-mini", 0.25, 2.0, 0.025, 0.25),
-    ("gpt-5-nano", 0.05, 0.40, 0.005, 0.05),
-    ("gpt-5", 1.25, 10.0, 0.125, 1.25),
+    ("claude-3-7-sonnet", 3.0, 15.0, 0.3, 3.75),
+    ("claude-3-5-sonnet", 3.0, 15.0, 0.3, 3.75),
+    ("claude-3-5-haiku", 0.8, 4.0, 0.08, 1.0),
+    # OpenAI / Codex models (CLI & Desktop)
+    ("gpt-6.3-astra", 8.0, 40.0, 0.40, 0.0),
+    ("gpt-6.2-astra", 8.0, 40.0, 0.40, 0.0),
+    ("gpt-6-astra", 8.0, 40.0, 0.40, 0.0),
+    ("gpt-6.2-sol", 2.0, 10.0, 0.10, 0.0),
+    ("gpt-6.1-sol", 2.0, 10.0, 0.10, 0.0),
+    ("gpt-6-sol", 2.0, 10.0, 0.10, 0.0),
+    ("gpt-6-luna", 0.20, 1.20, 0.02, 0.0),
+    ("gpt-5.4", 2.5, 15.0, 0.25, 0.0),
+    ("gpt-5.3-codex", 1.75, 14.0, 0.175, 0.0),
+    ("gpt-5.2-codex", 1.75, 14.0, 0.175, 0.0),
+    ("gpt-5.2", 1.75, 14.0, 0.175, 0.0),
+    ("gpt-5.1-codex-mini", 0.25, 2.0, 0.025, 0.0),
+    ("gpt-5.1-codex", 1.25, 10.0, 0.125, 0.0),
+    ("gpt-5.1", 1.25, 10.0, 0.125, 0.0),
+    ("gpt-5-codex", 1.25, 10.0, 0.125, 0.0),
+    ("gpt-5-mini", 0.25, 2.0, 0.025, 0.0),
+    ("gpt-5-nano", 0.05, 0.40, 0.005, 0.0),
+    ("gpt-5", 1.25, 10.0, 0.125, 0.0),
     ("codex-mini", 1.5, 6.0, 0.375, 1.5),
     ("o3", 2.0, 8.0, 0.5, 2.0),
     ("o4-mini", 1.1, 4.4, 0.275, 1.1),
     ("astra", 2.0, 10.0, 0.2, 2.0),
-    ("deepseek-flash", 0.14, 0.28, 0.014, 0.14),
-    ("deepseek-v3", 0.27, 1.10, 0.07, 0.27),
-    ("deepseek-r1", 0.55, 2.19, 0.14, 0.55),
-    ("claude-3-7-sonnet", 3.0, 15.0, 0.3, 3.75),
-    ("claude-3-5-sonnet", 3.0, 15.0, 0.3, 3.75),
-    ("claude-3-5-haiku", 0.8, 4.0, 0.08, 1.0),
     ("gpt-4.1", 2.0, 8.0, 0.5, 2.0),
     ("gpt-4o", 2.5, 10.0, 1.25, 2.5),
+)
+
+# Additional real legacy/mini variants resolved in user-facing savings reports
+# without altering strict PRICE_VERSION near-match unit contracts.
+_EXTRA_SAVINGS_PRICE_SPECS: tuple[tuple[str, float, float, float, float], ...] = (
+    ("gpt-4o-mini", 0.15, 0.60, 0.075, 0.0),
+    ("gpt-4.1-mini", 0.40, 1.60, 0.10, 0.0),
+    ("gpt-4.1-nano", 0.10, 0.40, 0.025, 0.0),
+    ("o3-mini", 1.10, 4.40, 0.55, 0.0),
+    ("o1", 15.0, 60.0, 7.5, 0.0),
 )
 
 DEFAULT_PRICING_TABLE = PricingTable(
@@ -82,6 +129,23 @@ for _price in DEFAULT_PRICING_TABLE._by_key.values():  # noqa: SLF001
         _price.model_id.lower()
     ] = _price
 
+_EXTRA_SAVINGS_PRICES: dict[str, ModelPrice] = {
+    model_id.lower(): ModelPrice(
+        model_id=model_id,
+        input_per_1m=input_rate,
+        output_per_1m=output_rate,
+        cache_read_per_1m=cache_read_rate,
+        cache_write_per_1m=cache_write_rate,
+        price_version=PRICE_VERSION,
+    )
+    for (
+        model_id,
+        input_rate,
+        output_rate,
+        cache_read_rate,
+        cache_write_rate,
+    ) in _EXTRA_SAVINGS_PRICE_SPECS
+}
 
 _PROVIDER_PREFIXES: tuple[str, ...] = (
     "openrouter/",
@@ -89,15 +153,50 @@ _PROVIDER_PREFIXES: tuple[str, ...] = (
     "openai/",
     "deepseek-official/",
     "deepseek/",
+    "bedrock/",
+    "vertex_ai/",
 )
 
+_CONTEXT_BRACKET_RE = re.compile(r"\[[^\]]+\]$")
 _VERSION_SUFFIX_RE = re.compile(
     r"^[-._](?:\d+(?:[-._]\d+)*|v\d+(?:[-._]\d+)*|latest)(?:[-._]latest)?$"
 )
 
+# Family fallback patterns for future unreleased versions within known families.
+_FAMILY_FALLBACK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^claude[-._]opus(?:[-._].*)?$"), "claude-opus-5-6"),
+    (re.compile(r"^claude[-._]sonnet(?:[-._].*)?$"), "claude-sonnet-5-6"),
+    (re.compile(r"^claude[-._]haiku(?:[-._].*)?$"), "claude-haiku-5-5"),
+    (re.compile(r"^claude[-._]fable(?:[-._].*)?$"), "claude-fable-5-2"),
+    (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]astra(?:[-._].*)?$"), "gpt-6.3-astra"),
+    (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]sol(?:[-._].*)?$"), "gpt-6.2-sol"),
+    (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]luna(?:[-._].*)?$"), "gpt-6-luna"),
+    (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]codex[-._]mini(?:[-._].*)?$"), "gpt-5.1-codex-mini"),
+    (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]codex(?:[-._].*)?$"), "gpt-5.3-codex"),
+    (re.compile(r"^deepseek[-._]v?\d+(?:\.\d+)?[-._]flash(?:[-._].*)?$"), "deepseek-v4.1-flash"),
+    (re.compile(r"^deepseek[-._]v?\d+(?:\.\d+)?[-._]pro(?:[-._].*)?$"), "deepseek-v4-pro"),
+    (re.compile(r"^deepseek[-._]reasoner(?:[-._].*)?$"), "deepseek-reasoner"),
+)
+
+_LITELLM_TRACKED_PREFIXES: tuple[str, ...] = (
+    "claude-",
+    "gpt-",
+    "o1",
+    "o3",
+    "o4-",
+    "codex-",
+    "deepseek-",
+)
+
+_CACHE_LOCK = threading.Lock()
+_LOADED_CACHE_MTIME: dict[Path, float] = {}
+_LOADED_CACHE_PRICES: dict[Path, dict[str, ModelPrice]] = {}
+_REFRESH_INFLIGHT: set[Path] = set()
+
 
 def _normalize_model_id(model: str) -> str:
     normalized = model.strip().lower()
+    normalized = _CONTEXT_BRACKET_RE.sub("", normalized).strip()
     changed = True
     while changed:
         changed = False
@@ -106,6 +205,23 @@ def _normalize_model_id(model: str) -> str:
                 normalized = normalized[len(prefix) :]
                 changed = True
     return normalized
+
+
+def _lookup_in_price_map(
+    normalized: str, price_map: Mapping[str, ModelPrice]
+) -> ModelPrice | None:
+    if not normalized or not price_map:
+        return None
+    exact = price_map.get(normalized)
+    if exact is not None:
+        return exact
+    for key in sorted(price_map, key=len, reverse=True):
+        if not normalized.startswith(key):
+            continue
+        suffix = normalized[len(key) :]
+        if suffix and _VERSION_SUFFIX_RE.match(suffix):
+            return price_map[key]
+    return None
 
 
 def _lookup_model_price(
@@ -117,18 +233,327 @@ def _lookup_model_price(
     if not known:
         return None
     normalized = _normalize_model_id(model)
-    if not normalized:
+    return _lookup_in_price_map(normalized, known)
+
+
+def get_usd_to_cny_rate(override: float | None = None) -> float:
+    if (
+        override is not None
+        and isinstance(override, (int, float))
+        and not isinstance(override, bool)
+        and override > 0
+    ):
+        return float(override)
+    raw_env = os.environ.get("TOKENGUARD_USD_TO_CNY", "").strip()
+    if raw_env:
+        try:
+            parsed = float(raw_env)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return DEFAULT_USD_TO_CNY
+
+
+def usd_to_cny(
+    amount_usd: float | None, *, rate: float | None = None
+) -> float | None:
+    if amount_usd is None:
         return None
-    exact = known.get(normalized)
-    if exact is not None:
-        return exact
-    for key in sorted(known, key=len, reverse=True):
-        if not normalized.startswith(key):
+    return round(float(amount_usd) * get_usd_to_cny_rate(rate), 8)
+
+
+def pricing_cache_path(state_dir: Path | str) -> Path:
+    return Path(state_dir) / PRICING_CACHE_FILENAME
+
+
+def _parse_litellm_catalog(
+    raw_catalog: Mapping[str, Any],
+) -> dict[str, dict[str, float]]:
+    """Extract compact per-1M USD rates for Claude, Codex/OpenAI, and DeepSeek."""
+    parsed: dict[str, dict[str, float]] = {}
+    for raw_key, entry in raw_catalog.items():
+        if not isinstance(raw_key, str) or not isinstance(entry, Mapping):
             continue
-        suffix = normalized[len(key) :]
-        if suffix and _VERSION_SUFFIX_RE.match(suffix):
-            return known[key]
-    return None
+        norm = _normalize_model_id(raw_key)
+        if not norm or "/" in norm:
+            continue
+        if not norm.startswith(_LITELLM_TRACKED_PREFIXES):
+            continue
+        in_per_tok = entry.get("input_cost_per_token")
+        out_per_tok = entry.get("output_cost_per_token")
+        if not isinstance(in_per_tok, (int, float)) or not isinstance(
+            out_per_tok, (int, float)
+        ):
+            continue
+        if in_per_tok < 0 or out_per_tok < 0:
+            continue
+        cache_read_tok = entry.get("cache_read_input_token_cost")
+        cache_write_tok = entry.get("cache_creation_input_token_cost")
+        in_1m = round(float(in_per_tok) * 1_000_000.0, 6)
+        out_1m = round(float(out_per_tok) * 1_000_000.0, 6)
+        cr_1m = (
+            round(float(cache_read_tok) * 1_000_000.0, 6)
+            if isinstance(cache_read_tok, (int, float)) and cache_read_tok >= 0
+            else round(in_1m * 0.1, 6)
+        )
+        cw_1m = (
+            round(float(cache_write_tok) * 1_000_000.0, 6)
+            if isinstance(cache_write_tok, (int, float)) and cache_write_tok >= 0
+            else 0.0
+        )
+        # Prefer bare canonical keys over provider-prefixed duplicates.
+        if norm not in parsed or raw_key.strip().lower() == norm:
+            parsed[norm] = {
+                "input_per_1m": in_1m,
+                "output_per_1m": out_1m,
+                "cache_read_per_1m": cr_1m,
+                "cache_write_per_1m": cw_1m,
+            }
+    return parsed
+
+
+def _load_cached_litellm_prices(
+    state_dir: Path | str | None,
+) -> dict[str, ModelPrice]:
+    if state_dir is None:
+        return {}
+    cache_file = pricing_cache_path(state_dir).resolve(strict=False)
+    try:
+        st = cache_file.stat()
+    except OSError:
+        return {}
+    with _CACHE_LOCK:
+        if _LOADED_CACHE_MTIME.get(cache_file) == st.st_mtime:
+            return _LOADED_CACHE_PRICES.get(cache_file, {})
+    try:
+        payload = json.loads(cache_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    models_raw = payload.get("models") if isinstance(payload, Mapping) else None
+    if not isinstance(models_raw, Mapping):
+        return {}
+    price_ver = str(payload.get("price_version") or "litellm-cache")
+    loaded: dict[str, ModelPrice] = {}
+    for model_id, rates in models_raw.items():
+        if not isinstance(model_id, str) or not isinstance(rates, Mapping):
+            continue
+        try:
+            loaded[model_id.lower()] = ModelPrice(
+                model_id=model_id,
+                input_per_1m=float(rates["input_per_1m"]),
+                output_per_1m=float(rates["output_per_1m"]),
+                cache_read_per_1m=float(rates.get("cache_read_per_1m", 0.0)),
+                cache_write_per_1m=float(rates.get("cache_write_per_1m", 0.0)),
+                price_version=price_ver,
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    with _CACHE_LOCK:
+        _LOADED_CACHE_MTIME[cache_file] = st.st_mtime
+        _LOADED_CACHE_PRICES[cache_file] = loaded
+    return loaded
+
+
+def refresh_litellm_pricing_cache(
+    state_dir: Path | str,
+    *,
+    url: str = LITELLM_PRICING_URL,
+    timeout_s: float = 5.0,
+) -> bool:
+    """Fetch LiteLLM's public model pricing JSON and cache tracked models atomically."""
+    cache_file = pricing_cache_path(state_dir)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "TokenGuard-PricingSync/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+            raw_bytes = resp.read()
+        raw_json = json.loads(raw_bytes.decode("utf-8"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
+    if not isinstance(raw_json, Mapping):
+        return False
+    models = _parse_litellm_catalog(raw_json)
+    if not models:
+        return False
+    payload = {
+        "schema_version": 1,
+        "source": "litellm",
+        "price_version": f"litellm-{time.strftime('%Y-%m-%d', time.gmtime())}",
+        "fetched_at": int(time.time()),
+        "models": models,
+    }
+    try:
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=".pricing_cache_", suffix=".tmp", dir=str(cache_file.parent)
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, ensure_ascii=False, sort_keys=True)
+            os.replace(tmp_name, cache_file)
+        except BaseException:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+        if os.name != "nt":
+            try:
+                os.chmod(cache_file, 0o600)
+            except OSError:
+                pass
+    except OSError:
+        return False
+    resolved = cache_file.resolve(strict=False)
+    with _CACHE_LOCK:
+        _LOADED_CACHE_MTIME.pop(resolved, None)
+        _LOADED_CACHE_PRICES.pop(resolved, None)
+    return True
+
+
+def maybe_refresh_litellm_pricing_async(
+    state_dir: Path | str | None,
+    *,
+    url: str = LITELLM_PRICING_URL,
+    ttl_s: float = PRICING_CACHE_TTL_S,
+    timeout_s: float = 5.0,
+) -> bool:
+    """Spawn a non-blocking background refresh if pricing_cache.json is missing/stale."""
+    if state_dir is None:
+        return False
+    if os.environ.get("TOKENGUARD_DISABLE_PRICING_SYNC", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }:
+        return False
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return False
+    cache_file = pricing_cache_path(state_dir).resolve(strict=False)
+    try:
+        age = time.time() - cache_file.stat().st_mtime
+        if age < ttl_s:
+            return False
+    except OSError:
+        pass
+    with _CACHE_LOCK:
+        if cache_file in _REFRESH_INFLIGHT:
+            return False
+        _REFRESH_INFLIGHT.add(cache_file)
+
+    def _worker() -> None:
+        try:
+            refresh_litellm_pricing_cache(
+                state_dir, url=url, timeout_s=timeout_s
+            )
+        finally:
+            with _CACHE_LOCK:
+                _REFRESH_INFLIGHT.discard(cache_file)
+
+    threading.Thread(
+        target=_worker, name="tg-pricing-sync", daemon=True
+    ).start()
+    return True
+
+
+def resolve_model_price(
+    model: str | None,
+    *,
+    state_dir: Path | str | None = None,
+    pricing_version: str = PRICE_VERSION,
+    allow_cache: bool = True,
+    allow_family_fallback: bool = True,
+) -> tuple[ModelPrice | None, str]:
+    """3-tier price lookup: LiteLLM local cache -> built-in snapshot -> family fallback."""
+    if not isinstance(model, str) or not model.strip():
+        return (None, "unknown")
+    normalized = _normalize_model_id(model)
+    if not normalized:
+        return (None, "unknown")
+    if allow_cache and state_dir is not None:
+        cached_map = _load_cached_litellm_prices(state_dir)
+        hit = _lookup_in_price_map(normalized, cached_map)
+        if hit is not None:
+            return (hit, "litellm_cache")
+    builtin_hit = _lookup_model_price(model, pricing_version)
+    if builtin_hit is not None:
+        return (builtin_hit, "builtin")
+    extra_hit = _lookup_in_price_map(normalized, _EXTRA_SAVINGS_PRICES)
+    if extra_hit is not None:
+        return (extra_hit, "builtin")
+    if allow_family_fallback:
+        known = _PRICE_BY_VERSION.get(pricing_version, {})
+        for pattern, fallback_id in _FAMILY_FALLBACK_RULES:
+            if pattern.match(normalized):
+                fb = known.get(fallback_id)
+                if fb is not None:
+                    return (fb, "family_fallback")
+    return (None, "unknown")
+
+
+@dataclass(frozen=True)
+class CostEstimate:
+    usd: float | None
+    cny: float | None
+    price_source: str
+    matched_model: str | None
+    price_version: str
+    usd_to_cny_rate: float
+
+
+def estimate_cost_dual(
+    model: str | None,
+    *,
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cache_read_tokens: int | None = None,
+    cache_write_tokens: int | None = None,
+    state_dir: Path | str | None = None,
+    pricing_version: str = PRICE_VERSION,
+    allow_cache: bool = True,
+    allow_family_fallback: bool = True,
+    usd_to_cny_rate: float | None = None,
+) -> CostEstimate:
+    for name, value in (
+        ("input_tokens", input_tokens),
+        ("output_tokens", output_tokens),
+        ("cache_read_tokens", cache_read_tokens),
+        ("cache_write_tokens", cache_write_tokens),
+    ):
+        _validate_token_count(value, name)
+    fx = get_usd_to_cny_rate(usd_to_cny_rate)
+    if input_tokens is None or output_tokens is None:
+        return CostEstimate(None, None, "unknown", None, pricing_version, fx)
+    price, source = resolve_model_price(
+        model,
+        state_dir=state_dir,
+        pricing_version=pricing_version,
+        allow_cache=allow_cache,
+        allow_family_fallback=allow_family_fallback,
+    )
+    if price is None:
+        return CostEstimate(None, None, "unknown", None, pricing_version, fx)
+    usd = round(
+        (
+            input_tokens * price.input_per_1m
+            + output_tokens * price.output_per_1m
+            + (cache_read_tokens or 0) * price.cache_read_per_1m
+            + (cache_write_tokens or 0) * price.cache_write_per_1m
+        )
+        / 1_000_000.0,
+        8,
+    )
+    return CostEstimate(
+        usd=usd,
+        cny=round(usd * fx, 8),
+        price_source=source,
+        matched_model=price.model_id,
+        price_version=price.price_version,
+        usd_to_cny_rate=fx,
+    )
 
 
 @dataclass(frozen=True)
@@ -1956,10 +2381,15 @@ def estimate_cost_usd(
 
 
 __all__ = [
+    "CostEstimate",
     "DEFAULT_PRICING_TABLE",
+    "DEFAULT_USD_TO_CNY",
+    "LITELLM_PRICING_URL",
     "PRICE_VERSION",
+    "PRICING_CACHE_FILENAME",
     "UsageSnapshot",
     "diff_usage",
+    "estimate_cost_dual",
     "estimate_cost_usd",
     "extract_session_usage",
     "find_claude_session_log",
@@ -1967,4 +2397,10 @@ __all__ = [
     "find_codex_session_log",
     "find_dsh_child_session_logs",
     "find_dsh_session_log",
+    "get_usd_to_cny_rate",
+    "maybe_refresh_litellm_pricing_async",
+    "pricing_cache_path",
+    "refresh_litellm_pricing_cache",
+    "resolve_model_price",
+    "usd_to_cny",
 ]

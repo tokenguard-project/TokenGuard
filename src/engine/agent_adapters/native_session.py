@@ -961,81 +961,60 @@ class NativeSession:
             attempt=attempt,
         )
         request_digest = canonical_request_digest(call)
-        prior = self._attempt_digests.get(key)
-        if prior is not None and prior != request_digest:
-            facts_map = facts if isinstance(facts, Mapping) else None
-            tool_name = (
-                _text(event.tool_name_raw)
-                or _text(call.tool_name_raw)
-                or (
-                    facts_map.get("tool_name")
-                    if facts_map is not None
-                    else None
-                )
-                or ""
+        facts_map = facts if isinstance(facts, Mapping) else None
+        tool_name, tool_input, cwd = self._pre_target(call, event, facts_map)
+        # The transaction may already contain an allow for this event ID.
+        # Check the actual target before consulting either replay cache.
+        iso_detail = self._governor.detect_workspace_isolation_violation(
+            tool_name=tool_name,
+            tool_input=tool_input,
+            cwd=cwd,
+            attempt_id=attempt,
+            ignore_started=True,
+        )
+        event_id = f"pre:{event.event_id}:{attempt}"
+        if iso_detail is not None:
+            iso_digest = _digest(
+                {
+                    "turn": turn,
+                    "attempt": attempt,
+                    "key": key,
+                    "tool": tool_name,
+                    "input": tool_input,
+                    "cwd": cwd,
+                    "request": request_digest,
+                    "isolation": iso_detail,
+                }
             )
-            tool_input = (
-                _mapping(call.arguments)
-                or _mapping(event.arguments)
-                or (
-                    _mapping(facts_map.get("tool_input"))
-                    if facts_map is not None
-                    else None
-                )
-            )
-            cwd = _text(event.cwd) or (
-                _text(facts_map.get("cwd")) if facts_map is not None else None
-            )
-            iso_detail = self._governor.detect_workspace_isolation_violation(
-                tool_name=str(tool_name),
-                tool_input=(
-                    dict(tool_input) if tool_input is not None else None
-                ),
-                cwd=cwd,
-                attempt_id=attempt,
-                ignore_started=True,
-            )
-            if iso_detail is not None:
-                iso_digest = _digest(
-                    {
-                        "op": "pre",
-                        "turn": turn,
-                        "attempt": attempt,
-                        "key": key,
-                        "mismatch": True,
-                        "isolation": True,
-                        "request": request_digest,
-                    }
-                )
 
-                def _compute_iso() -> list[GovernanceDecision]:
-                    decision = (
-                        self._governor.build_workspace_isolation_decision(
-                            turn_id=turn,
-                            attempt_id=attempt,
-                            call=call,
-                            event=event,
-                            tool_name=str(tool_name),
-                            tool_input=(
-                                dict(tool_input)
-                                if tool_input is not None
-                                else None
-                            ),
-                            cwd=cwd,
-                            iso_detail=iso_detail,
-                        )
-                    )
-                    self._register_decisions(
-                        [decision], turn=turn, attempt=attempt
-                    )
-                    return [decision]
+            # Keep the normal transaction intact and replay identical
+            # isolation refusals under their own request identity.
+            event_id = f"pre-isolation:{event.event_id}:{iso_digest}"
 
+            def _compute_iso() -> list[GovernanceDecision]:
+                decision = self._governor.build_workspace_isolation_decision(
+                    turn_id=turn,
+                    attempt_id=attempt,
+                    call=call,
+                    event=event,
+                    tool_name=tool_name,
+                    tool_input=tool_input,
+                    cwd=cwd,
+                    iso_detail=iso_detail,
+                )
+                self._register_decisions([decision], turn=turn, attempt=attempt)
+                return [decision]
+
+            if attempt in self._attempt_set:
                 return self._dispatch_decisions(
-                    event_id=f"pre:{event.event_id}:{attempt}",
+                    event_id=event_id,
                     digest=iso_digest,
                     stage="pre",
                     compute=_compute_iso,
                 )[0]
+
+        prior = self._attempt_digests.get(key)
+        if prior is not None and prior != request_digest:
             digest = _digest(
                 {
                     "op": "pre",
@@ -1063,7 +1042,6 @@ class NativeSession:
         self._attempts[(turn, event.call_id or "")] = attempt
         self._attempt_set.add(attempt)
 
-        facts_map = facts if isinstance(facts, Mapping) else None
         digest = _digest(
             {
                 "op": "pre",
@@ -1074,10 +1052,9 @@ class NativeSession:
                 "event": event.event_id,
             }
         )
-        event_id = f"pre:{event.event_id}:{attempt}"
         return self._dispatch_decisions(
             event_id=event_id,
-            digest=digest,
+            digest=iso_digest if iso_detail is not None else digest,
             stage="pre",
             compute=lambda: [
                 self._compute_pre(
@@ -1123,24 +1100,10 @@ class NativeSession:
             return holder["decisions"]
         return _decisions_from_body(body)
 
-    def _compute_pre(
-        self,
-        *,
-        turn: str,
-        attempt: str,
-        call: PendingCall,
-        event: ReplayEvent,
-        facts: Facts | None,
-        pre_proof_resolver: Callable[[str], PreProof | None] | None = None,
-    ) -> GovernanceDecision:
-        # A resolver means the trusted adapter wants the governor to ask for
-        # the detector-named producer.  Building a proof eagerly here would
-        # hand it the adapter's producer instead, which could differ.
-        pre_proof = None
-        if pre_proof_resolver is None and facts is not None:
-            pre_proof = self._governor.build_pre_proof(
-                attempt_id=attempt, call=call, facts=facts
-            )
+    @staticmethod
+    def _pre_target(
+        call: PendingCall, event: ReplayEvent, facts: Facts | None
+    ) -> tuple[str, Mapping[str, object] | None, str | None]:
         tool_name = (
             _text(event.tool_name_raw)
             or _text(call.tool_name_raw)
@@ -1159,6 +1122,27 @@ class NativeSession:
         cwd = _text(event.cwd) or (
             _text(facts.get("cwd")) if facts is not None else None
         )
+        return str(tool_name), tool_input, cwd
+
+    def _compute_pre(
+        self,
+        *,
+        turn: str,
+        attempt: str,
+        call: PendingCall,
+        event: ReplayEvent,
+        facts: Facts | None,
+        pre_proof_resolver: Callable[[str], PreProof | None] | None = None,
+    ) -> GovernanceDecision:
+        # A resolver means the trusted adapter wants the governor to ask for
+        # the detector-named producer.  Building a proof eagerly here would
+        # hand it the adapter's producer instead, which could differ.
+        pre_proof = None
+        if pre_proof_resolver is None and facts is not None:
+            pre_proof = self._governor.build_pre_proof(
+                attempt_id=attempt, call=call, facts=facts
+            )
+        tool_name, tool_input, cwd = self._pre_target(call, event, facts)
         if facts is None:
             self._note_gap("facts_missing", event_id=event.event_id)
         if cwd is None:
@@ -1184,12 +1168,15 @@ class NativeSession:
             if isinstance(raw_noop_proof, Mapping)
             else None
         )
+        raw_infeasible = (
+            facts.get("infeasible_edit_proof") if facts is not None else None
+        )
         decision = self._governor.handle_pre_tool_call(
             turn_id=turn,
             attempt_id=attempt,
             call=call,
             event=event,
-            tool_name=str(tool_name),
+            tool_name=tool_name,
             tool_input=dict(tool_input) if tool_input is not None else None,
             cwd=cwd,
             is_final_deliverable=is_final,
@@ -1197,6 +1184,9 @@ class NativeSession:
             pre_proof_resolver=pre_proof_resolver,
             path_platform=self.path_platform,
             noop_write_proof=noop_write_proof,
+            infeasible_edit_proof=(
+                dict(raw_infeasible) if isinstance(raw_infeasible, Mapping) else None
+            ),
         )
         self._register_decisions([decision], turn=turn, attempt=attempt)
         return decision
@@ -1574,6 +1564,11 @@ class NativeSession:
                 evidence_id=evidence_id,
             )
         except TransactionConflict:
+            # Forward conflicting receipt evidence to Governor so _mark_conflict
+            # retires the balance ticket instead of leaving stale retry eligibility.
+            self._governor.ack(
+                delivery_id, stage=stage, evidence_id=evidence_id
+            )
             return False
         if not fresh:
             return False

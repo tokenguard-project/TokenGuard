@@ -62,6 +62,9 @@ def test_root_config_default_deepseek_key_and_override(
 
 def test_user_plugin_defaults_model_key_and_timeout_alignment() -> None:
     assert plugin_config.DEFAULT_BUILTIN_API_KEY == EXPECTED_DEFAULT_KEY
+    assert plugin_config.DEFAULT_PRESET == "W1-MATURE-V30"
+    assert policy.FULL_PRESET == "W1-MATURE-V30"
+    assert policy.LOCAL_ONLY_PRESET == "RQ5-V30-LOCAL"
     assert plugin_config.DEFAULT_SEMANTIC_MODEL == "deepseek-chat"
     assert plugin_config.DEFAULT_SEMANTIC_TIMEOUT_MS == 6000
     assert plugin_config.DEFAULT_HOOK_TIMEOUT_MS == 7000
@@ -72,6 +75,7 @@ def test_user_plugin_defaults_model_key_and_timeout_alignment() -> None:
     )
 
     cfg = plugin_config.PluginConfig()
+    assert cfg.preset == "W1-MATURE-V30"
     assert cfg.semantic_model == "deepseek-chat"
     assert cfg.hook_timeout_ms == 7000
 
@@ -153,12 +157,35 @@ def test_policy_auto_upgrades_to_v30_when_available(
         api_key="sk-test-policy",
     )
 
-    # With real W1-MATURE-V30 available, default W1-MATURE-V29 upgrades seamlessly.
+    # Default preset is W1-MATURE-V30 and resolves cleanly in full mode.
     res_v30 = policy.resolve_policy(cfg, environ={})
+    assert res_v30.requested_preset == policy.FULL_PRESET == policy.V30_PRESET
     assert res_v30.effective_preset == policy.V30_PRESET
     assert res_v30.policy_config.stage25_variant == policy.V30_PRESET
     assert res_v30.policy_config.intent_model == "deepseek-chat"
     assert res_v30.policy_config.f6_semantic_model == "deepseek-chat"
+
+    # Explicit W1-MATURE-V29 still resolves cleanly to V29 / RQ5-V29-LOCAL.
+    cfg_v29_full = plugin_config.PluginConfig(
+        state_dir=str(tmp_path / "state_v29_full"),
+        preset="W1-MATURE-V29",
+        api_key="sk-test-policy",
+    )
+    res_v29_full = policy.resolve_policy(cfg_v29_full, environ={})
+    assert res_v29_full.effective_preset == policy.V29_PRESET
+    assert res_v29_full.policy_config.stage25_variant == policy.V29_PRESET
+
+    cfg_v29_local = plugin_config.PluginConfig(
+        state_dir=str(tmp_path / "state_v29_local"),
+        preset="W1-MATURE-V29",
+        semantic_mode_preference="local_only",
+    )
+    res_v29_local = policy.resolve_policy(cfg_v29_local, environ={})
+    assert res_v29_local.effective_preset == policy.LOCAL_ONLY_V29_PRESET
+    assert (
+        res_v29_local.policy_config.stage25_variant
+        == policy.LOCAL_ONLY_V29_PRESET
+    )
 
 
 @pytest.mark.parametrize(
@@ -185,8 +212,8 @@ def test_policy_falls_back_to_v29_when_v30_unavailable(
 
     monkeypatch.setattr(policy, "build_stage25_policy", _build_without_v30)
     res_v29 = policy.resolve_policy(cfg, environ={})
-    assert res_v29.effective_preset == policy.FULL_PRESET
-    assert res_v29.policy_config.stage25_variant == policy.FULL_PRESET
+    assert res_v29.effective_preset == policy.V29_PRESET
+    assert res_v29.policy_config.stage25_variant == policy.V29_PRESET
     assert res_v29.policy_config.intent_model == "deepseek-chat"
     assert res_v29.policy_config.f6_semantic_model == "deepseek-chat"
 
@@ -462,6 +489,10 @@ def test_installer_registers_post_compact_and_post_tool_use_failure(
         codex_home=codex_home,
     )
     assert uninstall["ok"] is True
+    assert uninstall["claude"]["removed"] == 10
+    assert uninstall["claude"]["warnings"] == []
+    assert uninstall["codex"]["removed"] == 6
+    assert uninstall["codex"]["warnings"] == []
     assert json.loads(claude_settings.read_text(encoding="utf-8")) == {}
     assert (
         json.loads((codex_home / "hooks.json").read_text(encoding="utf-8"))
@@ -729,7 +760,8 @@ def test_installer_uninstall_ownership_round_trip(tmp_path: Path) -> None:
         "hooks": [{"type": "command", "command": "echo user-added-post"}],
     }
     claude_after_install["hooks"]["PostToolUse"].append(user_added_claude_post)
-    claude_after_install["hooks"]["SubagentStart"][0]["hooks"].append(
+    modified_claude_start = claude_after_install["hooks"]["SubagentStart"][0]
+    modified_claude_start["hooks"].append(
         {"type": "command", "command": "echo user-shared-wrapper"}
     )
     user_added_claude_notif = [
@@ -757,8 +789,7 @@ def test_installer_uninstall_ownership_round_trip(tmp_path: Path) -> None:
         json.dumps(codex_after_install, indent=2) + "\n", encoding="utf-8"
     )
 
-    # 4. Uninstall MUST remove ONLY TokenGuard-owned entries, leaving every
-    # pre-existing command and every post-install user-added hook intact.
+    # 4. Uninstall removes exact owned wrappers and preserves the modified wrapper.
     uninstall = installer.uninstall_hosts(
         state_dir,
         hosts=["claude", "codex"],
@@ -766,8 +797,10 @@ def test_installer_uninstall_ownership_round_trip(tmp_path: Path) -> None:
         codex_home=codex_home,
     )
     assert uninstall["ok"] is True
-    assert uninstall["claude"]["removed"] == 8
+    assert uninstall["claude"]["removed"] == 7
+    assert uninstall["claude"]["warnings"] == ["manual_review_required:SubagentStart"]
     assert uninstall["codex"]["removed"] == 5
+    assert uninstall["codex"]["warnings"] == []
 
     claude_final = json.loads(claude_settings.read_text(encoding="utf-8"))
     assert claude_final == {
@@ -777,9 +810,7 @@ def test_installer_uninstall_ownership_round_trip(tmp_path: Path) -> None:
             "TeammateIdle": preexisting_claude_idle,
             "UserCustomEvent": preexisting_custom_event,
             "PostToolUse": [user_added_claude_post],
-            "SubagentStart": [
-                {"hooks": [{"type": "command", "command": "echo user-shared-wrapper"}]}
-            ],
+            "SubagentStart": [modified_claude_start],
             "Notification": user_added_claude_notif,
         },
     }
@@ -839,8 +870,7 @@ def test_installer_upgrade_and_legacy_manifest_uninstall(
         "hooks": {"PreToolUse": [user_hook]}
     }
 
-    # Legacy manifest (no created_by_tokenguard/wrapper/matcher keys) still
-    # uninstalls cleanly while preserving user hooks.
+    # The legacy manifest lacks explicit ownership and exact wrappers.
     legacy_state = tmp_path / "legacy_state"
     legacy_cmd = "legacy-tokenguard-cmd"
     claude_settings.write_text(
@@ -887,15 +917,134 @@ def test_installer_upgrade_and_legacy_manifest_uninstall(
         )
     )
     plugin_config.save_manifest(legacy_manifest, legacy_state)
+    prior_settings = claude_settings.read_bytes()
 
     u_legacy = installer.uninstall_hosts(
         legacy_state, hosts=["claude"], claude_settings_path=claude_settings
     )
     assert u_legacy["ok"] is True
-    assert u_legacy["claude"]["removed"] == 2
-    assert json.loads(claude_settings.read_text(encoding="utf-8")) == {
-        "hooks": {"PreToolUse": [user_hook]}
-    }
+    assert u_legacy["claude"]["removed"] == 0
+    assert u_legacy["claude"]["changed"] is False
+    assert u_legacy["claude"]["warnings"] == [
+        "manual_review_required:PreToolUse",
+        "manual_review_required:Stop",
+    ]
+    assert claude_settings.read_bytes() == prior_settings
+
+
+def test_installer_uninstall_without_manifest_preserves_exact_hooks(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    claude_settings = tmp_path / "claude" / "settings.json"
+    codex_home = tmp_path / "codex"
+    codex_hooks = codex_home / "hooks.json"
+    cfg = plugin_config.PluginConfig(
+        state_dir=str(state_dir),
+        semantic_mode_preference="local_only",
+    )
+    install = installer.install_hosts(
+        cfg,
+        hosts=["claude", "codex"],
+        claude_settings_path=claude_settings,
+        codex_home=codex_home,
+    )
+    assert install["ok"] is True
+    prior_claude_settings = claude_settings.read_bytes()
+    prior_codex_hooks = codex_hooks.read_bytes()
+    (state_dir / plugin_config.MANIFEST_FILENAME).unlink()
+
+    uninstall = installer.uninstall_hosts(
+        state_dir,
+        hosts=["claude", "codex"],
+        claude_settings_path=claude_settings,
+        codex_home=codex_home,
+    )
+
+    assert uninstall["ok"] is True
+    for host in ("claude", "codex"):
+        assert uninstall[host]["removed"] == 0
+        assert uninstall[host]["changed"] is False
+        assert uninstall[host]["warnings"] == ["manual_review_required"]
+    assert claude_settings.read_bytes() == prior_claude_settings
+    assert codex_hooks.read_bytes() == prior_codex_hooks
+
+
+@pytest.mark.parametrize(
+    "case, warnings",
+    [
+        pytest.param(
+            "modified",
+            ["dsh_manual_review_required:modified_entry"],
+            id="modified-entry",
+        ),
+        pytest.param(
+            "wrong-path",
+            ["dsh_manual_review_required:config_path_mismatch"],
+            id="config-path-mismatch",
+        ),
+        pytest.param(
+            "duplicate",
+            ["dsh_manual_review_required:duplicate_entries"],
+            id="duplicate-entries",
+        ),
+        pytest.param("exact", [], id="single-exact-entry"),
+    ],
+)
+def test_dsh_uninstall_requires_one_exact_owned_entry_at_recorded_path(
+    tmp_path: Path, case: str, warnings: list[str]
+) -> None:
+    state_dir = tmp_path / "state"
+    dsh_home = tmp_path / "dsh"
+    dsh_home.mkdir()
+    config_path = dsh_home / "cordis.patch.yml"
+    user_config = b"# keep this comment\n- id: user-plugin\n  name: './user.ts'\n"
+    config_path.write_bytes(user_config)
+    cfg = plugin_config.PluginConfig(
+        state_dir=str(state_dir), semantic_mode_preference="local_only"
+    )
+    install = installer.install_hosts(cfg, hosts=["dsh"], dsh_home=dsh_home)
+    assert install["ok"] is True
+    assert install["dsh"]["changed"] is True
+    record = plugin_config.load_manifest(state_dir).get_host("dsh")
+    assert record is not None
+    assert record.config_paths == (str(config_path),)
+    assert record.installed_entries == [
+        {
+            "id": install["dsh"]["plugin_id"],
+            "name": install["dsh"]["plugin_entry"],
+            "created_by_tokenguard": True,
+        }
+    ]
+    installed_config = config_path.read_bytes()
+    owned_block = installed_config.removeprefix(user_config)
+    assert owned_block and installed_config == user_config + owned_block
+    target = config_path
+    if case == "modified":
+        target.write_bytes(installed_config + b"      config: {custom: true}\n")
+    elif case == "duplicate":
+        target.write_bytes(installed_config + owned_block)
+    elif case == "wrong-path":
+        target = tmp_path / "other-dsh" / config_path.name
+        target.parent.mkdir()
+        target.write_bytes(installed_config)
+    before_uninstall = target.read_bytes()
+
+    uninstall = installer.uninstall_hosts(state_dir, hosts=["dsh"], dsh_home=target.parent)
+
+    assert uninstall["ok"] is True
+    assert uninstall["dsh"]["config_path"] == str(target)
+    assert uninstall["dsh"]["warnings"] == warnings
+    if case == "exact":
+        assert uninstall["dsh"]["removed"] == 1
+        assert uninstall["dsh"]["changed"] is True
+        assert target.read_bytes() == user_config
+    else:
+        assert uninstall["dsh"]["removed"] == 0
+        assert uninstall["dsh"]["changed"] is False
+        assert target.read_bytes() == before_uninstall
+        if case == "wrong-path":
+            assert config_path.read_bytes() == installed_config
 
 
 def test_installer_windows_hook_command_cmd_vs_powershell_and_win_compat(
@@ -1011,6 +1160,7 @@ def test_v30_active_user_plugin_policy_keeps_a1_observe_only(
         semantic_mode_preference="local_only",
     )
     res_v30_local = policy.resolve_policy(cfg_v30_local, environ={})
+    assert res_v30_local.effective_preset == policy.LOCAL_ONLY_PRESET
     assert res_v30_local.policy_config.subtype_actions["A.1"] == (
         InterventionAction.OBSERVE_ONLY
     )
@@ -1070,6 +1220,22 @@ def test_historical_v29_active_user_plugin_policy_enables_a1_block_pre(
         semantic_mode_preference="local_only",
     )
     res_v29_observe = policy.resolve_policy(cfg_v29_observe, environ={})
+    assert res_v29_observe.effective_preset == policy.LOCAL_ONLY_V29_PRESET
     assert res_v29_observe.policy_config.subtype_actions["A.1"] == (
         InterventionAction.OBSERVE_ONLY
+    )
+
+    # Explicit preset="W1-MATURE-V29" also enables A.1=BLOCK_PRE when V30 exists.
+    monkeypatch.undo()
+    cfg_explicit_v29 = plugin_config.PluginConfig(
+        state_dir=str(tmp_path / "state_explicit_v29"),
+        preset="W1-MATURE-V29",
+        mode="active",
+        semantic_mode_preference="local_only",
+    )
+    res_explicit_v29 = policy.resolve_policy(cfg_explicit_v29, environ={})
+    assert res_explicit_v29.effective_preset == policy.LOCAL_ONLY_V29_PRESET
+    assert res_explicit_v29.resolved_base_preset == policy.V29_PRESET
+    assert res_explicit_v29.policy_config.subtype_actions["A.1"] == (
+        InterventionAction.BLOCK_PRE
     )

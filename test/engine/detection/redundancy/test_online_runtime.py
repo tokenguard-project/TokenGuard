@@ -252,6 +252,7 @@ def test_semantic_runtime_is_frozen_and_keeps_the_declared_field_order():
         "next_id",
         "test_only",
         "step_timeout_s",
+        "subagent_semantic_budget",
     ]
     runtime = _runtime()
     with pytest.raises(FrozenInstanceError):
@@ -2156,7 +2157,7 @@ def test_p0_03_shared_provider_judge_single_question_isolates_runs(tmp_path):
         )
 
     gov_a = build("run_a", runtime_a, budget_a, "run-a")
-    gov_b = build("run_b", runtime_b, budget_b, "run-b")
+    _gov_b = build("run_b", runtime_b, budget_b, "run-b")
 
     gov_a._session._attempt_sink.begin_request("req-a-0")
     response = gov_a._session._budgeted_intent_provider.judge_single_question({})
@@ -2245,7 +2246,7 @@ def test_p0_03_shared_unhashable_provider_isolates_runs(tmp_path):
         )
 
     gov_a = build("run_a", runtime_a, budget_a, "run-a")
-    gov_b = build("run_b", runtime_b, budget_b, "run-b")
+    _gov_b = build("run_b", runtime_b, budget_b, "run-b")
 
     gov_a._session._attempt_sink.begin_request("req-a-0")
     response = gov_a._session._budgeted_intent_provider.derive_intent_checklists()

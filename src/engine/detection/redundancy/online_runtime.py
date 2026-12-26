@@ -15,6 +15,7 @@ caller-provided ``next_id`` and stay individually accountable.
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import hashlib
 import json
 import threading
@@ -1426,6 +1427,14 @@ def normalize_usage(raw: object) -> dict[str, int | float | None]:
     }
 
 
+@dataclass
+class _AttemptRequestState:
+    request_id: str
+    attempt: int = 0
+    step_deadline: float | None = None
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
 class _AttemptSink:
     """Bridge a C9 attempt binding onto the caller's C12-shaped emit.
 
@@ -1434,10 +1443,10 @@ class _AttemptSink:
     runtime vocabulary (role, scope-qualified attempt id, normalized usage)
     while keeping the two revisions separate.
 
-    The current logical request and its physical counter are kept per thread, so
-    two execution threads that open their own request never overwrite each
-    other's identity or retry count.  At emit time the immutable identity is
-    recovered from the attempt id that :meth:`next_id` already allocated (the
+    Each logical request has its own state. Copied contexts share the request's
+    counter so concurrent transport calls allocate distinct attempt numbers.
+    At emit time the immutable identity is recovered from the attempt id that
+    :meth:`next_id` already allocated (the
     exact ``run:actor:`` prefix is known, the last colon separates the physical
     attempt number, and the request id may itself contain colons).  Because the
     row is parsed rather than read from the mutable current request, a late
@@ -1459,28 +1468,39 @@ class _AttemptSink:
         self._emit = emit
         self._intent_budget = intent_budget
         self._deadline = deadline
-        self._local = threading.local()
+        self._request: contextvars.ContextVar[_AttemptRequestState | None] = (
+            contextvars.ContextVar("attempt_request", default=None)
+        )
 
     def begin_request(self, request_id: str) -> None:
-        self._local.request_id = str(request_id)
-        self._local.attempt = 0
-        self._local.step_deadline = None
+        self._request.set(_AttemptRequestState(request_id=str(request_id)))
+
+    def _state(self) -> _AttemptRequestState:
+        state = self._request.get()
+        if state is None:
+            state = _AttemptRequestState(request_id="")
+            self._request.set(state)
+        return state
 
     def set_step_deadline(self, deadline: float | None) -> None:
-        self._local.step_deadline = deadline
+        state = self._state()
+        with state.lock:
+            state.step_deadline = deadline
 
     def deadline(self) -> float:
         base = self._deadline() if callable(self._deadline) else float("inf")
-        step = getattr(self._local, "step_deadline", None)
+        state = self._state()
+        with state.lock:
+            step = state.step_deadline
         if step is None:
             return float(base)
         return min(float(base), float(step))
 
     def next_id(self) -> str:
-        request_id = getattr(self._local, "request_id", "")
-        attempt = getattr(self._local, "attempt", 0) + 1
-        self._local.attempt = attempt
-        return f"{self._run_id}:{self._actor_id}:{request_id}:{attempt}"
+        state = self._state()
+        with state.lock:
+            state.attempt += 1
+            return f"{self._run_id}:{self._actor_id}:{state.request_id}:{state.attempt}"
 
     def _identity(self, raw: object) -> tuple[str, int] | None:
         """Recover ``(request_id, attempt_no)`` from an allocated attempt id."""
@@ -1564,17 +1584,19 @@ class _AttemptSink:
 
 
 class _ThreadRoutedAttemptSink:
-    """Route one shared provider's attempts to the calling thread's sink."""
+    """Route a shared provider's attempts to the active context's sink."""
 
     def __init__(self) -> None:
-        self._local = threading.local()
+        self._var: contextvars.ContextVar[tuple[_AttemptSink, ...]] = (
+            contextvars.ContextVar("attempt_sink_stack", default=())
+        )
         self._default_sink: _AttemptSink | None = None
 
     def set_default_sink(self, sink: _AttemptSink) -> None:
         self._default_sink = sink
 
     def _current(self) -> _AttemptSink:
-        stack = getattr(self._local, "stack", None)
+        stack = self._var.get()
         if stack:
             return stack[-1]
         if self._default_sink is None:
@@ -1583,17 +1605,15 @@ class _ThreadRoutedAttemptSink:
 
     @contextlib.contextmanager
     def use_sink(self, sink: _AttemptSink | None):
-        if sink is not None:
-            stack = getattr(self._local, "stack", None)
-            if stack is None:
-                stack = self._local.stack = []
-            stack.append(sink)
-            try:
-                yield
-            finally:
-                stack.pop()
-        else:
+        if sink is None:
             yield
+            return
+        current = self._var.get()
+        token = self._var.set(current + (sink,))
+        try:
+            yield
+        finally:
+            self._var.reset(token)
 
     def __call__(self, row: Mapping[str, object]) -> None:
         self._current()(row)
@@ -1659,6 +1679,76 @@ def _bind_routed_attempt_sink(
         return router
 
 
+class SubagentSemanticBudget:
+    """Share call limits across one root and cache verdicts by caller-supplied key."""
+
+    def __init__(self, *, max_calls: int = 6, max_inflight: int = 2) -> None:
+        self._max_calls = max_calls
+        self._max_inflight = max_inflight
+        self._calls_used = 0
+        self._inflight = 0
+        self._inflight_ids: set[str] = set()
+        self._cache: dict[str, tuple[bool, str]] = {}
+        self._lock = threading.Lock()
+
+    @property
+    def calls_used(self) -> int:
+        with self._lock:
+            return self._calls_used
+
+    @property
+    def inflight(self) -> int:
+        with self._lock:
+            return self._inflight
+
+    @property
+    def max_calls(self) -> int:
+        return self._max_calls
+
+    @property
+    def max_inflight(self) -> int:
+        return self._max_inflight
+
+    def try_reserve(
+        self, call_id: str | None, *, cache_key: str | None = None
+    ) -> tuple[str, tuple[bool, str] | None]:
+        key = cache_key if cache_key else call_id
+        with self._lock:
+            if key and key in self._cache:
+                return "cached", self._cache[key]
+            if (
+                key in self._inflight_ids
+                or self._calls_used >= self._max_calls
+                or self._inflight >= self._max_inflight
+            ):
+                return "denied", None
+            self._calls_used += 1
+            self._inflight += 1
+            if key is not None:
+                self._inflight_ids.add(key)
+            return "reserved", None
+
+    def complete(
+        self,
+        call_id: str | None,
+        result: tuple[bool, str] | None,
+        *,
+        cache_result: bool = True,
+        cache_key: str | None = None,
+    ) -> None:
+        key = cache_key if cache_key else call_id
+        with self._lock:
+            if key is not None:
+                if key not in self._inflight_ids:
+                    return
+                self._inflight_ids.remove(key)
+                if cache_result and key and result is not None:
+                    self._cache[key] = result
+            elif self._inflight == len(self._inflight_ids):
+                return
+            self._inflight -= 1
+
+
 @dataclass(frozen=True)
 class SemanticRuntime:
     """One explicitly supplied semantic bundle for a single governed scope.
@@ -1681,6 +1771,9 @@ class SemanticRuntime:
     next_id: Callable[[], str]
     test_only: bool = False
     step_timeout_s: float | None = field(default=None, kw_only=True)
+    subagent_semantic_budget: SubagentSemanticBudget | None = field(
+        default=None, kw_only=True
+    )
 
     def build_governor(
         self,
@@ -2127,6 +2220,7 @@ __all__ = [
     "W1_V30_SUBAGENT_F3_MAX_PATHS",
     "Scope",
     "SemanticRuntime",
+    "SubagentSemanticBudget",
     "build_governor",
     "build_stage25_policy",
     "build_v30_staged_lever_engine",

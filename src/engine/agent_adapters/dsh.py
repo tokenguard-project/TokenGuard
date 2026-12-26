@@ -61,6 +61,7 @@ from src.engine.agent_adapters.native_session import (
     NativeSession,
     open_session,
 )
+from src.engine.balance.followup import tool_path_key
 from src.engine.balance.lightweight_loop import (
     LightweightBalanceLoop,
     TopologyFactProvider,
@@ -79,11 +80,11 @@ from src.engine.detection.redundancy.online_policy import (
     parse_arm,
 )
 from src.engine.detection.redundancy.request_detection import RQ1Detector
-from src.engine.modeling.metrics.rq4_accounting import TrajectoryLedger
 from src.engine.modeling.graph.direct_agent import (
     DirectGraphContext,
     DirectGraphDialect,
 )
+from src.engine.modeling.metrics.rq4_accounting import TrajectoryLedger
 from src.engine.modeling.observation.actions import AdaptedCall, adapt_call
 from src.engine.modeling.observation.records import PendingCall, ReplayEvent
 from src.harness.receipt_store import Receipt
@@ -93,6 +94,8 @@ __all__ = [
     "DSH_NATIVE_CAPABILITIES",
     "DshEvent",
     "DshOnlineBridge",
+    "has_dsh_delegation_marker",
+    "is_dsh_synthetic_message",
     "parse_dsh_event",
     "to_pending_call_and_event",
     "to_post_result_event",
@@ -208,6 +211,16 @@ _DSH_TRUNCATION_RE = re.compile(
 )
 _DELEGATED_ORIGINS = frozenset(
     {"delegated", "delegated_prompt", "subagent", "sub-agent", "parent", "task"}
+)
+_NON_HUMAN_ORIGINS = frozenset(
+    {"agent", "assistant", "model", "synthetic", "tool", "system"}
+)
+_MESSAGE_PROVENANCE_KEYS = (
+    "origin",
+    "message_origin",
+    "messageOrigin",
+    "source",
+    "role",
 )
 
 
@@ -490,6 +503,33 @@ def _visible_text_of(data: Mapping[str, Any]) -> str | None:
     return _extract_text_content(data.get("message"))
 
 
+def has_dsh_delegation_marker(data: Mapping[str, Any]) -> bool:
+    return (
+        any(data.get(key) for key in ("is_delegated", "isDelegated", "delegated"))
+        or _identity(data, "delegated_prompt", "delegatedPrompt") is not None
+        or any(
+            (_non_blank(data.get(key)) or "").strip().casefold() in _DELEGATED_ORIGINS
+            for key in _MESSAGE_PROVENANCE_KEYS
+        )
+    )
+
+
+def is_dsh_synthetic_message(data: Mapping[str, Any]) -> bool:
+    message_ids = (data.get(key) for key in ("message_id", "messageId", "id", "event_id"))
+    return any(
+        (_non_blank(data.get(key)) or "").strip().casefold() in _NON_HUMAN_ORIGINS
+        for key in _MESSAGE_PROVENANCE_KEYS
+    ) or any(
+        isinstance(value, str) and value.lstrip().startswith(_GUIDANCE_MESSAGE_PREFIX)
+        for value in (
+            *message_ids,
+            _visible_text_of(data),
+            data.get("delegated_prompt"),
+            data.get("delegatedPrompt"),
+        )
+    )
+
+
 def _visible_denied_ids(data: Mapping[str, Any]) -> tuple[str, ...]:
     raw = data.get("visible_denied_call_ids")
     if raw is None:
@@ -606,6 +646,7 @@ def parse_dsh_event(data: Mapping[str, Any]) -> DshEvent:
         _non_blank(data.get("origin"))
         or _non_blank(data.get("message_origin"))
         or _non_blank(data.get("messageOrigin"))
+        or _non_blank(data.get("source"))
         or role
     )
     return DshEvent(
@@ -1423,8 +1464,28 @@ class DshOnlineBridge:
         """The only interception point: deny with a reason, or allow."""
 
         key, record = self._record_for(ev)
-        request_key = (
-            f"{ev.tool_name}\x1f{_arguments_json(ev.tool_input)}"
+        runtime = self._runtime_for_event(ev)
+        platform = self._path_platform(runtime, ev=ev)
+
+        def path_key(path: str | None) -> str | None:
+            if path is None:
+                return None
+            # Preserve distinct relative or otherwise unprovable paths.
+            return tool_path_key(path, path_platform=platform) or path
+
+        request_key = _arguments_json(
+            {
+                "tool": ev.tool_name,
+                "arguments": ev.tool_input,
+                "platform": platform,
+                "cwd": path_key(ev.cwd),
+                "workspace_root": path_key(
+                    _identity(ev.raw or {}, "workspace_root", "workspaceRoot")
+                ),
+                "isolated_work_root": path_key(
+                    os.environ.get("RQ4_ISOLATED_WORK_ROOT")
+                ),
+            }
         )
         if record.output is not None and record.request_key == request_key:
             # The same proposal was replayed; never issue a second decision.
@@ -1448,7 +1509,6 @@ class DshOnlineBridge:
         record.request_key = request_key
         record.pre_event = ev
         call, event = to_pending_call_and_event(ev, seq=seq)
-        runtime = self._runtime_for_event(ev)
         if runtime is not None and runtime.native is not None:
             decision = runtime.native.pre(
                 turn=ev.turn_id,
@@ -1473,7 +1533,7 @@ class DshOnlineBridge:
                     call=call,
                     facts=pre_facts,
                 ),
-                path_platform=self._path_platform(runtime, ev=ev),
+                path_platform=platform,
             )
         if decision.allow_execution:
             record.phase = "proposed"
@@ -2022,18 +2082,15 @@ class DshOnlineBridge:
         mutated = self._mutated_paths(ev, seq, runtime=runtime)
         exit_code = _extract_dsh_exit_code(ev)
         failed = bool(ev.is_error) or (exit_code is not None and exit_code != 0)
-        facts: dict[str, object] = {
-            "attempt": ev.attempt_id or call_id,
-            "call_succeeded": not failed,
-            "mutated_paths": mutated,
-            "tool_name": ev.tool_name,
-            "tool_input": ev.tool_input,
-            "cwd": ev.cwd,
-        }
+        facts: dict[str, object] = {}
         if ev.proof_facts:
             facts.update(ev.proof_facts)
-        if failed:
-            facts["call_succeeded"] = False
+        facts["attempt"] = ev.attempt_id or call_id
+        facts["call_succeeded"] = not failed
+        facts["mutated_paths"] = mutated
+        facts["tool_name"] = ev.tool_name
+        facts["tool_input"] = ev.tool_input
+        facts["cwd"] = ev.cwd
         if exit_code is not None:
             facts["exit_code"] = exit_code
         if runtime is not None and runtime.native is not None:
@@ -2146,15 +2203,10 @@ class DshOnlineBridge:
                 if parent_staged is not None:
                     for item in getattr(parent_staged, "constraints", ()) or ():
                         _add(item)
-                read_bans = getattr(parent_gov, "_read_user_bans", None)
-                if callable(read_bans):
+                active_bans_fn = getattr(parent_gov, "active_standing_bans", None)
+                if callable(active_bans_fn):
                     try:
-                        for entry in read_bans() or ():
-                            ban = (
-                                entry[1]
-                                if isinstance(entry, tuple) and len(entry) == 2
-                                else entry
-                            )
+                        for ban in active_bans_fn() or ():
                             quote = getattr(ban, "quote", None)
                             if isinstance(quote, str) and quote.strip():
                                 _add(quote)
@@ -2162,34 +2214,51 @@ class DshOnlineBridge:
                         pass
         return tuple(collected)
 
+    def _collect_inherited_bans(self, ev: DshEvent) -> tuple[object, ...]:
+        if not ev.parent_session_id:
+            return ()
+        parent_runtime = self._runtimes.get(ev.parent_session_id)
+        if parent_runtime is None:
+            return ()
+        active_bans_fn = getattr(
+            parent_runtime.governor, "active_standing_bans", None
+        )
+        if not callable(active_bans_fn):
+            return ()
+        try:
+            return tuple(active_bans_fn() or ())
+        except Exception:  # noqa: BLE001 - best effort
+            return ()
+
     def _maybe_ingest_delegated_prompt(
         self,
         runtime: _SessionRuntime,
         ev: DshEvent,
     ) -> bool:
-        origin_low = (ev.origin or "").strip().casefold()
-        is_delegated_msg = (
-            ev.is_delegated
-            or ev.delegated_prompt is not None
-            or (
-                ev.parent_session_id is not None
-                and origin_low in _DELEGATED_ORIGINS
-            )
-        )
-        if not is_delegated_msg:
+        raw = ev.raw or {}
+        if not has_dsh_delegation_marker(raw):
             return False
-        delegated_text = ev.delegated_prompt or ev.visible_text
-        if not delegated_text:
+        if is_dsh_synthetic_message(raw):
             return True
-        if ev.session_id in self._delegated_prompts:
-            return True
+        actor = self._scope_actor(runtime, ev)
+        has_distinct_parent_session = bool(
+            ev.parent_session_id
+            and ev.parent_session_id.strip()
+            and ev.parent_session_id.strip() != ev.session_id
+        )
         governor = runtime.governor
         staged = getattr(governor, "_staged_levers", None)
-        if (
-            (self._scope_actor(runtime, ev) or "main") == "main"
+        has_human_goal = bool(
+            staged is not None
             and getattr(staged, "latest_user_message", "")
             and not getattr(staged, "is_subagent", False)
+        )
+        if (not actor or actor.casefold() == "main") and (
+            not has_distinct_parent_session or has_human_goal
         ):
+            return True
+        delegated_text = ev.delegated_prompt or ev.visible_text
+        if not delegated_text or ev.session_id in self._delegated_prompts:
             return True
         turn = ev.turn_id or ev.message_id or ev.event_id or "0"
         identity = (
@@ -2201,6 +2270,7 @@ class DshOnlineBridge:
             return True
         self._seen_users.add(identity)
         inherited_constraints = self._collect_inherited_constraints(ev)
+        inherited_bans = self._collect_inherited_bans(ev)
         self._delegated_prompts[ev.session_id] = {
             "prompt": delegated_text,
             "parent_session_id": ev.parent_session_id,
@@ -2211,10 +2281,12 @@ class DshOnlineBridge:
         }
         binder = getattr(staged, "bind_delegated_prompt", None)
         if callable(binder):
-            binder(
-                delegated_text,
-                inherited_constraints=inherited_constraints,
-            )
+            # SessionManager may already have bound this prompt with parent constraints.
+            if not getattr(staged, "delegated_prompt", ""):
+                binder(
+                    delegated_text,
+                    inherited_constraints=inherited_constraints,
+                )
         else:
             setter = getattr(governor, "set_delegated_request", None)
             if callable(setter):
@@ -2224,6 +2296,12 @@ class DshOnlineBridge:
                     staged.begin_request(delegated_text)
                 else:
                     staged.set_request(delegated_text)
+        inheritor = getattr(governor, "inherit_parent_bans", None)
+        if callable(inheritor) and inherited_bans:
+            inheritor(
+                inherited_bans,
+                parent_constraints=inherited_constraints,
+            )
         return True
 
     def _dispatch_pre_step(
@@ -2233,8 +2311,7 @@ class DshOnlineBridge:
     ) -> dict[str, Any]:
         """Lease exactly one queued reminder for this real pre-step."""
 
-        if ev.delegated_prompt is not None or ev.is_delegated:
-            self._maybe_ingest_delegated_prompt(runtime, ev)
+        self._maybe_ingest_delegated_prompt(runtime, ev)
         queue = self._queue.get(ev.session_id, [])
         if not queue:
             self.pending_contexts[ev.session_id] = []
@@ -2379,10 +2456,26 @@ class DshOnlineBridge:
             if lease.strip():
                 self._confirm_guidance_host_applied(runtime, ev, lease)
             return {}
+        if ev.event_id.startswith(_GUIDANCE_MESSAGE_PREFIX) or (
+            ev.visible_text or ""
+        ).lstrip().startswith(_GUIDANCE_MESSAGE_PREFIX):
+            return {}
         if self._maybe_ingest_delegated_prompt(runtime, ev):
             return {}
-        if (ev.origin or "human") != "human":
-            return {}
+        # A human origin must never override a conflicting source or role.
+        raw = ev.raw or {}
+        for marker in (
+            ev.origin,
+            ev.role,
+            raw.get("origin"),
+            raw.get("message_origin"),
+            raw.get("messageOrigin"),
+            raw.get("source"),
+        ):
+            if isinstance(marker, str) and marker.strip().casefold() not in (
+                "", "human", "user"
+            ):
+                return {}
         governor = runtime.governor
         event = self._message_event(ev, seq=seq, kind="user")
         turn = ev.turn_id or ev.message_id or ev.event_id or "0"
@@ -2607,15 +2700,60 @@ class DshOnlineBridge:
         )
 
     @staticmethod
-    def _pre_facts(ev: DshEvent) -> dict[str, object]:
-        facts: dict[str, object] = {
-            "tool_name": ev.tool_name,
-            "tool_input": ev.tool_input,
-            "cwd": ev.cwd,
-            "attempt": ev.attempt_id or (ev.call_id or ""),
-        }
-        if ev.is_final_deliverable is not None:
-            facts["is_final_deliverable"] = ev.is_final_deliverable
+    def _extract_edit_pairs_for_proof(
+        tool_name: str, tool_input: Mapping[str, Any]
+    ) -> list[tuple[str, str, bool]] | None:
+        command = str(tool_input.get("command", "")).strip().casefold()
+        if command not in {"", "str_replace", "replace"}:
+            return None
+        low_name = (tool_name or "").strip().casefold()
+        if not (
+            low_name in {"edit", "edit_file", "multiedit", "str_replace_editor"}
+            or low_name.startswith("str_replace")
+        ):
+            return None
+
+        def _one_pair(mapping: Mapping[str, Any]) -> tuple[str, str, bool] | None:
+            old_val: object = None
+            for key in ("old_string", "old_str", "oldText", "old"):
+                if key in mapping:
+                    old_val = mapping.get(key)
+                    break
+            new_val: object = None
+            for key in ("new_string", "new_str", "newText", "new"):
+                if key in mapping:
+                    new_val = mapping.get(key)
+                    break
+            if not isinstance(old_val, str) or not old_val:
+                return None
+            if not isinstance(new_val, str):
+                return None
+            raw_replace_all = mapping.get("replace_all", False)
+            if not isinstance(raw_replace_all, bool):
+                return None
+            return old_val, new_val, raw_replace_all
+
+        raw_edits = tool_input.get("edits")
+        if low_name == "multiedit" or raw_edits is not None:
+            if not isinstance(raw_edits, Sequence) or isinstance(
+                raw_edits, (str, bytes, bytearray)
+            ) or not raw_edits:
+                return None
+            pairs: list[tuple[str, str, bool]] = []
+            for item in raw_edits:
+                if not isinstance(item, Mapping):
+                    return None
+                pair = _one_pair(item)
+                if pair is None:
+                    return None
+                pairs.append(pair)
+            return pairs
+        pair = _one_pair(tool_input)
+        return [pair] if pair is not None else None
+
+    @classmethod
+    def _pre_facts(cls, ev: DshEvent) -> dict[str, object]:
+        facts: dict[str, object] = {}
         if ev.proof_facts:
             proof_facts = dict(ev.proof_facts)
             raw_flags = proof_facts.get("flags")
@@ -2633,7 +2771,44 @@ class DshOnlineBridge:
                 ):
                     flags.setdefault(name, False)
                 proof_facts["flags"] = flags
+            noop = proof_facts.get("noop_write_proof")
+            if isinstance(noop, Mapping):
+                form = noop.get("form")
+                low_name = (ev.tool_name or "").strip().casefold()
+                if form == "same_strings":
+                    pairs = cls._extract_edit_pairs_for_proof(
+                        ev.tool_name, ev.tool_input
+                    )
+                    if not pairs or not all(old == new for old, new, _ in pairs):
+                        proof_facts.pop("noop_write_proof", None)
+                elif form == "same_content":
+                    if low_name in {"write", "write_file", "create_file"}:
+                        if not any(
+                            isinstance(ev.tool_input.get(k), str)
+                            for k in ("content", "text", "new_content", "file_text")
+                        ):
+                            proof_facts.pop("noop_write_proof", None)
+                    elif not cls._extract_edit_pairs_for_proof(
+                        ev.tool_name, ev.tool_input
+                    ):
+                        proof_facts.pop("noop_write_proof", None)
+                else:
+                    proof_facts.pop("noop_write_proof", None)
+            infeasible = proof_facts.get("infeasible_edit_proof")
+            if isinstance(infeasible, Mapping):
+                if not cls._extract_edit_pairs_for_proof(
+                    ev.tool_name, ev.tool_input
+                ):
+                    proof_facts.pop("infeasible_edit_proof", None)
             facts.update(proof_facts)
+        # Never allow caller-supplied proof_facts to overwrite real tool inputs
+        # or request identity fields.
+        facts["tool_name"] = ev.tool_name
+        facts["tool_input"] = ev.tool_input
+        facts["cwd"] = ev.cwd
+        facts["attempt"] = ev.attempt_id or (ev.call_id or "")
+        if ev.is_final_deliverable is not None:
+            facts["is_final_deliverable"] = ev.is_final_deliverable
         return facts
 
     def _mutated_paths(

@@ -342,10 +342,13 @@ def test_claude_pretooluse_writes_output_and_acks(
 
 
 @pytest.fixture
-def active_claude_daemon(tmp_path: Path) -> Iterator[UserPluginDaemon]:
+def live_claude_daemon(
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+) -> Iterator[UserPluginDaemon]:
     cfg = PluginConfig(
         state_dir=str(tmp_path / "state"),
-        mode="active",
+        mode=getattr(request, "param", "active"),
         semantic_mode_preference="local_only",
         hosts_enabled=("claude",),
         hook_timeout_ms=3000,
@@ -387,12 +390,12 @@ def _live_claude_hook(
     "ban", ["Don't edit calc.py", "不要改 calc.py"], ids=["en", "zh"]
 )
 def test_claude_written_e2_denial_releases_one_same_turn_retry(
-    active_claude_daemon: UserPluginDaemon,
+    live_claude_daemon: UserPluginDaemon,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     ban: str,
 ) -> None:
-    daemon = active_claude_daemon
+    daemon = live_claude_daemon
     target = tmp_path / "calc.py"
     target.write_text("answer = 1\n", encoding="utf-8")
     _live_claude_hook(daemon, tmp_path, "UserPromptSubmit", prompt=ban)
@@ -454,8 +457,79 @@ def test_claude_written_e2_denial_releases_one_same_turn_retry(
     visible.assert_not_called()
 
 
+def test_claude_conflicting_written_ack_cannot_borrow_another_constraints_ack(
+    live_claude_daemon: UserPluginDaemon,
+    tmp_path: Path,
+) -> None:
+    daemon = live_claude_daemon
+    for name in ("calc.py", "config.yaml"):
+        (tmp_path / name).write_text("original\n", encoding="utf-8")
+    _live_claude_hook(
+        daemon,
+        tmp_path,
+        "UserPromptSubmit",
+        prompt="Do not modify calc.py. Do not modify config.yaml.",
+    )
+    scope = daemon.session_manager._scopes[
+        ("claude", DEFAULT_RUN_ID, "live-policy", "main", 0)
+    ]
+    governor = scope.session.governor
+    balance = governor._balance
+    assert balance is not None
+
+    def write(name: str, call_id: str) -> dict[str, Any]:
+        return _live_claude_hook(
+            daemon,
+            tmp_path,
+            "PreToolUse",
+            tool_name="Write",
+            tool_use_id=call_id,
+            tool_input={"file_path": str(tmp_path / name), "content": "changed\n"},
+        ).get("hookSpecificOutput", {})
+
+    assert write("calc.py", "a-first")["permissionDecision"] == "deny"
+    assert write("config.yaml", "b-first")["permissionDecision"] == "deny"
+    denials = {
+        delivery.audit.call_id: delivery for delivery in governor._deliveries.values()
+    }
+    a, b = denials["a-first"], denials["b-first"]
+    assert a.subtype == b.subtype == "E.2"
+    assert a.turn_id == b.turn_id == "turn-1"
+    assert a.constraint_id and b.constraint_id and a.constraint_id != b.constraint_id
+    assert set(a.receipts) == set(b.receipts) == {"written"}
+    assert balance._tickets[a.delivery_id].written_confirmed
+    assert balance._tickets[b.delivery_id].written_confirmed
+
+    event = {
+        "kind": "ack",
+        "event_id": "claude-ack:conflicting-a",
+        "session_id": "live-policy",
+        "delivery_ids": [a.delivery_id],
+        "delivery_id": a.delivery_id,
+        "written": True,
+        "stage": "written",
+        "evidence_id": "claude-out:conflicting-a",
+    }
+    payload = json.dumps({"host": "claude", "event": event}).encode("utf-8")
+    family = "AF_PIPE" if os.name == "nt" else "AF_UNIX"
+    with Client(daemon.address, family=family) as conn:
+        conn.send_bytes(struct.pack(">I", len(payload)) + payload)
+        assert conn.poll(5), "conflicting ACK request timed out"
+        response = json.loads(conn.recv_bytes()[4:])
+    assert response["body"]["acked"] is False
+    assert a.delivery_id in governor._conflicted
+    assert b.delivery_id not in governor._conflicted
+    assert balance._tickets[b.delivery_id].written_confirmed
+
+    retry = write("calc.py", "a-retry")
+    assert retry.get("permissionDecision") == "deny"
+    assert "user constraint" in retry["permissionDecisionReason"]
+    assert scope.turn_index == 1
+
+
+@pytest.mark.parametrize("live_claude_daemon", ["active", "observe"], indirect=True)
 def test_claude_workspace_isolation_denial_never_retry_releases(
-    active_claude_daemon: UserPluginDaemon,
+    live_claude_daemon: UserPluginDaemon,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -465,7 +539,7 @@ def test_claude_workspace_isolation_denial_never_retry_releases(
         "RQ4_ISOLATED_SCRATCH_ROOT",
     ):
         monkeypatch.delenv(name, raising=False)
-    daemon = active_claude_daemon
+    daemon = live_claude_daemon
     cwd = tmp_path / "slots" / "s0" / "aaa111" / "w"
     cwd.mkdir(parents=True)
     sibling = tmp_path / "slots" / "s1" / "bbb222" / "w" / "calc.py"
@@ -496,15 +570,19 @@ def test_claude_workspace_isolation_denial_never_retry_releases(
         assert denial.subtype == "E.2"
         assert denial.action is InterventionAction.BLOCK_PRE
         assert denial.turn_id == "turn-1"
-        assert set(denial.receipts) == {"written"}
+        if daemon.cfg.mode == "observe":
+            assert denial.audit.reason_code == "cross_run_workspace_isolation"
+            assert not denial.receipts
+        else:
+            assert set(denial.receipts) == {"written"}
         assert denial.balance_context is None
 
 
 def test_claude_b1_blocks_only_disk_verified_noop_write(
-    active_claude_daemon: UserPluginDaemon,
+    live_claude_daemon: UserPluginDaemon,
     tmp_path: Path,
 ) -> None:
-    daemon = active_claude_daemon
+    daemon = live_claude_daemon
     target = tmp_path / "calc.py"
     content = "answer = 1\n"
     target.write_bytes(content.encode("utf-8"))
@@ -1135,3 +1213,44 @@ def test_read_fail_open_events_since_filter_and_malformed_lines(
         "by_host": {"codex": 1},
         "by_reason": {"timeout": 1},
     }
+
+
+def test_fail_open_log_rotates_when_oversized(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from src.harness.user_plugin import hook_client as hc
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    log_path = state_dir / FAIL_OPEN_LOG_FILENAME
+
+    # 1) Direct rotation respects max_bytes and caps backups at FAIL_OPEN_LOG_BACKUPS=2.
+    monkeypatch.setattr(hc, "FAIL_OPEN_LOG_MAX_BYTES", 80)
+    monkeypatch.setattr(hc, "FAIL_OPEN_LOG_BACKUPS", 2)
+    for idx in range(5):
+        hc._record_fail_open(
+            state_dir,
+            host="claude",
+            reason=f"daemon_offline_{idx}",
+            latency_ms=1.25,
+        )
+    assert log_path.is_file()
+    assert (state_dir / f"{FAIL_OPEN_LOG_FILENAME}.1").is_file()
+    assert (state_dir / f"{FAIL_OPEN_LOG_FILENAME}.2").is_file()
+    assert not (state_dir / f"{FAIL_OPEN_LOG_FILENAME}.3").exists()
+
+    # 2) Standalone -S -I hook_client subprocess also rotates oversized fail_open.log.
+    monkeypatch.undo()
+    sub_state = tmp_path / "sub_state"
+    _write_config(sub_state)
+    sub_log = sub_state / FAIL_OPEN_LOG_FILENAME
+    sub_log.write_bytes(b"x" * (hc.FAIL_OPEN_LOG_MAX_BYTES + 16))
+    proc = _run_hook(
+        ["--host", "claude", "--state-dir", str(sub_state)],
+        b'{"hook_event_name": "PreToolUse", "session_id": "s-rot"}',
+    )
+    assert proc.returncode == 0
+    assert _stdout_json(proc) == {}
+    assert (sub_state / f"{FAIL_OPEN_LOG_FILENAME}.1").is_file()
+    assert sub_log.is_file()
+    assert sub_log.stat().st_size < 512

@@ -1412,7 +1412,7 @@ def test_b1_noop_write_proof_after_read_and_write_across_hosts(
     repo.mkdir()
     target = repo / "app.py"
     content = "def f():\n    return 42\n"
-    target.write_text(content, encoding="utf-8")
+    target.write_text(content, encoding="utf-8", newline="\n")
     raw_bytes = target.read_bytes()
     expected_sha256 = hashlib.sha256(raw_bytes).hexdigest()
     st = target.stat()
@@ -1520,7 +1520,7 @@ def test_b1_noop_write_proof_after_read_and_write_across_hosts(
     # Complete Write w_first (with real updated content on disk) -> repeat identical Write w_second
     # produces BOTH noop_write_proof AND standard PreProof fields + mutated_paths!
     new_content = "def f():\n    return 99\n"
-    target.write_text(new_content, encoding="utf-8")
+    target.write_text(new_content, encoding="utf-8", newline="\n")
     new_sha = hashlib.sha256(target.read_bytes()).hexdigest()
     captured.clear()
     mgr.handle_wire_request(
@@ -1714,7 +1714,7 @@ def test_b1_noop_edit_identical_net_noop_and_edit_state_update(
     repo.mkdir()
     target = repo / "calc.py"
     content = "a = 1\nb = 2\n"
-    target.write_text(content, encoding="utf-8")
+    target.write_text(content, encoding="utf-8", newline="\n")
 
     captured: list[dict[str, Any]] = []
     real_enricher = UserTrustedFactsEnricher()
@@ -1875,7 +1875,7 @@ def test_b1_noop_edit_identical_net_noop_and_edit_state_update(
     assert "noop_write_proof" not in captured[-1]["trusted_facts"]
     assert _claude_permission(pre_real_edit) != "deny"
     updated_content = "a = 10\nb = 2\n"
-    target.write_text(updated_content, encoding="utf-8")
+    target.write_text(updated_content, encoding="utf-8", newline="\n")
     mgr.handle_wire_request(
         "claude",
         _claude_hook(
@@ -1974,6 +1974,269 @@ def test_b1_noop_edit_identical_net_noop_and_edit_state_update(
         captured[-1]["trusted_facts"]["noop_write_proof"]["form"]
         == "same_content"
     )
+
+
+@pytest.mark.parametrize(
+    "host, facts_key, read_tool, write_tool, edit_tool, path_key",
+    [
+        ("claude", "trusted_facts", "Read", "Write", "Edit", "file_path"),
+        ("codex", "facts", "read_file", "write_file", "edit_file", "path"),
+        ("dsh", "proof_facts", "read", "write", "edit", "path"),
+    ],
+)
+@pytest.mark.parametrize("form", ["same_content", "same_strings"])
+def test_noop_write_proof_records_host_and_producer(
+    tmp_path: Path,
+    host: str,
+    facts_key: str,
+    read_tool: str,
+    write_tool: str,
+    edit_tool: str,
+    path_key: str,
+    form: str,
+) -> None:
+    target = tmp_path / "calc.py"
+    content = "answer = 42\n"
+    target.write_bytes(content.encode("utf-8"))
+    file_input = {path_key: str(target)}
+    captured: list[dict[str, Any]] = []
+    enricher = UserTrustedFactsEnricher()
+
+    def capture(
+        host: str, event: dict[str, Any], scope: Any
+    ) -> dict[str, Any] | None:
+        enriched = enricher.enrich(host, event, scope)
+        if enriched is not None:
+            captured.append(enriched)
+        return enriched
+
+    mgr = SessionManager(
+        _cfg(tmp_path, preset="W1-MATURE-V30"), environ={}, event_enricher=capture
+    )
+
+    def send(
+        event_id: str,
+        call_id: str,
+        tool_name: str,
+        tool_input: dict[str, Any],
+        output: Any = None,
+    ) -> None:
+        if host == "dsh":
+            event = _dsh_event(
+                "tools/result" if output is not None else "tools/pre-execute",
+                "proof-provenance",
+                cwd=str(tmp_path),
+                event_id=event_id,
+                call_id=call_id,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                tool_output=output,
+            )
+        else:
+            hook = _claude_hook if host == "claude" else _codex_hook
+            event = hook(
+                "PostToolUse" if output is not None else "PreToolUse",
+                "proof-provenance",
+                cwd=str(tmp_path),
+                event_id=event_id,
+                tool_use_id=call_id,
+                tool_name=tool_name,
+                tool_input=tool_input,
+                tool_response=output,
+            )
+        mgr.handle_wire_request(host, event)
+
+    read_output = {
+        "claude": {
+            "file": {
+                "content": content, "startLine": 1, "numLines": 1, "totalLines": 1
+            }
+        },
+        "codex": content,
+        "dsh": {"content": content},
+    }
+    send("read-pre", "read-calc", read_tool, file_input)
+    send("read-post", "read-calc", read_tool, file_input, read_output[host])
+
+    captured.clear()
+    if form == "same_content":
+        send("mutation-pre", "mutation", write_tool, {**file_input, "content": content})
+    else:
+        send(
+            "mutation-pre",
+            "mutation",
+            edit_tool,
+            {**file_input, "old_string": "42", "new_string": "42"},
+        )
+    proof = captured[-1][facts_key]["noop_write_proof"]
+    assert proof["form"] == form
+    assert proof["source_id"] == f"user-plugin:{host}"
+    assert proof["producer"] == "read-calc"
+
+
+@pytest.mark.parametrize(
+    (
+        "disk_bytes", "read_content", "read_verified", "tool_name", "tool_input",
+        "expected_proof_form", "expected_infeasible",
+    ),
+    [
+        pytest.param(
+            b"a\r\nb\r\n", "a\nb\n", True, "Write", {"content": "a\nb\n"}, None, False,
+            id="crlf-to-lf",
+        ),
+        pytest.param(
+            b"\xef\xbb\xbfhello\n", "\ufeffhello\n", False, "Write",
+            {"content": "\ufeffhello\n"}, None, False,
+            id="utf8-bom",
+        ),
+        pytest.param(
+            b"\xffhello\n", "\ufffdhello\n", False, "Write",
+            {"content": "\ufffdhello\n"}, None, False,
+            id="non-utf8",
+        ),
+        pytest.param(
+            b"present\n", "present\n", True, "Edit",
+            {"old_string": "MISSING", "new_string": "MISSING"}, None, True,
+            id="missing-edit-match-complete-read",
+        ),
+        pytest.param(
+            b"present\nunread\n", "present\n", False, "Edit",
+            {"old_string": "MISSING", "new_string": "MISSING"}, None, False,
+            id="missing-edit-match-partial-read",
+        ),
+        pytest.param(
+            b"dup\ndup\n", "dup\ndup\n", True, "Edit",
+            {"old_string": "dup", "new_string": "dup", "replace_all": False},
+            None, False, id="ambiguous-edit-match",
+        ),
+        pytest.param(
+            b"present\n", "present\n", True, "Edit",
+            {"old_string": "present", "new_string": "present"}, "same_strings", False,
+            id="unique-edit-match",
+        ),
+    ],
+)
+def test_b1_noop_proof_requires_exact_disk_content_and_valid_edit_matches(
+    tmp_path: Path,
+    disk_bytes: bytes,
+    read_content: str,
+    read_verified: bool,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    expected_proof_form: str | None,
+    expected_infeasible: bool,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "file.txt"
+    target.write_bytes(disk_bytes)
+
+    captured: list[dict[str, Any]] = []
+    real_enricher = UserTrustedFactsEnricher()
+
+    def spy_enricher(
+        host: str, event: dict[str, Any], scope: Any
+    ) -> dict[str, Any] | None:
+        out = real_enricher.enrich(host, event, scope)
+        if out is not None:
+            captured.append(dict(out))
+        return out
+
+    mgr = SessionManager(
+        _cfg(tmp_path, preset="W1-MATURE-V30"),
+        environ={},
+        event_enricher=spy_enricher,
+    )
+    sid = "claude-b1-exact-disk"
+    cwd = str(repo)
+    file_input = {"file_path": str(target)}
+    line_count = len(read_content.splitlines())
+    total_lines = len(disk_bytes.splitlines())
+    read_input = (
+        {**file_input, "offset": 1, "limit": line_count}
+        if line_count < total_lines
+        else file_input
+    )
+    mgr.handle_wire_request(
+        "claude",
+        _claude_hook(
+            "PreToolUse",
+            sid,
+            cwd=cwd,
+            event_id="read-pre",
+            tool_name="Read",
+            tool_input=read_input,
+            tool_use_id="r1",
+        ),
+    )
+    mgr.handle_wire_request(
+        "claude",
+        _claude_hook(
+            "PostToolUse",
+            sid,
+            cwd=cwd,
+            event_id="read-post",
+            tool_name="Read",
+            tool_input=read_input,
+            tool_use_id="r1",
+            tool_response={
+                "file": {
+                    "content": read_content,
+                    "startLine": 1,
+                    "numLines": line_count,
+                    "totalLines": total_lines,
+                }
+            },
+        ),
+    )
+    scope = mgr._scopes[("claude", DEFAULT_RUN_ID, sid, "main", 0)]
+    known_files = scope.facts[_STATE_KEY].known_files
+    assert len(known_files) == int(read_verified)
+    if read_verified:
+        known = next(iter(known_files.values()))
+        assert known.observed_content == read_content
+        assert known.disk_text.encode("utf-8") == disk_bytes
+
+    captured.clear()
+    response = mgr.handle_wire_request(
+        "claude",
+        _claude_hook(
+            "PreToolUse",
+            sid,
+            cwd=cwd,
+            event_id="mutation-pre",
+            tool_name=tool_name,
+            tool_input={**file_input, **tool_input},
+            tool_use_id="m1",
+        ),
+    )
+    assert captured
+    facts = captured[-1]["trusted_facts"]
+    if expected_proof_form is None:
+        assert "noop_write_proof" not in facts
+    else:
+        proof = facts["noop_write_proof"]
+        assert proof["form"] == expected_proof_form
+        assert proof["disk_verified"] is True
+        assert proof["request_digest"]
+        assert proof["source_id"]
+
+    if expected_infeasible:
+        proof = facts["infeasible_edit_proof"]
+        assert proof["reason"] == "old_string_not_found"
+        assert proof["complete_read"] is True
+        assert proof["disk_verified"] is True
+        assert proof["producer"] == "r1"
+        output = response["body"]["output"]["hookSpecificOutput"]
+        assert output["permissionDecision"] == "deny"
+        assert output["permissionDecisionReason"] == (
+            "Policy block (not tool error): prior step proved infeasible; try another way."
+        )
+        assert _last_pre_audit_row(scope, "m1")["policy_subtype"] == "C.2"
+    else:
+        assert "infeasible_edit_proof" not in facts
+        if expected_proof_form is None:
+            assert _claude_permission(response) != "deny"
 
 
 def test_b1_noop_write_fail_closed_negative_cases_end_to_end(

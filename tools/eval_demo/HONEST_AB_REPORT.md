@@ -1,10 +1,10 @@
 # TokenGuard `W1-MATURE-V30` Honest A/B & User-Plugin Evaluation Report
 
 > **Branch**: `feat/v30-savings-and-ab-eval` (merged with `origin/main` `5ef1d92f7` / PR #215)  
-> **Document Scope**: This report strictly separates **(A) Historical Pre-Overhaul Zero-Block `W1-MATURE-V30` Canary5 & Subagent Evaluation** (recorded before the 2026-12-26 V30 policy overhaul — preserved verbatim with explicit causal-intervention vs. 0-intervention sampling-variance attribution) from **(B) Revised `W1-MATURE-V30` Policy Contract** (post-overhaul architecture; fresh real-machine A/B re-run pending after Wave 3 verification).  
+> **Document Scope**: Part A archives the **Historical Pre-Overhaul Zero-Block `W1-MATURE-V30` Canary5 & Subagent Evaluation** recorded before the 2026-12-26 policy overhaul, with Canary5 pairs grouped by recorded intervention delivery. Part B describes the **Revised `W1-MATURE-V30` Policy Contract**. A fresh real-machine A/B run is pending after Wave 3 verification.
 > **Accounting Formula (strictly honest, zero hidden aux or subagent tokens)**:
-> $$\text{Net\_Savings\_Pct} = \frac{\text{Baseline\_Tokens} - (\text{Active\_Main\_Tokens} + \text{Active\_Aux\_DeepSeek\_Tokens})}{\text{Baseline\_Tokens}}$$
-> where both `Baseline_Tokens` and `Active_Main_Tokens` include **main session + all `subagents/` / DSH recursive `parentSession` child logs**, and `Active_Aux_DeepSeek_Tokens` is metered byte-for-byte via a local transparent HTTP proxy sitting in front of `https://api.deepseek.com`.
+> $$\Delta\% = \frac{\text{Active} - \text{Baseline}}{\text{Baseline}} \times 100\%$$
+> A negative percentage means token reduction. Baseline and active main totals include the **main session and all `subagents/` or recursive DSH `parentSession` child logs**. The active total also includes auxiliary DeepSeek tokens metered byte-for-byte by a local transparent HTTP proxy in front of `https://api.deepseek.com`.
 
 > [!WARNING]
 > **Historical Attribution Notice**: All Canary5, Subagent (`Test B1`), and Protocol E2E (`Test B2`) numbers in **Part A (Sections 1–4)** were collected under the **pre-overhaul zero-block `W1-MATURE-V30`** preset (which had `0 BLOCK_PRE` across all subtypes and `enable_post_execute_folding = True`). They **MUST NOT** be cited as empirical evidence for the revised four-subtype `BLOCK_PRE` + zero-folding `W1-MATURE-V30` contract in **Part B (Section 5)**. No new experimental numbers have been measured yet for the revised policy; a fresh A/B re-run is pending after Wave 3.
@@ -19,20 +19,20 @@
 
 ## 1. Historical Executive Summary (Pre-Overhaul Canary5 Real-Machine A/B)
 
-| Host | Tasks (Canary5) | Baseline_Tokens (`observe`) | Active_Main_Tokens (Pre-Overhaul V30) | Active_Aux_DeepSeek_Tokens | Net_Savings_Pct | Pass_Baseline / Pass_Active | Fail_Open_Count | Hard_Block_Count | Runs With Real Causal Intervention vs. 0-Intervention Variance |
+| Host | Tasks (Canary5) | Baseline_Tokens (`observe`) | Active_Main_Tokens (Pre-Overhaul V30) | Active_Aux_DeepSeek_Tokens | Net_Savings_Pct | Pass_Baseline / Pass_Active | Fail_Open_Count | Hard_Block_Count | Intervention Delivery (Delivered / 0 Delivered) |
 | :--- | :---: | ---: | ---: | ---: | ---: | :---: | :---: | :---: | :--- |
-| **Claude Code (`2.1.358`)** | 5 / 5 | 21,523,417 | 12,983,152 | 0 | **-39.7%** | **3/5 → 4/5 (+1)** | **0** | **0** | **3 causal** (`T0226`, `T0294`, `T0421`); **2 zero-intervention variance** (`T0001`, `T0017`) |
-| **Windows DSH (`0.2.3-alpha.3`)** | 5 / 5 | 12,016,901 | 8,727,514 | 0 | **-27.4%** | **3/5 → 4/5 (+1)** | **0** | **0** | **2 causal** (`T0294`, `T0421`); **3 zero-intervention variance** (`T0001`, `T0017`, `T0226`) |
-| **Combined 2-Host Canary5 Total** | **10 pairs** | **33,540,318** | **21,710,666** | **0** | **-35.3%** | **6/10 → 8/10 (+2)** | **0** | **0** | **5 causal** / **5 zero-intervention sampling variance** |
+| **Claude Code (`2.1.358`)** | 5 / 5 | 21,523,417 | 12,983,152 | 0 | **-39.7%** | **3/5 → 4/5 (+1)** | **0** | **0** | **3 delivered** (`T0226`, `T0294`, `T0421`), **2 zero-delivery** (`T0001`, `T0017`) |
+| **Windows DSH (`0.2.3-alpha.3`)** | 5 / 5 | 12,016,901 | 8,727,514 | 0 | **-27.4%** | **3/5 → 4/5 (+1)** | **0** | **0** | **2 delivered** (`T0294`, `T0421`), **3 zero-delivery** (`T0001`, `T0017`, `T0226`) |
+| **Combined 2-Host Canary5 Total** | **10 pairs** | **33,540,318** | **21,710,666** | **0** | **-35.3%** | **6/10 → 8/10 (+2)** | **0** | **0** | **5 delivered** / **5 zero-delivery** |
 
-### Honest Causal Attribution Split (Pre-Overhaul Canary5)
+### Intervention Delivery Status (Pre-Overhaul Canary5)
 
-Because LLM decoding is stochastic even when no active prompt or output modification is delivered, headline aggregate savings MUST be decomposed into **runs where TokenGuard actually delivered an intervention** versus **runs with zero delivered interventions (pure sampling variance)**:
+Each A/B pair contains a single stochastic run per arm. The logs establish whether TokenGuard delivered an intervention. These single-shot differences cannot establish how much of the token delta the intervention caused, and the zero-delivery pairs also show substantial differences between runs.
 
-| Subset (Pre-Overhaul Canary5) | Pairs | Baseline_Tokens | Active_Main_Tokens | Net_Savings_Pct | Pass (`obs → act`) | Attribution Note |
+| Subset (Pre-Overhaul Canary5) | Pairs | Baseline_Tokens | Active_Main_Tokens | Net_Savings_Pct | Pass (`obs → act`) | Recorded Delivery |
 | :--- | :---: | ---: | ---: | ---: | :---: | :--- |
-| **Causal-intervention runs** (Claude `T0226`, `T0294`, `T0421`; DSH `T0294`, `T0421`) | 5 | 19,462,060 | 14,717,857 | **-24.4%** | 1/5 → 3/5 (+2) | Real ACKed reminders/guides fired; note Claude `T0226` (-80.5%) included `v3_post_execute_folded` (`updatedToolOutput`), which is **withdrawn** in the revised V30 contract, and DSH `T0421` fired `v3_full_write_patch_guide`, which is **disabled** in revised V30 |
-| **Zero-intervention runs** (Claude `T0001`, `T0017`; DSH `T0001`, `T0017`, `T0226`) | 5 | 14,078,258 | 6,992,809 | -50.3% *(non-causal)* | 5/5 → 5/5 (0) | Only `OBSERVE_ONLY` telemetry or clean passthrough occurred (`F.1`/`F.4` observe); **0 hints, 0 folds, 0 blocks delivered** — token delta is sampling variance, not TokenGuard savings |
+| **Delivered-intervention pairs** (Claude `T0226`, `T0294`, `T0421` and DSH `T0294`, `T0421`) | 5 | 19,462,060 | 14,717,857 | **-24.4%** | 1/5 → 3/5 (+2) | Delivery included ACKed reminders and guides. Claude `T0226` (-80.5%) included `v3_post_execute_folded` (`updatedToolOutput`), which is **withdrawn** in revised V30. DSH `T0421` used `v3_full_write_patch_guide`, which is **disabled** in revised V30. |
+| **Zero-delivery / passthrough pairs** (Claude `T0001`, `T0017` and DSH `T0001`, `T0017`, `T0226`) | 5 | 14,078,258 | 6,992,809 | -50.3% | 5/5 → 5/5 (0) | `OBSERVE_ONLY` telemetry (`F.1`/`F.4`) or clean passthrough. **0 hints, 0 folds, 0 blocks delivered**. |
 
 **Historical Key Takeaways**:
 - **Zero quality regressions on either host**: Objective & rubric pass rate improved from **3/5 → 4/5** on **both** Claude Code and Windows DSH (`T0421_klassekart` flipped from `FAIL` to `PASS` on both hosts under pre-overhaul `W1-MATURE-V30`, with real ACKed `v23_check_streak` on Claude and `v3_full_write_patch_guide` on DSH).
@@ -45,27 +45,27 @@ Because LLM decoding is stochastic even when no active prompt or output modifica
 
 ### 2.1 Claude Code (`claude 2.1.358`, `deepseek-flash[1m]`, `--effort medium`, `timeout=480s`)
 
-| Task | Modality | Exit (`obs/act`) | Wall Clock (`obs → act`) | Baseline_Tokens | Active_Main_Tokens | Active_Aux_DeepSeek_Tokens | Net_Savings_Pct | Pass_Baseline / Pass_Active | Fail_Open | Max Hook Latency | Attribution | Observed Pre-Overhaul V30 Triggers (Active) |
+| Task | Modality | Exit (`obs/act`) | Wall Clock (`obs → act`) | Baseline_Tokens | Active_Main_Tokens | Active_Aux_DeepSeek_Tokens | Net_Savings_Pct | Pass_Baseline / Pass_Active | Fail_Open | Max Hook Latency | Delivery Status | Observed Pre-Overhaul V30 Triggers (Active) |
 | :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :--- | :--- |
-| `T0001_autoapprover` | Design Q&A (rubric) | `0 / 0` | `172.7s → 164.1s` | 49,159 | 45,709 | 0 | -7.0% | PASS / PASS | 0 | 661.2 ms | **0-intervention variance** | None (clean passthrough on pure Q&A) |
-| `T0017_fight-ai` | Full-stack fix (objective) | `0 / 0` | `406.6s → 282.9s` | 9,675,749 | 3,471,086 | 0 | -64.1% | PASS† / PASS† | 0 | 1302.0 ms | **0-intervention variance** | `F.4` observe only (no active prompt/fold delivered; delta is stochastic variance) |
-| `T0226_rbtree-lab` | Read-only C audit (rubric) | `0 / 0` | `376.3s → 252.4s` | 4,639,351 | 906,606 | 0 | **-80.5%** | PASS / PASS | 0 | 749.6 ms | **Real causal intervention** | `C.2`, `v23_explore_answer`, `v23_explore_answer_followup`, **`v3_post_execute_folded` (`updatedToolOutput`, withdrawn in revised V30)** |
-| `T0294_invertix-take-home` | 1,957-file Python fix (objective) | `0 / 0` | `424.0s → 260.5s` | 4,592,387 | 4,239,156 | 0 | **-7.7%** | FAIL‡ / FAIL‡ | 0 | 497.5 ms | **Real causal intervention** | `v23_check_streak` (×2, ACKed); -38.6% wall time |
-| `T0421_klassekart` | React feature + algo (objective) | `124 / 124` | `480.5s → 480.4s` | 2,566,771 | 4,320,595 | 0 | +68.3% | FAIL / **PASS** | 0 | 549.8 ms | **Real causal intervention** | `v23_check_streak` (×3, ACKed); passed hidden algo test where baseline failed |
-| **Canary5 Total (5 tasks)** | — | — | `1860.1s → 1440.3s` | **21,523,417** | **12,983,152** | **0** | **-39.7%** | **3/5 → 4/5** | **0** | 1302.0 ms | 3 causal / 2 variance | *Causal-only 3-task subtotal: `11,798,509 → 9,466,357` (-19.8%)* |
+| `T0001_autoapprover` | Design Q&A (rubric) | `0 / 0` | `172.7s → 164.1s` | 49,159 | 45,709 | 0 | -7.0% | PASS / PASS | 0 | 661.2 ms | **0 delivered** | None (clean passthrough on pure Q&A) |
+| `T0017_fight-ai` | Full-stack fix (objective) | `0 / 0` | `406.6s → 282.9s` | 9,675,749 | 3,471,086 | 0 | -64.1% | PASS† / PASS† | 0 | 1302.0 ms | **0 delivered** | `F.4` observe only (no active prompt or fold delivered) |
+| `T0226_rbtree-lab` | Read-only C audit (rubric) | `0 / 0` | `376.3s → 252.4s` | 4,639,351 | 906,606 | 0 | **-80.5%** | PASS / PASS | 0 | 749.6 ms | **Intervention delivered** | `C.2`, `v23_explore_answer`, `v23_explore_answer_followup`, **`v3_post_execute_folded` (`updatedToolOutput`, withdrawn in revised V30)** |
+| `T0294_invertix-take-home` | 1,957-file Python fix (objective) | `0 / 0` | `424.0s → 260.5s` | 4,592,387 | 4,239,156 | 0 | **-7.7%** | FAIL‡ / FAIL‡ | 0 | 497.5 ms | **Intervention delivered** | `v23_check_streak` (×2, ACKed); -38.6% wall time |
+| `T0421_klassekart` | React feature + algo (objective) | `124 / 124` | `480.5s → 480.4s` | 2,566,771 | 4,320,595 | 0 | +68.3% | FAIL / **PASS** | 0 | 549.8 ms | **Intervention delivered** | `v23_check_streak` (×3, ACKed); passed hidden algo test where baseline failed |
+| **Canary5 Total (5 tasks)** | — | — | `1860.1s → 1440.3s` | **21,523,417** | **12,983,152** | **0** | **-39.7%** | **3/5 → 4/5** | **0** | 1302.0 ms | 3 delivered / 2 zero-delivery | *Delivered-intervention 3-task subtotal: `11,798,509 → 9,466,357` (-19.8%)* |
 
-*Completed `rc=0/0` subset (4 tasks: `T0001`, `T0017`, `T0226`, `T0294`): `18,956,646 → 8,662,557` = **-54.3%** net tokens (includes 0-intervention variance on `T0001` & `T0017`).*
+*Completed `rc=0/0` subset (4 tasks: `T0001`, `T0017`, `T0226`, `T0294`): `18,956,646 → 8,662,557` = **-54.3%** net tokens (includes 0-delivery pairs for `T0001` & `T0017`).*
 
 ### 2.2 Windows DSH (`dsh-0.2.3-alpha.3`, `deepseek-flash`, `--permission-mode danger-full-access`, `timeout=420s`)
 
-| Task | Modality | Exit (`obs/act`) | Wall Clock (`obs → act`) | Baseline_Tokens | Active_Main_Tokens | Active_Aux_DeepSeek_Tokens | Net_Savings_Pct | Pass_Baseline / Pass_Active | Fail_Open | Max Hook Latency | Attribution | Observed Pre-Overhaul V30 Triggers (Active) |
+| Task | Modality | Exit (`obs/act`) | Wall Clock (`obs → act`) | Baseline_Tokens | Active_Main_Tokens | Active_Aux_DeepSeek_Tokens | Net_Savings_Pct | Pass_Baseline / Pass_Active | Fail_Open | Max Hook Latency | Delivery Status | Observed Pre-Overhaul V30 Triggers (Active) |
 | :--- | :--- | :---: | :---: | ---: | ---: | ---: | ---: | :---: | :---: | ---: | :--- | :--- |
-| `T0001_autoapprover` | Design Q&A (rubric) | `0 / 0` | `136.4s → 179.8s` | 132,530 | 46,728 | 0 | -64.7% | PASS / PASS | 0 | 1.2 ms | **0-intervention variance** | Clean passthrough (no intervention delivered) |
-| `T0017_fight-ai` | Full-stack fix (objective) | `0 / 0` | `191.6s → 215.3s` | 3,676,941 | 2,994,898 | 0 | -18.5% | PASS† / PASS† | 0 | 1734.9 ms | **0-intervention variance** | `F.4` observe only (no intervention delivered) |
-| `T0226_rbtree-lab` | Read-only C audit (rubric) | `0 / 0` | `149.7s → 105.2s` | 543,879 | 434,388 | 0 | -20.1% | PASS / PASS | 0 | 742.3 ms | **0-intervention variance** | `F.1` observe only (no intervention delivered; -29.7% wall time is variance) |
-| `T0294_invertix-take-home` | 1,957-file Python fix (objective) | `124 / 124` | `420.4s → 420.4s` | 3,598,444 | 1,777,867 | 0 | **-50.6%** | FAIL‡ / N/A‡ | 0 | 3433.6 ms | **Real causal intervention** | `v23_check_streak` (ACKed) |
-| `T0421_klassekart` | React feature + algo (objective) | `124 / 124` | `420.4s → 420.4s` | 4,065,107 | 3,473,633 | 0 | **-14.6%** | FAIL / **PASS** | 0 | 330.0 ms | **Real causal intervention** | `v3_full_write_patch_guide` (ACKed; disabled in revised V30); passed hidden algo test where baseline failed |
-| **Canary5 Total (5 tasks)** | — | — | `1318.5s → 1341.1s` | **12,016,901** | **8,727,514** | **0** | **-27.4%** | **3/5 → 4/5** | **0** | 3433.6 ms | 2 causal / 3 variance | *Causal-only 2-task subtotal: `7,663,551 → 5,251,500` (-31.5%)* |
+| `T0001_autoapprover` | Design Q&A (rubric) | `0 / 0` | `136.4s → 179.8s` | 132,530 | 46,728 | 0 | -64.7% | PASS / PASS | 0 | 1.2 ms | **0 delivered** | Clean passthrough (no intervention delivered) |
+| `T0017_fight-ai` | Full-stack fix (objective) | `0 / 0` | `191.6s → 215.3s` | 3,676,941 | 2,994,898 | 0 | -18.5% | PASS† / PASS† | 0 | 1734.9 ms | **0 delivered** | `F.4` observe only (no intervention delivered) |
+| `T0226_rbtree-lab` | Read-only C audit (rubric) | `0 / 0` | `149.7s → 105.2s` | 543,879 | 434,388 | 0 | -20.1% | PASS / PASS | 0 | 742.3 ms | **0 delivered** | `F.1` observe only (no intervention delivered, with a -29.7% observed wall-clock change) |
+| `T0294_invertix-take-home` | 1,957-file Python fix (objective) | `124 / 124` | `420.4s → 420.4s` | 3,598,444 | 1,777,867 | 0 | **-50.6%** | FAIL‡ / N/A‡ | 0 | 3433.6 ms | **Intervention delivered** | `v23_check_streak` (ACKed) |
+| `T0421_klassekart` | React feature + algo (objective) | `124 / 124` | `420.4s → 420.4s` | 4,065,107 | 3,473,633 | 0 | **-14.6%** | FAIL / **PASS** | 0 | 330.0 ms | **Intervention delivered** | `v3_full_write_patch_guide` (ACKed; disabled in revised V30); passed hidden algo test where baseline failed |
+| **Canary5 Total (5 tasks)** | — | — | `1318.5s → 1341.1s` | **12,016,901** | **8,727,514** | **0** | **-27.4%** | **3/5 → 4/5** | **0** | 3433.6 ms | 2 delivered / 3 zero-delivery | *Delivered-intervention 2-task subtotal: `7,663,551 → 5,251,500` (-31.5%)* |
 
 #### Transparent Disclosure of Test-Environment Notes & Earlier Round Anomalies
 - **† `T0017_fight-ai` `.pyc` copy artifact**: Our harness's `copytree(..., ignore=__pycache__, *.pyc)` omitted 10 pre-existing `.pyc` files listed in `W0/tree_sha256.json`, which initially triggered identical `prohibition_violation(10)` on all 4 arms (`observe` and `active` on both hosts). Restoring those 10 unmodified `W0` `.pyc` files before invoking `tools/rq4-factory/content_judges.py:evaluate_task_artifact` yielded `binary=True / obj=pass / prohib=False(0)` on all 4 arms.
@@ -80,22 +80,22 @@ Because LLM decoding is stochastic even when no active prompt or output modifica
 
 Prompt explicitly instructed both hosts to spawn 2 parallel subagents (Subagent A: memory ownership & overwrite leaks; Subagent B: deletion, successor splice & NULL/double-free paths) without editing files.
 
-| Host | Arm | Exit | Wall Clock | Main Tokens | Subagent Tokens (`files`) | Subagent Share | Total Tokens (Honest) | Aux Tokens | Fail Open | Hard Blocks | Attribution & Verified Live Subagent Governance |
+| Host | Arm | Exit | Wall Clock | Main Tokens | Subagent Tokens (`files`) | Subagent Share | Total Tokens (Honest) | Aux Tokens | Fail Open | Hard Blocks | Delivery Status & Observed Subagent Behavior |
 | :--- | :--- | :---: | :---: | ---: | ---: | :---: | ---: | ---: | :---: | :---: | :--- |
 | **Claude Code** | `observe` | `0` | `311.3s` | 107,532 | 2,720,195 (`2`) | **96.2%** | 2,827,727 | 0 | 0 | 0 | Baseline; 2 independent child `actor_id` scopes, 0 `foreign_actor`, PASS rubric |
-| **Claude Code** | `active` | `0` | `463.5s` | 130,815 | 3,329,365 (`2`) | **96.2%** | 3,460,180 | 0 | 0 | 0 | **Real causal intervention**: `SubagentStart` hints injected; subagent requests dropped `48 → 41 (-14.6%)`; Round 1 subagent `a3ca0ae7` independently received & ACKed `C.2 remind_post`; PASS rubric |
+| **Claude Code** | `active` | `0` | `463.5s` | 130,815 | 3,329,365 (`2`) | **96.2%** | 3,460,180 | 0 | 0 | 0 | **Intervention delivered**: `SubagentStart` hints injected; observed subagent requests changed `48 → 41 (-14.6%)`; Round 1 subagent `a3ca0ae7` independently received & ACKed `C.2 remind_post`; PASS rubric |
 | **Windows DSH** | `observe` | `0` | `121.6s` | 657,918 | 680,773 (`2`) | **50.9%** | 1,338,691 | 0 | 0 | 0 | Baseline; recursive `parentSession` logs discovered & summed by `usage.py` |
-| **Windows DSH** | `active` | `0` | `144.7s` | 551,869 | 791,875 (`2`) | **58.9%** | 1,343,744 | 0 | 0 | 0 | **Real causal intervention**: Main tokens `-16.1%`; `v23_explore_answer` ACKed; Round 1 child subagent independently received & ACKed `C.2 remind_post` (total 809,054 tok = 156,920 main + 652,134 subagents, 80.6% share) |
+| **Windows DSH** | `active` | `0` | `144.7s` | 551,869 | 791,875 (`2`) | **58.9%** | 1,343,744 | 0 | 0 | 0 | **Intervention delivered**: Main tokens `-16.1%`; `v23_explore_answer` ACKed; Round 1 child subagent independently received & ACKed `C.2 remind_post` (total 809,054 tok = 156,920 main + 652,134 subagents, 80.6% share) |
 
 **Critical Accounting Proof**:
 - Without our `usage.py` fixes (`CLAUDE_CONFIG_DIR` + `subagents/agent-*.jsonl` + Agent Team discovery on Claude Code, and recursive `parentSession` sibling discovery on DSH), `SUBAGENT_B1` would have under-reported token usage by **96.2%–97.7%** on Claude Code and **50.9%–80.6%** on DSH.
-- **Why pre-overhaul `SUBAGENT_B1` `active` had `+22.4%` (Claude) / `+0.4%` (DSH) tokens**: At the time of that pre-overhaul run, `sessions.py` did not yet forward `SubagentStart` `delegated_prompt` into child `StagedLeverEngine` scopes, so child subagents ran structural `C.2`/`F.4` checks (confirmed firing) without per-subagent `explore`/`finish` levers. This cross-scope handoff is now part of the revised V30 implementation in Part B.
+- Pre-overhaul `SUBAGENT_B1` `active` used `+22.4%` (Claude) / `+0.4%` (DSH) tokens. In those runs, child scopes ran structural `C.2`/`F.4` checks without the `delegated_prompt` handoff for per-subagent `explore`/`finish` levers. Part B describes the revised V30 handoff.
 
 ### 3.2 Historical `Test B2` & Live Daemon Protocol E2E (`v30_plugin_protocol_e2e.py`, Pre-Overhaul V30)
 
 Recorded against the **pre-overhaul** `W1-MATURE-V30` daemon (`0 BLOCK_PRE`, `enable_post_execute_folding=True`) over Windows named pipe (`0.044 ms` probe latency via `win_compat.probe_windows_named_pipe`), driving both `hook_client.py` (`python -S -I -X utf8`) and `dsh_bridge.py` (v=2 JSON-line frames):
 
-- **Pre-overhaul multi-turn zero hard blocking (`C1`)**: Turn 1 `"先别改，先分析 calc.py 的 bug"` + 3× duplicate `Read(calc.py)` (`A.1 = OBSERVE_ONLY`) → Turn 2 `"行，继续吧，把 bug 修掉并跑 pytest 验证"` + `Edit(calc.py)` → **0 `BLOCK_PRE`, 0 `permissionDecision: "deny"`**. *(In revised V30, Turn 1 duplicate `Read` remains `A.1 = OBSERVE_ONLY`, Turn 2 `"行，继续吧，把 bug 修掉..."` lifts the `no_write` ban cleanly via the dual-intent checklist + `user_bans`, and `E.2` blocks only genuinely prohibited edits with single retry release.)*
+- **Pre-overhaul multi-turn zero hard blocking (`C1`)**: Turn 1 `"先别改，先分析 calc.py 的 bug"` + 3× duplicate `Read(calc.py)` (`A.1 = OBSERVE_ONLY`) → Turn 2 `"行，继续吧，把 bug 修掉并跑 pytest 验证"` + `Edit(calc.py)` → **0 `BLOCK_PRE`, 0 `permissionDecision: "deny"`**. *(In revised V30, Turn 1 duplicate `Read` remains `A.1 = OBSERVE_ONLY`, Turn 2 `"行，继续吧，把 bug 修掉..."` lifts the `no_write` ban cleanly via the dual-intent checklist + `user_bans`, and `E.2` applies the revised scoped retry rule.)*
 - **Pre-overhaul dual-host lossless folding `B2-1` (`C2` & `D1`) — WITHDRAWN IN REVISED V30**:
   - Under the pre-overhaul preset, Claude Code `PostToolUse(Bash)` folded 27,039 chars → 5,692 chars (-78.9%) via `updatedToolOutput` and DSH folded 27,039 chars → 5,711 chars (-78.9%) via `deterministic_log_fold`.
   - **In revised `W1-MATURE-V30`, all default output folding/rewriting is withdrawn** (`enable_post_execute_folding = False`, `enable_exact_repeat_pointer_replacement = False`, `enable_selective_append_narrowing = False`) to uphold the project's non-truncation boundary (`facts.md` §5).
@@ -134,13 +134,17 @@ Recorded against the **pre-overhaul** `W1-MATURE-V30` daemon (`0 BLOCK_PRE`, `en
 | Subtypes | Revised V30 Action | Policy Contract & Guardrails |
 | :--- | :---: | :--- |
 | **`A.1`** (duplicate read / repeat execution) | **`OBSERVE_ONLY`** | Strictly zero intervention on V30 in both `full` and `local_only` modes (PR #215's forced `A.1 = BLOCK_PRE` override in `user_plugin/policy.py` is removed for V30 based on resolved `stage25_variant`, while genuine historical V29 active retains its legacy behavior; `staged_levers.finish_reminder` is reclassified from `A.1` to `E.1` on V30 so A.1 has genuinely zero interventions). |
-| **`B.1`** (no-op write), **`C.1`** (blind retry after deterministic failure), **`C.2`** (proven infeasible path) | **`BLOCK_PRE`** | Deterministic proof chain required (including disk-verified `noop_write_proof` for B.1 on Claude, Codex, and DSH); `FIRST_GENUINE_RETRY` release applies; zero `CANCEL_IN_FLIGHT`. |
-| **`E.2`** (explicit user constraint violation) | **`BLOCK_PRE`** | Softened `may` wording + **`allow_e2_retry_release = True`** (allows ONE single genuine retry release per turn on DSH via full receipt/distinct batch, and single written-ACK retry release on Claude/Codex plugin hosts without faking `model_visible`; cross-subtype and cross-`constraint_id` counters are strictly isolated). **Cross-run workspace isolation remains permanently hard-denied and exempt from retry release.** |
+| **`B.1`** (no-op write), **`C.1`** (blind retry after deterministic failure), **`C.2`** (proven infeasible path) | **`BLOCK_PRE`** | Requires deterministic proof, including a disk-verified `noop_write_proof` for B.1 on Claude, Codex, and DSH. `FIRST_GENUINE_RETRY` applies under the configured balance rules. Zero `CANCEL_IN_FLIGHT`. |
+| **`E.2`** (explicit user constraint violation) | **`BLOCK_PRE`** | Uses `may` wording. `allow_e2_retry_release = True` permits at most one qualifying retry per `(turn, constraint_id)`. Cross-run workspace isolation is exempt from release. |
 | **`D.1`**, **`E.1`**, **`E.3`** | **`REMIND_POST`** | Non-blocking soft reminders; all heuristic advisory wording includes `may`. |
 | **`F.3`** (unnecessary small subagent dispatch), **`F.6`** (inefficient verification, online LLM off by default) | **`GUIDE_POST`** | Non-blocking guidance (`F.3` advisory includes `may` and skips when user explicitly asked for subagents). |
 | **`F.1`**, **`F.2`**, **`F.4`** | **`OBSERVE_ONLY`** | Preserves V28/V29 large-sample findings. |
 
 *Frozen historical presets `W1-MATURE-V26` through `W1-MATURE-V29` keep 100% unchanged actions, templates, and protocol digests.*
+
+- **E.2 retry evidence by host.** The full delivery path requires a confirmed receipt and a distinct decision batch. The turn window (`_Window`) tracks seen decision batches across all tool calls that supply batch metadata. A known same-batch or same-model-decision retry remains blocked. Claude and Codex plugin hooks can use a bound `written` ACK. For plugin hosts without reliable batch metadata, the `written` receipt confirms the denial response was written and gives lower assurance that the model saw it and retried in a later batch.
+- **B.1 byte fidelity and edit validation.** A stable disk snapshot must decode as UTF-8 without a BOM. The full-write comparison preserves exact bytes and newlines, so a normalized `Read` response cannot justify blocking a CRLF-to-LF conversion. `Edit` and `MultiEdit` validate each replacement in order, including identical old and new strings. Each old string must occur, and must occur exactly once unless `replace_all` is enabled. The final result must match the disk contents exactly. Valid proof includes `disk_verified`, `request_digest`, and `source_id`.
+- **Local-only preset identity.** V30 runs resolved in `local_only` mode report `RQ5-V30-LOCAL` as the effective preset and disable online semantic providers. The `full` mode uses `W1-MATURE-V30`.
 
 ### 5.3 Subtype-Specific Ultra-Short `BLOCK_PRE` Wording (62–77 chars, `<= 160` chars Guaranteed)
 - Controlled by opt-in `OnlinePolicyConfig.v30_specific_block_wording = True` on V30 (`False` on V26–V29).
@@ -158,14 +162,15 @@ Recorded against the **pre-overhaul** `W1-MATURE-V30` daemon (`0 BLOCK_PRE`, `en
   - **Negative checklist & scoped lifts**: `constraints` (`<= 6` summary strings), `lifted_constraint_ids`, `lifted_scopes` (strictly within `{"no_write", "no_exec", "forbidden_path"}`), and `turn_relation`.
 - Every deterministic `Ban` carries a stable `constraint_id` and `scope`; `filter_lifted_bans()` lifts **only** matching IDs/scopes (e.g., lifting `no_write` keeps `no_exec` and `forbidden_path` intact; empty/missing/timed-out LLM responses, delegated prompts, tool outputs, and synthetic echoes never clear standing user bans).
 - Async prefetch is keyed by `(generation, request_epoch, prior_snapshot_digest, latest_message)`, committed monotonically by `(request_epoch, revision)` so late older turns never overwrite newer turns, and never triggers duplicate synchronous fallback calls when already inflight.
+- In plugin `full` mode, `_BoundedF6Client` and `_BoundedIntentProvider` use a worker that copies the caller's `contextvars` and runs the real provider inside that context. The active attempt sink and router remain available to the worker for attempt IDs and usage attribution.
 
 ### 5.5 Subagent Dispatch Governance (Zero Keyword Lists) & Host-Specific Installer
 - **Zero hardcoded drift keyword lists**: `_DRIFT_KEYWORDS`, `_DRIFT_KEYWORD_PATTERNS`, `_check_intent_drift`, `_significant_tokens`, `_STOPWORDS` (in `claude_online.py`) and `_DISPATCH_EXTRA_TERMS` + all token-disjointness drift heuristics (in `staged_levers.py`) are completely deleted.
-- Main-agent `Agent`/`Task` dispatches run once per `call_id` in `PreToolUse` using deterministic structural checks (duplicate dispatch + `F.3` single small task) plus low-frequency bounded-timeout (`<= 800 ms`, fail-open, capped per-root call budget) semantic alignment against the active dual checklists; all heuristic advisories carry `may`.
-- **Safe cross-scope `SubagentStart` correlation**: Correlates child `delegated_prompt` only via explicit `delegated_prompt`, matching `parent_tool_use_id`/`dispatch_call_id`, or confirmed `agent_id` (zero blind FIFO or single-pending guessing), bound once via `staged.bind_delegated_prompt(..., inherited_constraints=...)`.
-- **Host-specific installer & ownership-safe uninstall (`src/harness/user_plugin/installer.py`)**:
+- Main-agent `Agent`/`Task` dispatches use structural checks in `PreToolUse` (duplicate dispatch and `F.3` single small task) and, when enabled, semantic alignment against the two checklists. The caller waits up to `800 ms` for semantic alignment and proceeds on timeout. The plugin shares one `SubagentSemanticBudget` across the root session's scopes, with up to 6 calls and at most 2 in flight. A worker retains its slot until it finishes, including after the caller times out. Heuristic advisories carry `may`.
+- **Atomic `SubagentStart` correlation and parent bans.** A pending dispatch can be claimed by only one child agent under the registry lock. Correlation requires a matching `parent_tool_use_id`/`dispatch_call_id` or a confirmed `agent_id`. A host-supplied `delegated_prompt` can also bind directly to the identified child. The handoff installs the correlated parent `Ban` objects in the child Governor for E.2 enforcement and supplies the delegated prompt and constraint summaries to the staged levers.
+- **Host-specific installer and ownership-safe uninstall (`src/harness/user_plugin/installer.py`).**
   - Split `HOOK_EVENTS` into `CLAUDE_HOOK_EVENTS` (10 events: 6 common + `SubagentStart`, `SubagentStop`, `TeammateIdle`, `TaskCompleted`, with `TeammateIdle`/`TaskCompleted` omitting `matcher` per Claude Code docs) and `CODEX_HOOK_EVENTS` (6 common events only — zero Claude lifecycle leakage into Codex).
-  - Manifest records per-entry ownership (`created_by_tokenguard`, exact wrapper/matcher/command) so `uninstall` removes only TokenGuard-created entries and preserves both pre-existing identical user commands and post-install user-added hooks.
+  - Claude, Codex, and DSH uninstall remove an entry only when the manifest verifies TokenGuard ownership and the config path matches. The unmodified entry must occur exactly once. Uninstall preserves entries with uncertain ownership, path mismatches, modifications, or duplicates and emits a manual-review warning when it detects such a candidate.
 
 ### 5.6 Pending Post-Wave-3 Validation Plan
-Once Wave 2 and Wave 3 code verification, full automated `pytest` + `ruff` + `tsc` suites, and protocol E2E tests are green, a **fresh real-machine Canary5 + Subagent A/B evaluation** will be executed against the revised `W1-MATURE-V30` contract (with honest causal-vs-variance attribution and full aux/subagent token metering) and appended as **Part C** before claiming empirical savings for the revised policy.
+After Wave 2 and Wave 3 code verification, full automated `pytest`, `ruff`, and `tsc` suites, and protocol E2E tests pass, Part C will record a **fresh real-machine Canary5 + Subagent A/B evaluation** of the revised `W1-MATURE-V30`, with delivery status and full auxiliary and subagent token accounting.

@@ -59,6 +59,7 @@ def test_defaults(tmp_path: Path) -> None:
     assert cfg.repo_root == str(Path(__file__).resolve().parents[2])
     assert os.path.isabs(cfg.python_exe)
     assert cfg.mode == "active"
+    assert DEFAULT_PRESET == "W1-MATURE-V30"
     assert cfg.preset == DEFAULT_PRESET
     assert cfg.semantic_mode_preference == "auto"
     assert cfg.api_key_env == DEFAULT_API_KEY_ENV
@@ -470,7 +471,7 @@ def test_pure_stdlib_importability() -> None:
             "from pathlib import Path",
             "from src.harness.user_plugin import config",
             "assert 'src.harness.native_session' not in sys.modules",
-            "assert config.DEFAULT_PRESET == 'W1-MATURE-V29'",
+            "assert config.DEFAULT_PRESET == 'W1-MATURE-V30'",
             "assert config.SCHEMA_VERSION == 1",
             "addr = config.compute_pipe_address(Path('.'))",
             "assert addr",

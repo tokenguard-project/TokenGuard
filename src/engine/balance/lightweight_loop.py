@@ -175,9 +175,9 @@ class _Counter:
     target: str | None = None
     # The generation already reset by a matching success (C23/C24).
     last_success_generation: int = -1
-    # Stage 2 FIRST_GENUINE_RETRY tracking: the last confirmed denial's
-    # model decision and concurrent batch id, plus the most recent blocked
-    # batch id so a delayed sibling in the same batch cannot trigger release.
+    # E.2 must also recognize siblings of blocks that never received a ticket.
+    seen_decision_batch_ids: set[str] = field(default_factory=set)
+    seen_model_decision_ids: set[str] = field(default_factory=set)
     last_confirmed_model_decision_id: str | None = None
     last_confirmed_decision_batch_id: str | None = None
     last_blocked_model_decision_id: str | None = None
@@ -196,6 +196,15 @@ class _Counter:
     written_deny_delivery_ids: list[str] = field(default_factory=list)
     written_first_delivery_id: str | None = None
 
+    def record_block(self, decision_id: str | None, batch_id: str | None) -> None:
+        if decision_id is not None:
+            self.seen_model_decision_ids.add(decision_id)
+            self.last_blocked_model_decision_id = decision_id
+        if batch_id is not None:
+            self.seen_decision_batch_ids.add(batch_id)
+        # None records an unknown batch so later full-receipt retries fail closed.
+        self.last_blocked_decision_batch_id = batch_id
+
     def reset(self) -> None:
         self.count = 0
         self.delivery_ids.clear()
@@ -205,6 +214,8 @@ class _Counter:
         self.last_confirmed_decision_batch_id = None
         self.last_blocked_model_decision_id = None
         self.last_blocked_decision_batch_id = None
+        self.seen_decision_batch_ids.clear()
+        self.seen_model_decision_ids.clear()
         self.written_deny_count = 0
         self.written_deny_attempt_ids.clear()
         self.written_deny_delivery_ids.clear()
@@ -255,6 +266,19 @@ class _Window:
     counters: list[_Counter] = field(default_factory=list)
     attempts: dict[str, _Attempt] = field(default_factory=dict)
     mutated_paths: set[str] = field(default_factory=set)
+    released_e2_keys: set[tuple[str | None, str | None]] = field(default_factory=set)
+    seen_decision_batch_ids: set[str] = field(default_factory=set)
+    seen_model_decision_ids: set[str] = field(default_factory=set)
+
+    def record_decision(self, decision_id: str | None, batch_id: str | None) -> None:
+        if batch_id is not None:
+            self.seen_decision_batch_ids.add(batch_id)
+        if decision_id is not None:
+            self.seen_model_decision_ids.add(decision_id)
+
+
+def _normalize_decision_id(value: str | None) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
 
 
 def _canonical_input(value: object) -> str:
@@ -457,6 +481,22 @@ class LightweightBalanceLoop:
             self._windows[session_id] = window
         return window
 
+    def observe_turn_decision(
+        self,
+        session_id: str,
+        turn_id: str,
+        policy_revision: str,
+        *,
+        model_decision_id: str | None = None,
+        decision_batch_id: str | None = None,
+    ) -> None:
+        """Record decisions for tool calls that bypass the pre-block gate."""
+        window = self._window_for(session_id, turn_id, policy_revision)
+        window.record_decision(
+            _normalize_decision_id(model_decision_id),
+            _normalize_decision_id(decision_batch_id),
+        )
+
     def _find_counter(
         self,
         window: _Window,
@@ -557,19 +597,12 @@ class LightweightBalanceLoop:
             if norm_denial_source is not None
             else ("explicit_constraint" if verified_explicit_constraint else None)
         )
-        norm_decision_id = (
-            model_decision_id.strip()
-            if isinstance(model_decision_id, str) and model_decision_id.strip()
-            else None
-        )
-        norm_batch_id = (
-            decision_batch_id.strip()
-            if isinstance(decision_batch_id, str) and decision_batch_id.strip()
-            else None
-        )
+        norm_decision_id = _normalize_decision_id(model_decision_id)
+        norm_batch_id = _normalize_decision_id(decision_batch_id)
 
+        gate_decision = None
         if is_final_deliverable is None:
-            return BalanceDecision(
+            gate_decision = BalanceDecision(
                 decision=BalanceDecisionKind.ALLOW_BY_UNPROVEN_GATE,
                 allow_execution=True,
                 persistence_count=0,
@@ -581,8 +614,8 @@ class LightweightBalanceLoop:
                     "closed"
                 ),
             )
-        if is_final_deliverable:
-            return BalanceDecision(
+        elif is_final_deliverable:
+            gate_decision = BalanceDecision(
                 decision=BalanceDecisionKind.ALLOW_BY_DELIVERABLE_GATE,
                 allow_execution=True,
                 persistence_count=0,
@@ -591,8 +624,8 @@ class LightweightBalanceLoop:
                 guidance_message=None,
                 reason="the call produces a final deliverable",
             )
-        if not balance_enabled:
-            return BalanceDecision(
+        elif not balance_enabled:
+            gate_decision = BalanceDecision(
                 decision=BalanceDecisionKind.PASSTHROUGH_BLOCK,
                 allow_execution=False,
                 persistence_count=0,
@@ -601,6 +634,11 @@ class LightweightBalanceLoop:
                 guidance_message=None,
                 reason="balance correction is disabled; the original block stands",
             )
+        if gate_decision is not None:
+            if norm_decision_id is not None or norm_batch_id is not None:
+                window = self._window_for(session_id, turn_id, policy_revision)
+                window.record_decision(norm_decision_id, norm_batch_id)
+            return gate_decision
 
         window = self._window_for(session_id, turn_id, policy_revision)
         identity = generic_tool_identity(
@@ -624,29 +662,13 @@ class LightweightBalanceLoop:
             denial_source=effective_denial_source,
         )
         existing = window.attempts.get(attempt_id)
-        if existing is not None:
-            if existing.request_hash == request_hash:
-                return existing.decision
-            if verified_explicit_constraint:
-                return BalanceDecision(
-                    decision=BalanceDecisionKind.BLOCK_SECOND_WITH_CORRECTION,
-                    allow_execution=False,
-                    persistence_count=max(1, existing.expected_count),
-                    linked_first_delivery_id=(
-                        existing.counter.first_delivery_id
-                        or existing.counter.written_first_delivery_id
-                    ),
-                    is_false_positive=None,
-                    guidance_message=(
-                        "Blocked by policy, not an environment failure: this action "
-                        "conflicts with an explicit user constraint and is exempt "
-                        "from retry auto-release."
-                    ),
-                    reason="explicit_constraint_violation_exempt_from_attempt_conflict",
-                )
+        if existing is not None and existing.request_hash == request_hash:
+            window.record_decision(norm_decision_id, norm_batch_id)
+            return existing.decision
+        if existing is not None and not verified_explicit_constraint:
             # The same attempt id now names a different request.  Never reuse
             # the old verdict or its guidance; allow this conflicting retry.
-            return BalanceDecision(
+            decision = BalanceDecision(
                 decision=BalanceDecisionKind.ALLOW_BY_ATTEMPT_CONFLICT,
                 allow_execution=True,
                 persistence_count=0,
@@ -655,6 +677,8 @@ class LightweightBalanceLoop:
                 guidance_message=None,
                 reason="attempt_conflict",
             )
+            window.record_decision(norm_decision_id, norm_batch_id)
+            return decision
 
         fallback_key = (
             _unknown_fallback_key(
@@ -682,6 +706,29 @@ class LightweightBalanceLoop:
             )
             window.counters.append(counter)
 
+        if existing is not None:
+            # Preserve the original attempt while recording the conflicting deny
+            # against the action and constraint of the new request.
+            decision = BalanceDecision(
+                decision=BalanceDecisionKind.BLOCK_SECOND_WITH_CORRECTION,
+                allow_execution=False,
+                persistence_count=max(1, existing.expected_count),
+                linked_first_delivery_id=(
+                    existing.counter.first_delivery_id
+                    or existing.counter.written_first_delivery_id
+                ),
+                is_false_positive=None,
+                guidance_message=(
+                    "Blocked by policy, not an environment failure: this action "
+                    "conflicts with an explicit user constraint and is exempt "
+                    "from retry auto-release."
+                ),
+                reason="explicit_constraint_violation_exempt_from_attempt_conflict",
+            )
+            counter.record_block(norm_decision_id, norm_batch_id)
+            window.record_decision(norm_decision_id, norm_batch_id)
+            return decision
+
         if not delivered_previous_deny and (
             counter.count > 0 or counter.written_deny_count > 0
         ):
@@ -689,6 +736,23 @@ class LightweightBalanceLoop:
 
         persistence_count = counter.count + 1
         expected_count = counter.count + 1
+        # Anonymous constraints are scoped to the action counter. The window
+        # retains that counter across resets, so its identity stays stable.
+        action_key = (
+            counter.identity.canonical_key
+            if counter.identity is not None
+            else counter.fallback_key
+        )
+        e2_release_key = (effective_denial_source, norm_constraint_id or action_key)
+        e2_release_consumed = (
+            counter.released_once or e2_release_key in window.released_e2_keys
+        )
+        e2_ids_are_new = (
+            norm_batch_id not in counter.seen_decision_batch_ids
+            and norm_decision_id not in counter.seen_model_decision_ids
+            and norm_batch_id not in window.seen_decision_batch_ids
+            and norm_decision_id not in window.seen_model_decision_ids
+        )
         e2_plugin_written_eligible = (
             verified_explicit_constraint
             and allow_e2_release
@@ -705,6 +769,7 @@ class LightweightBalanceLoop:
         )
         plugin_written_retry_ready = (
             e2_plugin_written_eligible
+            and e2_ids_are_new
             and bool(attempt_id)
             and attempt_id not in counter.written_deny_attempt_ids
             and delivered_previous_deny
@@ -736,7 +801,7 @@ class LightweightBalanceLoop:
             linked_delivery_id = (
                 counter.first_delivery_id or counter.written_first_delivery_id
             )
-            if counter.released_once:
+            if e2_release_consumed:
                 decision = BalanceDecision(
                     decision=BalanceDecisionKind.BLOCK_SECOND_WITH_CORRECTION,
                     allow_execution=False,
@@ -771,7 +836,6 @@ class LightweightBalanceLoop:
                     and cond_not_same_known_decision
                     and cond_not_same_known_batch
                 ):
-                    counter.released_once = True
                     decision = BalanceDecision(
                         decision=BalanceDecisionKind.ALLOW_ON_PERSISTENCE,
                         allow_execution=True,
@@ -817,7 +881,7 @@ class LightweightBalanceLoop:
                     ),
                     reason="explicit_constraint_violation_exempt_from_retry_release",
                 )
-            elif verified_explicit_constraint and counter.released_once:
+            elif verified_explicit_constraint and e2_release_consumed:
                 decision = BalanceDecision(
                     decision=BalanceDecisionKind.BLOCK_SECOND_WITH_CORRECTION,
                     allow_execution=False,
@@ -854,9 +918,8 @@ class LightweightBalanceLoop:
                     and cond_diff_batch
                     and cond_same_target
                     and cond_prior_written_unexecuted
+                    and (not verified_explicit_constraint or e2_ids_are_new)
                 ):
-                    if verified_explicit_constraint:
-                        counter.released_once = True
                     decision = BalanceDecision(
                         decision=BalanceDecisionKind.ALLOW_ON_PERSISTENCE,
                         allow_execution=True,
@@ -890,7 +953,6 @@ class LightweightBalanceLoop:
                         )
                     )
                 ):
-                    counter.released_once = True
                     decision = BalanceDecision(
                         decision=BalanceDecisionKind.ALLOW_ON_PERSISTENCE,
                         allow_execution=True,
@@ -962,11 +1024,16 @@ class LightweightBalanceLoop:
                 ),
             )
 
+        window.record_decision(norm_decision_id, norm_batch_id)
         if decision.decision in _BLOCK_KINDS:
-            if norm_decision_id is not None:
-                counter.last_blocked_model_decision_id = norm_decision_id
-            # None records an unknown batch so later retries fail closed.
-            counter.last_blocked_decision_batch_id = norm_batch_id
+            counter.record_block(norm_decision_id, norm_batch_id)
+        elif (
+            decision.decision is BalanceDecisionKind.ALLOW_ON_PERSISTENCE
+            and verified_explicit_constraint
+            and allow_e2_release
+        ):
+            counter.released_once = True
+            window.released_e2_keys.add(e2_release_key)
 
         window.attempts[attempt_id] = _Attempt(
             decision=decision,
@@ -1186,13 +1253,11 @@ class LightweightBalanceLoop:
     def retire_delivery(
         self, delivery_id: str, *, contradicted: bool
     ) -> bool:
-        """Withdraw a pending ticket after a timeout or execution evidence.
+        """Withdraw a ticket after a timeout or a contradictory receipt.
 
-        An expired or unprovable ticket releases its level so a later attempt
-        may bind again.  If execution really contradicted the denial in the
-        current chain, the polluted counting generation is invalidated; a
-        ticket from an older generation is audit-only and never touches the
-        current chain.
+        An expired pending ticket frees its level for another attempt. A
+        contradiction invalidates the current generation even after confirmation.
+        Retiring a stale ticket leaves the current chain untouched.
         """
         if not delivery_id:
             return False
@@ -1207,31 +1272,28 @@ class LightweightBalanceLoop:
             and window.policy_revision == ticket.policy_revision
             and counter.generation == ticket.generation
         )
+        was_written = ticket.written_confirmed
+        if (
+            current
+            and not contradicted
+            and ticket.state == "confirmed"
+            and not was_written
+        ):
+            return False
+        ticket.state = "retired"
+        ticket.written_confirmed = False
         if not current:
-            # Stale generation or closed window: keep history, change nothing.
-            ticket.state = "retired"
+            # A stale ticket cannot invalidate a newer generation.
             return False
         if contradicted:
-            ticket.state = "retired"
-            ticket.written_confirmed = False
-            if counter.pending_delivery_id == delivery_id:
-                counter.pending_delivery_id = None
             # The generation admitted a denial that did not hold.
             counter.reset()
             return True
-        if ticket.state != "pending":
-            return False
-        ticket.state = "retired"
-        if ticket.written_confirmed:
-            ticket.written_confirmed = False
+        if was_written:
+            counter.written_deny_attempt_ids.discard(ticket.attempt_id)
             if delivery_id in counter.written_deny_delivery_ids:
                 counter.written_deny_delivery_ids.remove(delivery_id)
             counter.written_deny_count = len(counter.written_deny_delivery_ids)
-            counter.written_deny_attempt_ids = {
-                self._tickets[did].attempt_id
-                for did in counter.written_deny_delivery_ids
-                if did in self._tickets
-            }
             counter.written_first_delivery_id = (
                 counter.written_deny_delivery_ids[0]
                 if counter.written_deny_delivery_ids

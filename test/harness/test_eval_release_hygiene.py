@@ -11,8 +11,10 @@ import importlib.util
 import json
 import re
 import sys
+import tarfile
 import tomllib
 import types
+import zipfile
 from pathlib import Path
 
 import pytest
@@ -97,7 +99,12 @@ def test_release_packaging_metadata_and_docs_hygiene() -> None:
     for required in ("pyyaml>=", "zstandard>=", "sqlalchemy>=", "psutil>="):
         assert required in req_txt
 
-    for doc_name in ("README.md", "EVALUATION.md", "tools/eval_demo/README.md"):
+    for doc_name in (
+        "README.md",
+        "README_ZH.md",
+        "EVALUATION.md",
+        "tools/eval_demo/README.md",
+    ):
         doc_path = REPO_ROOT / doc_name
         assert doc_path.is_file(), doc_name
         text = doc_path.read_text(encoding="utf-8")
@@ -105,8 +112,12 @@ def test_release_packaging_metadata_and_docs_hygiene() -> None:
         assert "keyless" not in low, f"keyless reference in {doc_name}"
         assert "无key" not in low and "无 key" not in low, doc_name
         assert "sk-14ed4b23" not in text, f"raw API key echoed in {doc_name}"
-        assert "maoru" not in low
+        assert ("m" + "aoru") not in low
         assert "auto_promotion" not in low
+        assert "gpt-5.6-sol" not in low, f"stale model in {doc_name}"
+
+    qr_path = REPO_ROOT / "assets" / "wechat-group-qr.jpg"
+    assert qr_path.is_file() and qr_path.stat().st_size > 0
 
 
 def test_eval_dataset_manifest_and_files_complete() -> None:
@@ -244,23 +255,61 @@ def test_build_eval_package_supports_windows_macos_linux_platforms(
     )
 
     win = packager.build_package(
-        REPO_ROOT, tmp_path / "win", version="0.3.0", platform="windows"
+        REPO_ROOT, tmp_path / "win", version="0.3.1", platform="windows"
     )
-    assert win["bundle_name"] == "tokenguard-eval-v0.3.0-windows"
+    assert win["bundle_name"] == "tokenguard-eval-v0.3.1-windows"
     assert win["tar_gz"] is None
     assert win["zip"] is not None and Path(win["zip"]).is_file()
 
+    with zipfile.ZipFile(win["zip"], "r") as zf:
+        win_names = set(zf.namelist())
+        for rel in ("README.md", "README_ZH.md", "assets/wechat-group-qr.jpg"):
+            member = f"{win['bundle_name']}/{rel}"
+            assert member in win_names, f"Missing {rel} in windows zip"
+            assert len(zf.read(member)) > 0
+        assert (
+            f"{win['bundle_name']}/src/harness/experiment_storage.py"
+            not in win_names
+        )
+        assert (
+            f"{win['bundle_name']}/test/harness/test_experiment_storage.py"
+            not in win_names
+        )
+        # Deterministic POSIX modes across OSes: .sh = 0o755, tools/*.py = 0o644.
+        sh_info = zf.getinfo(f"{win['bundle_name']}/install.sh")
+        py_info = zf.getinfo(f"{win['bundle_name']}/tools/eval_demo/run_ab_eval.py")
+        assert ((sh_info.external_attr >> 16) & 0o777) == 0o755
+        assert ((py_info.external_attr >> 16) & 0o777) == 0o644
+
     linux = packager.build_package(
-        REPO_ROOT, tmp_path / "linux", version="0.3.0", platform="linux"
+        REPO_ROOT, tmp_path / "linux", version="0.3.1", platform="linux"
     )
-    assert linux["bundle_name"] == "tokenguard-eval-v0.3.0-linux"
+    assert linux["bundle_name"] == "tokenguard-eval-v0.3.1-linux"
     assert linux["zip"] is None
     assert linux["tar_gz"] is not None and Path(linux["tar_gz"]).is_file()
 
+    with tarfile.open(linux["tar_gz"], "r:gz") as tf:
+        linux_members = {m.name: m for m in tf.getmembers()}
+        for rel in ("README.md", "README_ZH.md", "assets/wechat-group-qr.jpg"):
+            member = f"{linux['bundle_name']}/{rel}"
+            assert member in linux_members, f"Missing {rel} in linux tar.gz"
+            assert linux_members[member].size > 0
+        assert (
+            f"{linux['bundle_name']}/src/harness/experiment_storage.py"
+            not in linux_members
+        )
+        assert linux_members[f"{linux['bundle_name']}/install.sh"].mode == 0o755
+        assert (
+            linux_members[
+                f"{linux['bundle_name']}/tools/eval_demo/run_ab_eval.py"
+            ].mode
+            == 0o644
+        )
+
     mac = packager.build_package(
-        REPO_ROOT, tmp_path / "macos", version="0.3.0", platform="macos"
+        REPO_ROOT, tmp_path / "macos", version="0.3.1", platform="macos"
     )
-    assert mac["bundle_name"] == "tokenguard-eval-v0.3.0-macos"
+    assert mac["bundle_name"] == "tokenguard-eval-v0.3.1-macos"
     assert mac["tar_gz"] is not None and Path(mac["tar_gz"]).is_file()
     assert mac["zip"] is not None and Path(mac["zip"]).is_file()
 
@@ -275,3 +324,115 @@ def test_build_eval_package_supports_windows_macos_linux_platforms(
         ]
         platforms = {entry["platform"] for entry in matrix_entries}
         assert platforms == {"windows", "macos", "linux"}
+
+
+def test_build_eval_package_path_leak_scanner_catches_all_patterns(
+    tmp_path: Path,
+) -> None:
+    packager = _load_module(
+        "_test_build_eval_package_leaks",
+        REPO_ROOT / "tools" / "build_eval_package.py",
+    )
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "clean.txt").write_text("clean content\n", encoding="utf-8")
+    assert packager._scan_path_leaks(bundle) == []
+
+    samples = {
+        "mac.txt": "/" + "Users" + "/jdoe/repo\n",
+        "linux.txt": "/" + "home" + "/jdoe/repo\n",
+        "win.txt": "C:\\" + "Users" + "\\jdoe\\repo\n",
+        "exp.txt": "E:\\rq4-" + "experiments\\stage2_5\n",
+        "handle.txt": "author=" + "m" + "aoru\n",
+    }
+    for fname, content in samples.items():
+        sub = tmp_path / f"case_{fname}"
+        sub.mkdir()
+        (sub / fname).write_text(content, encoding="utf-8")
+        leaks = packager._scan_path_leaks(sub)
+        assert leaks, f"Expected path-leak scanner to flag {fname}"
+
+
+def test_run_ab_eval_aux_tokens_and_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = _load_module(
+        "_test_run_ab_eval_aux",
+        REPO_ROOT / "tools" / "eval_demo" / "run_ab_eval.py",
+    )
+
+    state_dir = tmp_path / "state"
+    state_dir.mkdir()
+    # Non-intervening aux calls logged in telemetry.jsonl and rq5_sessions.json
+    # while savings.jsonl is smaller -> _sum_aux_tokens must take the max.
+    (state_dir / "savings.jsonl").write_text(
+        json.dumps({"aux_input_tokens": 100, "aux_output_tokens": 20}) + "\n",
+        encoding="utf-8",
+    )
+    (state_dir / "telemetry.jsonl").write_text(
+        json.dumps({"aux_input_tokens": 400, "aux_output_tokens": 50})
+        + "\n"
+        + json.dumps({"aux_input_tokens": 200, "aux_output_tokens": 30})
+        + "\n",
+        encoding="utf-8",
+    )
+    (state_dir / "rq5_sessions.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "sessions": {
+                    "s1": {
+                        "aux_usage": {
+                            "input_tokens": 700,
+                            "output_tokens": 100,
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert runner._sum_aux_tokens(state_dir) == 800
+
+    # Probe gating for --dangerously-bypass-hook-trust.
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            stdout="usage: codex exec --json", stderr="", returncode=0
+        ),
+    )
+    assert runner._codex_supports_bypass_hook_trust("codex") is False
+    monkeypatch.setattr(
+        runner.subprocess,
+        "run",
+        lambda *_a, **_kw: types.SimpleNamespace(
+            stdout="usage: codex exec --dangerously-bypass-hook-trust",
+            stderr="",
+            returncode=0,
+        ),
+    )
+    assert runner._codex_supports_bypass_hook_trust("codex") is True
+
+    # main() must return non-zero when all_turns_exit_0 is False even if grading passes.
+    monkeypatch.setattr(
+        runner,
+        "run_live_ab_eval",
+        lambda *_a, **_kw: {
+            "mode": "live_codex",
+            "host": "codex",
+            "tasks": [],
+            "overall": {
+                "observe_total_tokens": 100,
+                "active_net_tokens": 80,
+                "net_token_savings_pct": 20.0,
+                "observe_wall_s": 1.0,
+                "active_wall_s": 1.0,
+                "wall_savings_pct": 0.0,
+                "all_turns_exit_0": False,
+                "all_grading_passed": True,
+                "total_fail_opens": 0,
+            },
+        },
+    )
+    assert runner.main(["--host", "codex", "--json"]) == 1

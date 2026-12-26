@@ -23,6 +23,7 @@ import inspect
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -33,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VERSION = "0.3.0"
+DEFAULT_VERSION = "0.3.1"
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("all", "windows", "macos", "linux")
 FIXED_MTIME = 1798156800  # 2026-12-25T00:00:00Z
 FIXED_ZIP_TIME = (2026, 12, 25, 0, 0, 0)
@@ -41,6 +42,7 @@ FIXED_ZIP_TIME = (2026, 12, 25, 0, 0, 0)
 # Exact top-level files to include in the third-party delivery bundle.
 ROOT_FILES: tuple[str, ...] = (
     "README.md",
+    "README_ZH.md",
     "EVALUATION.md",
     "pyproject.toml",
     "requirements.txt",
@@ -64,23 +66,69 @@ INCLUDE_DIRS: tuple[str, ...] = (
 
 # Extra single files to include in the release bundle.
 EXTRA_FILES: tuple[str, ...] = (
+    "assets/wechat-group-qr.jpg",
     "src/__init__.py",
     "test/__init__.py",
     "test/engine/__init__.py",
     "tools/build_eval_package.py",
 )
 
-# Internal repo-only tests that depend on unbundled research/app directories
-# (tools/rq4-runner/, src/app/, otel/, .github/); excluded from the standalone
-# third-party bundle so every bundled Python test suite passes cleanly.
+# Internal repo-only files/tests that depend on unbundled research/app
+# directories (tools/rq4-runner/, src/app/, otel/, .github/) or contain
+# internal lab storage rules; excluded from the standalone third-party bundle
+# so every bundled Python test suite passes cleanly with zero local path leaks.
 SKIP_REL_PATHS: frozenset[str] = frozenset(
     {
+        "src/harness/experiment_storage.py",
+        "test/harness/test_experiment_storage.py",
+        "test/harness/test_cross_platform_ipc_and_hooks.py",
         "test/engine/detection/redundancy/test_b1_tokenguard_v3.py",
         "test/engine/detection/redundancy/test_b2_b3_tokenguard_v3.py",
         "test/engine/detection/redundancy/test_w1_mature_exp.py",
         "test/engine/detection/redundancy/test_w1_mature_v2.py",
     }
 )
+
+_REQUIRED_RELEASE_ASSETS: tuple[str, ...] = (
+    "README.md",
+    "README_ZH.md",
+    "assets/wechat-group-qr.jpg",
+)
+
+_LEAK_SCAN_SKIP_REL_PATHS: frozenset[str] = frozenset(
+    {
+        "SHA256SUMS.txt",
+        "tools/build_eval_package.py",
+        "tools/eval_demo/verify_canary5_bundle.py",
+        "tools/eval_demo/CANARY5_BUNDLE.md",
+    }
+)
+_LEAK_SCAN_BINARY_SUFFIXES: frozenset[str] = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".gif",
+        ".webp",
+        ".ico",
+        ".pdf",
+        ".zip",
+        ".gz",
+        ".tar",
+        ".whl",
+    }
+)
+_ALLOWED_PLACEHOLDER_USERS: frozenset[str] = frozenset(
+    {"user", "u", "me", "dev", "alice", "bob", "gabe", "runner", "example", "test"}
+)
+_EXP_ROOT_FIXTURE_ALLOWLIST: frozenset[str] = frozenset(
+    {"test/engine/detection/redundancy/test_online_governor_constraints.py"}
+)
+_FORBIDDEN_HANDLE_RE = re.compile(r"(?i)" + "m" + "aoru")
+_FORBIDDEN_EXP_ROOT_RE = re.compile(r"(?i)E:[\\/]+rq4-" + "experiments")
+_POSIX_USERS_RE = re.compile(r"(?<![A-Za-z0-9_.:-])/Users/([A-Za-z0-9._-]+)")
+_POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_.:-])/home/([A-Za-z0-9._-]+)")
+_WIN_USERS_RE = re.compile(r"(?i)C:[\\/]+Users[\\/]+([A-Za-z0-9._-]+(?: Test)?)")
 
 SKIP_DIR_NAMES: frozenset[str] = frozenset(
     {
@@ -161,14 +209,7 @@ def build_package(
     file_entries: list[tuple[str, bytes, int]] = []
     for rel, src in files:
         data = src.read_bytes()
-        mode = (
-            0o755
-            if (
-                rel.endswith(".sh")
-                or (os.access(src, os.X_OK) and rel.startswith("tools/"))
-            )
-            else 0o644
-        )
+        mode = 0o755 if rel.endswith(".sh") else 0o644
         digest = _sha256_bytes(data)
         checksum_lines.append(f"{digest}  {rel}")
         file_entries.append((rel, data, mode))
@@ -270,6 +311,52 @@ def build_package(
     return result
 
 
+def _scan_path_leaks(bundle_root: Path) -> list[str]:
+    """Scan all text files in *bundle_root* for machine-specific path leaks."""
+    findings: list[str] = []
+    for path in sorted(bundle_root.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(bundle_root).as_posix()
+        if rel in _LEAK_SCAN_SKIP_REL_PATHS:
+            continue
+        if path.suffix.lower() in _LEAK_SCAN_BINARY_SUFFIXES:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+
+        is_code_or_test = rel.startswith(("src/", "test/"))
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            if _FORBIDDEN_HANDLE_RE.search(line):
+                findings.append(f"{rel}:{lineno}: forbidden local handle")
+            if (
+                rel not in _EXP_ROOT_FIXTURE_ALLOWLIST
+                and _FORBIDDEN_EXP_ROOT_RE.search(line)
+            ):
+                findings.append(f"{rel}:{lineno}: forbidden experiment root path")
+            for label, pattern in (
+                ("/Users/", _POSIX_USERS_RE),
+                ("/home/", _POSIX_HOME_RE),
+                ("C:\\Users\\", _WIN_USERS_RE),
+            ):
+                for match in pattern.finditer(line):
+                    user = match.group(1).lower()
+                    if not is_code_or_test:
+                        findings.append(f"{rel}:{lineno}: {label}{match.group(1)}")
+                        continue
+                    if user in _ALLOWED_PLACEHOLDER_USERS:
+                        continue
+                    if (
+                        rel == "test/harness/test_win_compat.py"
+                        and user == "robin test"
+                    ):
+                        continue
+                    findings.append(f"{rel}:{lineno}: {label}{match.group(1)}")
+    return findings
+
+
 def verify_package(
     tar_path: Path | None = None, zip_path: Path | None = None
 ) -> dict[str, Any]:
@@ -352,10 +439,18 @@ def verify_package(
                     )
             zip_verified = True
 
-        # 2. Ensure internal paper/research docs are strictly absent.
+        # 2. Ensure required bilingual READMEs & QR asset exist and are non-empty,
+        #    internal paper/research docs are absent, and no local paths leak.
+        for required_rel in _REQUIRED_RELEASE_ASSETS:
+            req_path = bundle_root / required_rel
+            assert req_path.is_file() and req_path.stat().st_size > 0, (
+                f"Missing or empty required release asset: {required_rel}"
+            )
         assert not (bundle_root / "docs" / "paper").exists()
         assert not (bundle_root / "docs" / "research").exists()
         assert not (bundle_root / ".git").exists()
+        path_leaks = _scan_path_leaks(bundle_root)
+        assert not path_leaks, f"Local path leaks detected: {path_leaks}"
 
         # 3. Execute offline demo, protocol E2E, installer dry-run, and core
         #    release hygiene tests directly from the unpacked bundle.
@@ -468,6 +563,8 @@ def verify_package(
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=120,
                 check=False,
             )
@@ -481,6 +578,8 @@ def verify_package(
             "bundle_root": bundle_root.name,
             "sha256_files_verified": len(listed),
             "zip_verified": zip_verified,
+            "required_assets_verified": list(_REQUIRED_RELEASE_ASSETS),
+            "path_leaks_checked": True,
             "install_dry_run_ok": install_dry_run_ok,
             "pytest_verified": pytest_verified,
             "demo_savings_pct": demo_out["online_governance"][

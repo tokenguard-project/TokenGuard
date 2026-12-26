@@ -15,7 +15,16 @@ from typing import Any
 
 import pytest
 
-from src.harness.user_plugin import cli, hook_client, savings as savings_mod, telemetry as telemetry_mod
+from src.harness.user_plugin import (
+    cli,
+    hook_client,
+)
+from src.harness.user_plugin import (
+    savings as savings_mod,
+)
+from src.harness.user_plugin import (
+    telemetry as telemetry_mod,
+)
 from src.harness.user_plugin.config import (
     REDACTED_VALUE,
     PluginConfig,
@@ -115,6 +124,11 @@ def test_record_savings_event_writes_jsonl_log_and_net_accounting(
     assert rec["aux_total_tokens"] == 120
     assert rec["net_saved_tokens"] == 1720
     assert rec["est_saved_usd"] > 0.0
+    assert rec["est_saved_cny"] is not None
+    assert rec["est_saved_cny"] > 0.0
+    assert rec["cost_known"] is True
+    assert rec["action_label"] == "prevented"
+    assert rec["scenario"] == "redundant-retry"
     assert rec["net_saved_usd"] == round(
         rec["est_saved_usd"] - rec["aux_cost_usd"], 8
     )
@@ -134,12 +148,14 @@ def test_record_savings_event_writes_jsonl_log_and_net_accounting(
     assert len(log_lines) == 1
     line = log_lines[0]
     assert "[codex]" in line
+    assert "prevented redundant-retry" in line
+    assert "(tool=exec_command)" in line
+    assert "saved ~1,840 tok (in=1,800 out=40)" in line
+    assert "cost ~$" in line
+    assert "/ ¥" in line
+    assert "model=gpt-5-codex" in line
     assert "session=s1" in line
-    assert "BLOCK_PRE A.1" in line
-    assert "tool=exec_command" in line
-    assert "est_saved=1840 tok" in line
-    assert "aux=120 tok" in line
-    assert "net_saved=+1720 tok" in line
+    assert "aux=" not in line
 
     if os.name != "nt":
         assert stat.S_IMODE(jsonl_file.stat().st_mode) == 0o600
@@ -147,7 +163,7 @@ def test_record_savings_event_writes_jsonl_log_and_net_accounting(
         assert stat.S_IMODE(state_dir.stat().st_mode) == 0o700
 
 
-def test_record_savings_event_honest_negative_net_and_redaction(
+def test_record_savings_event_unknown_model_and_redaction(
     tmp_path: Path,
 ) -> None:
     state_dir = tmp_path / "state"
@@ -157,18 +173,22 @@ def test_record_savings_event_honest_negative_net_and_redaction(
         session_id="sess-sk-live1234567890",
         tool_name="Bash\nmultiline_injection",
         decision="WARN",
-        lever_ids=["B.2"],
+        lever_ids=["E.2"],
         est_saved_input_tokens=50,
         est_saved_output_tokens=0,
         aux_input_tokens=300,
         aux_output_tokens=50,
         aux_cost_usd=0.002,
+        model="totally-unknown-vendor-model",
         reason_code="Bearer secret_token_xyz api_key=my_secret_value",
     )
 
     assert rec["host"] == "claude"
     assert rec["net_saved_tokens"] == -300
-    assert rec["net_saved_usd"] < 0.0
+    assert rec["cost_known"] is False
+    assert rec["est_saved_usd"] == 0.0
+    assert rec["est_saved_cny"] is None
+    assert rec["price_source"] == "unknown"
 
     raw_jsonl = savings_jsonl_path(state_dir).read_text(encoding="utf-8")
     raw_log = savings_log_path(state_dir).read_text(encoding="utf-8")
@@ -179,7 +199,8 @@ def test_record_savings_event_honest_negative_net_and_redaction(
         assert REDACTED_VALUE in raw_jsonl
     # Single-line log invariant holds even when inputs contain newlines.
     assert len(raw_log.splitlines()) == 1
-    assert "net_saved=-300 tok (-$" in raw_log
+    assert "cost N/A (unknown model)" in raw_log
+    assert "nudge instruction-drift" in raw_log
 
 
 def test_record_savings_event_thread_safety_and_summarize_filters(
@@ -199,10 +220,11 @@ def test_record_savings_event_thread_safety_and_summarize_filters(
                 session_id=session_id,
                 tool_name="read_file",
                 decision=decision,
-                lever_ids=["A.1"],
+                lever_ids=["C.1" if idx % 2 == 0 else "F.3"],
                 est_saved_input_tokens=200,
                 aux_input_tokens=20,
                 aux_cost_usd=0.00001,
+                model="gpt-6.2-sol" if host == "codex" else "claude-sonnet-5-5",
             )
         except BaseException as exc:  # noqa: BLE001
             errors.append(exc)
@@ -237,13 +259,110 @@ def test_record_savings_event_thread_safety_and_summarize_filters(
 
     report = format_savings_report(summary)
     assert "TokenGuard Savings Summary" in report
-    assert "By Host:" in report
+    assert "By Scenario:" in report
+    assert "By Host & Model:" in report
     assert "By Session:" in report
     assert "Recent Events (5):" in report
+    assert "¥" in report
+    assert "$" in report
 
     empty_report = format_savings_report(summarize_savings(tmp_path / "empty"))
-    assert "Interventions : 0 (blocks: 0)" in empty_report
+    assert "Interventions : 0 (prevented: 0, nudges: 0)" in empty_report
     assert "(none recorded yet)" in empty_report
+
+
+def test_savings_family_fallback_and_session_manager_uses_host_model(
+    tmp_path: Path,
+) -> None:
+    from src.harness.user_plugin.sessions import SessionManager, _extract_event_info
+
+    # 1. Family fallback tags [family rate] in human log and computes USD + CNY.
+    state_dir = tmp_path / "state"
+    rec = record_savings_event(
+        state_dir,
+        host="claude",
+        session_id="s-fam",
+        tool_name="Edit",
+        decision="BLOCK_PRE",
+        lever_ids=["B.1"],
+        est_saved_input_tokens=10_000,
+        est_saved_output_tokens=1_000,
+        model="claude-opus-7-0",
+        usd_to_cny_rate=6.68,
+    )
+    assert rec["price_source"] == "family_fallback"
+    assert rec["matched_model"] == "claude-opus-5-6"
+    assert rec["cost_known"] is True
+    assert rec["est_saved_usd"] == pytest.approx(0.06)
+    assert rec["est_saved_cny"] == pytest.approx(0.4008)
+    log_text = savings_log_path(state_dir).read_text(encoding="utf-8")
+    assert "[family rate]" in log_text
+    assert "no-op-edit" in log_text
+    assert "$0.0600 / ¥0.4008" in log_text
+
+    # 2. _extract_event_info extracts real host model from hook payloads.
+    info = _extract_event_info(
+        "claude",
+        {
+            "hook_event_name": "PreToolUse",
+            "session_id": "s-model",
+            "payload": {"model": "claude-sonnet-5-5", "tool_name": "Edit"},
+        },
+    )
+    assert info.model == "claude-sonnet-5-5"
+
+    # 3. SessionManager stores host_model on root and prices interventions with it.
+    mgr_cfg = _cfg(tmp_path / "mgr", preset="W1-MATURE-V30")
+    mgr = SessionManager(mgr_cfg)
+    try:
+        mgr.handle_wire_request(
+            "claude",
+            {
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "s-real-model",
+                "payload": {
+                    "cwd": str(tmp_path),
+                    "prompt": "Do not modify demo.py. Analyze only.",
+                    "model": "claude-opus-5-5",
+                },
+            },
+        )
+        # Clean prompt turn (no intervention) must NOT spam savings.log.
+        assert not savings_jsonl_path(Path(mgr_cfg.state_dir)).exists()
+
+        mgr.handle_wire_request(
+            "claude",
+            {
+                "hook_event_name": "PreToolUse",
+                "session_id": "s-real-model",
+                "payload": {
+                    "cwd": str(tmp_path),
+                    "tool_name": "Edit",
+                    "tool_use_id": "tu-1",
+                    "tool_input": {
+                        "file_path": str(tmp_path / "demo.py"),
+                        "old_string": "a",
+                        "new_string": "b",
+                    },
+                    "model": "claude-opus-5-5",
+                },
+            },
+        )
+        jsonl_file = savings_jsonl_path(Path(mgr_cfg.state_dir))
+        assert jsonl_file.is_file()
+        rows = [
+            json.loads(line)
+            for line in jsonl_file.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert len(rows) == 1
+        assert rows[0]["model"] == "claude-opus-5-5"
+        assert rows[0]["cost_known"] is True
+        assert rows[0]["est_saved_usd"] > 0.0
+        assert rows[0]["est_saved_cny"] > 0.0
+        assert rows[0]["scenario"] == "instruction-drift"
+    finally:
+        mgr.close_all()
 
 
 # ---------------------------------------------------------------------------
@@ -1042,18 +1161,27 @@ def test_cli_report_session_side_by_side_heuristic_and_ground_truth(
     assert rc_json == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["ok"] is True
-    assert payload["heuristic_savings"]["accounting_kind"] == "heuristic_estimate"
-    assert payload["heuristic_savings"]["interventions"] == 1
-    assert payload["heuristic_savings"]["blocks"] == 1
+    hs = payload["heuristic_savings"]
+    assert hs["accounting_kind"] == "heuristic_estimate"
+    assert hs["interventions"] == 1
+    assert hs["blocks"] == 1
+    assert hs["est_saved_cny"] > 0.0
+    assert hs["net_saved_cny"] is not None
+    assert hs["aux_cost_cny"] >= 0.0
+    assert hs["usd_to_cny_rate"] > 0.0
     gt = payload["ground_truth"]
     assert gt["usage_coverage"] == "full"
     assert gt["input_tokens"] == 8_000
     assert gt["output_tokens"] == 1_500
     assert gt["main_cost_usd"] is not None and gt["main_cost_usd"] > 0.0
+    assert gt["main_cost_cny"] is not None and gt["main_cost_cny"] > 0.0
     assert gt["aux_cost_usd"] == pytest.approx(0.0001, abs=1e-8)
+    assert gt["aux_cost_cny"] is not None and gt["aux_cost_cny"] > 0.0
     assert gt["total_cost_usd"] == pytest.approx(
         gt["main_cost_usd"] + gt["aux_cost_usd"], abs=1e-8
     )
+    assert gt["total_cost_cny"] is not None and gt["total_cost_cny"] > 0.0
+    assert gt["price_source"] in {"builtin", "litellm_cache", "family_fallback"}
     assert gt["proposed_count"] == 2
     assert gt["written_count"] == 2
     assert gt["acked_count"] == 1
@@ -1065,6 +1193,9 @@ def test_cli_report_session_side_by_side_heuristic_and_ground_truth(
     assert "Real-Time Heuristic Savings" in text
     assert "Native-Log Ground Truth" in text
     assert "usage_coverage=full" in text
+    assert "Cost (USD/CNY):" in text
+    assert "$" in text
+    assert "¥" in text
     assert "proposed=2 / written=2 / acked=1 | fail_open=1" in text
 
 
@@ -1091,7 +1222,7 @@ def test_status_snapshot_size_perms_and_cli_pill_no_ipc(
     assert cli.main(["status", "--pill", "--state-dir", str(state_dir)]) == 0
     assert capsys.readouterr().out.strip() == "TG:down"
 
-    # 2) Live running snapshot (<300B, 0600)
+    # 2) Live running snapshot (<350B, 0600) with dual-currency USD + CNY
     snap = write_status_snapshot(
         state_dir,
         running=True,
@@ -1101,15 +1232,17 @@ def test_status_snapshot_size_perms_and_cli_pill_no_ipc(
         interventions=15,
         blocks=12,
         est_saved_tokens=19_000,
+        est_saved_usd=0.052,
         aux_tokens=600,
         net_saved_tokens=18_400,
         net_saved_usd=0.05,
         fail_open_total=0,
+        usd_to_cny_rate=6.68,
     )
     snap_file = status_snapshot_path(state_dir)
     assert snap_file.is_file()
     raw_bytes = snap_file.read_bytes()
-    assert len(raw_bytes) < 300
+    assert len(raw_bytes) < 350
     if os.name != "nt":
         assert stat.S_IMODE(snap_file.stat().st_mode) == 0o600
     assert set(snap) == {
@@ -1120,15 +1253,33 @@ def test_status_snapshot_size_perms_and_cli_pill_no_ipc(
         "interventions",
         "blocks",
         "est_saved_tokens",
+        "est_saved_usd",
+        "est_saved_cny",
         "aux_tokens",
         "net_saved_tokens",
         "net_saved_usd",
+        "net_saved_cny",
         "fail_open_total",
         "updated_at",
     }
+    assert snap["est_saved_cny"] == pytest.approx(0.052 * 6.68, abs=1e-6)
+    assert snap["net_saved_cny"] == pytest.approx(0.05 * 6.68, abs=1e-6)
 
     assert cli.main(["status", "--pill", "--state-dir", str(state_dir)]) == 0
-    assert capsys.readouterr().out.strip() == "TG:active | 12 blk | +18.4k tok ($0.05)"
+    assert (
+        capsys.readouterr().out.strip()
+        == "TG:active | 12 blk | +18.4k tok ($0.05/¥0.33)"
+    )
+
+    # Legacy snapshot without net_saved_cny falls back cleanly to USD-only pill
+    legacy_snap = dict(snap)
+    legacy_snap.pop("net_saved_cny", None)
+    snap_file.write_text(json.dumps(legacy_snap), encoding="utf-8")
+    assert cli.main(["status", "--pill", "--state-dir", str(state_dir)]) == 0
+    assert (
+        capsys.readouterr().out.strip()
+        == "TG:active | 12 blk | +18.4k tok ($0.05)"
+    )
 
     # 3) Dead PID -> TG:down
     write_status_snapshot(
@@ -1176,6 +1327,8 @@ def test_session_summary_on_idle_eviction_and_daemon_lifecycle_status_json(
     assert "[SESSION-SUMMARY]" in line
     assert "session=sum-1" in line
     assert "reason=manual" in line
+    assert "$" in line
+    assert "/ ¥" in line
 
     # Daemon lifecycle updates status.json on start, set_mode, and stop + writes summaries
     daemon = UserPluginDaemon(cfg, max_workers=2, evict_interval_s=0)
@@ -1490,3 +1643,233 @@ def test_codex_payload_main_model_fallback_and_no_deepseek_pricing(
     assert no_model["est_saved_total_tokens"] > 0
     assert no_model["est_saved_usd_known"] is False
     assert no_model["est_saved_usd"] == 0.0
+
+
+def test_litellm_cache_dual_currency_install_v30_and_zero_savings_steering(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from src.harness.user_plugin.policy import FULL_PRESET
+    from src.harness.user_plugin.usage import pricing_cache_path
+
+    # 1) LiteLLM pricing cache is honored by record_savings_event and report --session.
+    state_dir = tmp_path / "cache_state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    pricing_cache_path(state_dir).write_text(
+        json.dumps(
+            {
+                "updated_at": time.time(),
+                "price_version": "litellm-cache-test",
+                "models": {
+                    "custom-frontier-9": {
+                        "input_per_1m": 4.0,
+                        "output_per_1m": 20.0,
+                        "cache_read_per_1m": 0.4,
+                        "cache_write_per_1m": 0.0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rec = record_savings_event(
+        state_dir,
+        host="codex",
+        session_id="cache-s1",
+        tool_name="exec_command",
+        decision="BLOCK_PRE",
+        lever_ids=["A.1"],
+        est_saved_input_tokens=100_000,
+        est_saved_output_tokens=10_000,
+        main_model="custom-frontier-9",
+        usd_to_cny_rate=7.0,
+    )
+    assert rec["price_source"] == "litellm_cache"
+    assert rec["est_saved_usd"] == pytest.approx(0.6, abs=1e-6)
+    assert rec["est_saved_cny"] == pytest.approx(4.2, abs=1e-6)
+
+    # report --session also resolves LiteLLM cache pricing with dual currency.
+    native_log = tmp_path / "cache-s1.jsonl"
+    native_log.write_text(
+        json.dumps(
+            {
+                "type": "assistant",
+                "message": {
+                    "id": "m-cache-1",
+                    "model": "custom-frontier-9",
+                    "usage": {
+                        "input_tokens": 50_000,
+                        "output_tokens": 5_000,
+                        "cache_read_input_tokens": 0,
+                        "cache_creation_input_tokens": 0,
+                    },
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    SessionLedgerStore(state_dir).upsert_session(
+        "cache-s1",
+        host="claude",
+        condition="active",
+        native_log_path=str(native_log),
+    )
+    rc_rep = cli.main(
+        ["report", "--session", "cache-s1", "--state-dir", str(state_dir), "--json"]
+    )
+    assert rc_rep == 0
+    rep_payload = json.loads(capsys.readouterr().out)
+    assert rep_payload["ground_truth"]["price_source"] == "litellm_cache"
+    assert rep_payload["ground_truth"]["main_cost_usd"] == pytest.approx(0.3, abs=1e-6)
+    assert rep_payload["ground_truth"]["main_cost_cny"] is not None
+    assert rep_payload["ground_truth"]["main_cost_cny"] > 0.0
+
+    # --watch --session filter matches session=cache-s1 lines cleanly.
+    record_savings_event(
+        state_dir,
+        host="codex",
+        session_id="other-s2",
+        tool_name="exec_command",
+        decision="BLOCK_PRE",
+        lever_ids=["A.1"],
+        est_saved_input_tokens=1000,
+        main_model="custom-frontier-9",
+    )
+    buf = io.StringIO()
+    monkeypatch.setattr(cli.time, "sleep", lambda _dt: None)
+    assert (
+        cli._watch_savings_log(
+            savings_log_path(state_dir),
+            tail=10,
+            interval=0.01,
+            session_id="cache-s1",
+            out=buf,
+            max_iterations=0,
+        )
+        == 0
+    )
+    watched_lines = buf.getvalue().splitlines()
+    assert len(watched_lines) == 1
+    assert "session=cache-s1" in watched_lines[0]
+    assert "aux=" not in watched_lines[0]
+
+    # 2) tokenguard install defaults to W1-MATURE-V30 (via FULL_PRESET).
+    install_state = tmp_path / "install_v30"
+    rc = cli.main(
+        [
+            "install",
+            "--state-dir",
+            str(install_state),
+            "--local-only",
+            "--claude-settings",
+            str(tmp_path / "cl" / "settings.json"),
+            "--codex-home",
+            str(tmp_path / "co"),
+            "--dsh-home",
+            str(tmp_path / "dsh"),
+            "--json",
+        ]
+    )
+    assert rc == 0
+    install_payload = json.loads(capsys.readouterr().out)
+    assert install_payload["config"]["preset"] == FULL_PRESET
+    assert install_payload["config"]["preset"] == "W1-MATURE-V30"
+
+    # 3) Zero-savings steering (turn1, turn_delta, post_compact_reanchor) must NOT
+    #    pollute savings.jsonl / savings.log, while still logging telemetry with est_saved=0.
+    steer_state = tmp_path / "steer_state"
+    mgr = SessionManager(_cfg(tmp_path, state_dir=str(steer_state)), environ={})
+    try:
+        mgr.handle_wire_request(
+            "codex",
+            {
+                "kind": "hook",
+                "event_id": "st-1",
+                "session_id": "steer-s1",
+                "hook_event_name": "UserPromptSubmit",
+                "payload": {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "steer-s1",
+                    "turn_id": "t1",
+                    "prompt": "Inspect main.py",
+                    "cwd": str(tmp_path),
+                },
+            },
+        )
+        mgr.handle_wire_request(
+            "codex",
+            {
+                "kind": "hook",
+                "event_id": "st-2",
+                "session_id": "steer-s1",
+                "hook_event_name": "UserPromptSubmit",
+                "payload": {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "steer-s1",
+                    "turn_id": "t2",
+                    "prompt": "Check tests too",
+                    "cwd": str(tmp_path),
+                },
+            },
+        )
+        mgr.handle_wire_request(
+            "codex",
+            {
+                "kind": "hook",
+                "event_id": "st-pc",
+                "session_id": "steer-s1",
+                "hook_event_name": "PostCompact",
+                "payload": {
+                    "hook_event_name": "PostCompact",
+                    "session_id": "steer-s1",
+                    "turn_id": "t2",
+                    "trigger": "auto",
+                    "model": "gpt-5.3-codex",
+                    "transcript_path": None,
+                    "cwd": str(tmp_path),
+                },
+            },
+        )
+        mgr.handle_wire_request(
+            "codex",
+            {
+                "kind": "hook",
+                "event_id": "st-3",
+                "session_id": "steer-s1",
+                "hook_event_name": "UserPromptSubmit",
+                "payload": {
+                    "hook_event_name": "UserPromptSubmit",
+                    "session_id": "steer-s1",
+                    "turn_id": "t3",
+                    "prompt": "Continue after compact",
+                    "cwd": str(tmp_path),
+                },
+            },
+        )
+    finally:
+        mgr.close_all()
+
+    assert not savings_jsonl_path(steer_state).exists()
+    assert not savings_log_path(steer_state).exists()
+    telem_events = TelemetryLogger(steer_state).read_events(
+        root_session_id="steer-s1"
+    )
+    telem_levers = {
+        lever
+        for ev in telem_events
+        for lever in (ev.get("lever_ids") or [])
+    }
+    assert {
+        "turn1_concise_steering",
+        "turn_delta_steering",
+        "post_compact_reanchor",
+    } <= telem_levers
+    for ev in telem_events:
+        if set(ev.get("lever_ids") or ()) & {
+            "turn1_concise_steering",
+            "turn_delta_steering",
+            "post_compact_reanchor",
+        }:
+            assert ev["est_saved_tokens"] == 0

@@ -28,8 +28,6 @@ from src.harness.user_plugin.config import (
     HostInstallRecord,
     InstallManifest,
     PluginConfig,
-    config_path,
-    load_config,
     load_manifest,
     resolve_state_dir,
     save_manifest,
@@ -355,27 +353,17 @@ def _make_hook_wrapper(event: str, cmd: str) -> dict[str, Any]:
 
 
 def _entry_is_owned(entry: Mapping[str, Any]) -> bool:
-    if "created_by_tokenguard" in entry:
-        return entry["created_by_tokenguard"] is True
-    # Legacy manifest records written before ownership tracking omitted
-    # created_by_tokenguard; treat them as TokenGuard-owned for uninstall.
-    return True
+    return entry.get("created_by_tokenguard") is True
 
 
-def _wrapper_matches_owned_entry(
-    wrapper: Mapping[str, Any],
-    owned_entry: Mapping[str, Any],
+def _record_matches_target(
+    record: HostInstallRecord, target: Path, host: str
 ) -> bool:
-    expected_wrapper = owned_entry.get("wrapper")
-    if isinstance(expected_wrapper, Mapping) and dict(wrapper) == dict(
-        expected_wrapper
-    ):
-        return True
-    if "matcher" in owned_entry:
-        expected_matcher = owned_entry.get("matcher")
-        if wrapper.get("matcher") != expected_matcher:
-            return False
-    return True
+    return bool(
+        record.host == host
+        and record.config_paths
+        and Path(record.config_paths[0]).resolve() == target.resolve()
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -388,10 +376,14 @@ def _install_json_hooks(
     cmd: str,
     previous_record: HostInstallRecord | None,
     *,
-    events: Sequence[str] = HOOK_EVENTS,
-    host: str | None = None,
+    events: Sequence[str],
+    host: str,
 ) -> dict[str, Any]:
     settings, _existed = _load_json_object(target)
+    if previous_record is not None and not _record_matches_target(
+        previous_record, target, host
+    ):
+        previous_record = None
     backups: list[str] = (
         list(previous_record.backup_paths)
         if previous_record is not None
@@ -403,8 +395,12 @@ def _install_json_hooks(
     prev_created_hooks_key = False
     if previous_record is not None:
         for entry in previous_record.installed_entries:
-            if isinstance(entry, Mapping) and isinstance(
-                entry.get("event"), str
+            if (
+                isinstance(entry, Mapping)
+                and entry.get("host", host) == host
+                and entry.get("event") in events
+                and _entry_is_owned(entry)
+                and isinstance(entry.get("wrapper"), Mapping)
             ):
                 ev = entry["event"]
                 entry_dict = dict(entry)
@@ -450,21 +446,10 @@ def _install_json_hooks(
             recorded_matcher: str | None = wrapper.get("matcher")
             recorded_wrapper: dict[str, Any] | None = wrapper
         elif prev_same is not None:
-            created_by_tokenguard = _entry_is_owned(prev_same)
-            inherited_from_previous = created_by_tokenguard
-            if created_by_tokenguard:
-                raw_wrapper = prev_same.get("wrapper")
-                if isinstance(raw_wrapper, Mapping):
-                    recorded_wrapper = dict(raw_wrapper)
-                else:
-                    recorded_wrapper = _make_hook_wrapper(event, cmd)
-                if "matcher" in prev_same:
-                    recorded_matcher = prev_same.get("matcher")
-                else:
-                    recorded_matcher = recorded_wrapper.get("matcher")
-            else:
-                recorded_matcher = None
-                recorded_wrapper = None
+            created_by_tokenguard = True
+            inherited_from_previous = True
+            recorded_wrapper = dict(prev_same["wrapper"])
+            recorded_matcher = recorded_wrapper.get("matcher")
         else:
             # The identical command already existed in user settings before
             # TokenGuard installed this (event, command): do NOT claim ownership
@@ -485,8 +470,7 @@ def _install_json_hooks(
             "created_event": bool(created_event),
             "created_hooks_key": bool(created_hooks_key),
         }
-        if host is not None:
-            entry_record["host"] = host
+        entry_record["host"] = host
         installed_entries.append(entry_record)
 
     # Preserve previously owned TokenGuard entries for older commands or
@@ -502,14 +486,10 @@ def _install_json_hooks(
             continue
         if (prev_ev, prev_cmd) in recorded_pairs:
             continue
-        if _entry_is_owned(prev_entry) and _hooks_contain_command(
-            hooks_obj.get(prev_ev), prev_cmd
-        ):
+        if _hooks_contain_command(hooks_obj.get(prev_ev), prev_cmd):
             preserved = dict(prev_entry)
-            preserved["created_by_tokenguard"] = True
             preserved["inherited_from_previous"] = True
-            if host is not None and "host" not in preserved:
-                preserved["host"] = host
+            preserved["host"] = host
             installed_entries.append(preserved)
             recorded_pairs.add((prev_ev, prev_cmd))
 
@@ -530,233 +510,101 @@ def _install_json_hooks(
 
 def _uninstall_json_hooks(
     target: Path,
-    known_commands: set[str],
     previous_record: HostInstallRecord | None,
     *,
-    events: Sequence[str] | None = None,
-    drop_empty_events: frozenset[str] = frozenset(),
-) -> tuple[int, bool]:
+    host: str,
+    events: Sequence[str],
+    legacy_drop_events: frozenset[str] = frozenset(),
+) -> tuple[int, bool, list[str]]:
+    warnings: list[str] = []
     if not target.exists():
-        return 0, False
+        return 0, False, warnings
     settings, _existed = _load_json_object(target)
     hooks_obj = settings.get("hooks")
     if not isinstance(hooks_obj, dict):
-        return 0, False
+        return 0, False, warnings
 
-    owned_by_event: dict[str, list[dict[str, Any]]] = {}
-    created_event_by_event: dict[str, bool] = {}
-    created_hooks_key = False
-    if previous_record is not None:
-        for entry in previous_record.installed_entries:
-            if isinstance(entry, Mapping) and isinstance(
-                entry.get("event"), str
-            ):
-                ev = entry["event"]
-                if entry.get("created_event") is True:
-                    created_event_by_event[ev] = True
-                elif (
-                    ev not in created_event_by_event
-                    and "created_event" in entry
-                ):
-                    created_event_by_event[ev] = bool(entry["created_event"])
-                if entry.get("created_hooks_key") is True:
-                    created_hooks_key = True
-                entry_cmd = entry.get("command")
-                if (
-                    _entry_is_owned(entry)
-                    and isinstance(entry_cmd, str)
-                    and entry_cmd.strip()
-                ):
-                    owned_by_event.setdefault(ev, []).append(dict(entry))
+    # The generated wrappers carry no ownership marker. A command alone
+    # cannot distinguish an installed hook from a user's own hook.
+    if (
+        previous_record is None
+        or not previous_record.installed_entries
+        or not _record_matches_target(previous_record, target, host)
+    ):
+        return 0, False, ["manual_review_required"]
 
     removed = 0
-    changed = False
-    allowed_fallback_events = (
-        frozenset(events) if events is not None else None
-    )
-    for event in list(hooks_obj.keys()):
+    created_events: set[str] = set()
+    created_hooks_key = False
+    owned_commands: list[str] = []
+    for entry in previous_record.installed_entries:
+        if not isinstance(entry, Mapping):
+            warnings.append("manual_review_required")
+            continue
+        if entry.get("kind") == _CODEX_TRUST_ENTRY_KIND:
+            continue
+        if entry.get("created_by_tokenguard") is False:
+            continue
+        event = entry.get("event")
+        cmd = entry.get("command")
+        wrapper = entry.get("wrapper")
+        if (
+            not _entry_is_owned(entry)
+            or entry.get("host", host) != host
+            or event not in events
+            or not isinstance(cmd, str)
+            or not cmd.strip()
+            or wrapper != _make_hook_wrapper(event, cmd)
+        ):
+            warnings.append(f"manual_review_required:{event}")
+            continue
+        if cmd not in owned_commands:
+            owned_commands.append(cmd)
+
         entries = hooks_obj.get(event)
         if not isinstance(entries, list):
             continue
-        removed_in_event = 0
-        if previous_record is not None and not (
-            event in drop_empty_events and event not in owned_by_event
-        ):
-            pending_owned = list(owned_by_event.get(event, ()))
-            if not pending_owned:
-                new_entries = list(entries)
-            else:
-                # Pass 1: match exact TokenGuard-created wrappers first so
-                # untouched TokenGuard entries are removed before touching any
-                # wrapper a user also customized.
-                dropped_indices: set[int] = set()
-                for idx, wrapper in enumerate(entries):
-                    if not isinstance(wrapper, dict) or not isinstance(
-                        wrapper.get("hooks"), list
-                    ):
-                        continue
-                    match_pos: int | None = None
-                    for pos, owned in enumerate(pending_owned):
-                        expected_wrapper = owned.get("wrapper")
-                        if isinstance(expected_wrapper, Mapping) and dict(
-                            wrapper
-                        ) == dict(expected_wrapper):
-                            match_pos = pos
-                            break
-                    if match_pos is not None:
-                        owned = pending_owned.pop(match_pos)
-                        delta = sum(
-                            1
-                            for hook in wrapper["hooks"]
-                            if isinstance(hook, dict)
-                            and hook.get("command") == owned["command"]
-                        )
-                        removed += delta
-                        removed_in_event += delta
-                        dropped_indices.add(idx)
-                        changed = True
+        if entries.count(wrapper) != 1:
+            if _hooks_contain_command(entries, cmd):
+                warnings.append(f"manual_review_required:{event}")
+            continue
+        entries.remove(wrapper)
+        removed += 1
+        if entry.get("created_event") is True:
+            created_events.add(event)
+        if entry.get("created_hooks_key") is True:
+            created_hooks_key = True
 
-                # Pass 2: handle wrappers the user also appended hooks into,
-                # or legacy manifest entries without a stored wrapper snapshot.
-                new_entries = []
-                for idx, wrapper in enumerate(entries):
-                    if idx in dropped_indices:
-                        continue
-                    if (
-                        not pending_owned
-                        or not isinstance(wrapper, dict)
-                        or not isinstance(wrapper.get("hooks"), list)
-                    ):
-                        new_entries.append(wrapper)
-                        continue
-                    original_hooks = wrapper["hooks"]
-                    remaining_hooks: list[Any] = []
-                    for hook in original_hooks:
-                        matched_pos: int | None = None
-                        if isinstance(hook, dict) and isinstance(
-                            hook.get("command"), str
-                        ):
-                            for pos, owned in enumerate(pending_owned):
-                                if hook[
-                                    "command"
-                                ] == owned["command"] and (
-                                    _wrapper_matches_owned_entry(
-                                        wrapper, owned
-                                    )
-                                ):
-                                    matched_pos = pos
-                                    break
-                        if matched_pos is not None:
-                            pending_owned.pop(matched_pos)
-                            removed += 1
-                            removed_in_event += 1
-                            changed = True
-                        else:
-                            remaining_hooks.append(hook)
-                    if remaining_hooks:
-                        if len(remaining_hooks) != len(original_hooks):
-                            updated_wrapper = dict(wrapper)
-                            updated_wrapper["hooks"] = remaining_hooks
-                            new_entries.append(updated_wrapper)
-                        else:
-                            new_entries.append(wrapper)
-                    elif len(remaining_hooks) != len(original_hooks):
-                        changed = True  # emptied wrapper is dropped
-                    else:
-                        new_entries.append(wrapper)
-        else:
-            # Manifest missing (or legacy drop_empty_events cleanup):
-            # best-effort fallback scoped to host events / legacy events.
-            if (
-                allowed_fallback_events is not None
-                and event not in allowed_fallback_events
-                and event not in drop_empty_events
-            ):
-                continue
-            new_entries = []
-            for wrapper in entries:
-                if not isinstance(wrapper, dict) or not isinstance(
-                    wrapper.get("hooks"), list
-                ):
-                    new_entries.append(wrapper)
-                    continue
-                original_hooks = wrapper["hooks"]
-                remaining_hooks = []
-                for hook in original_hooks:
-                    if (
-                        isinstance(hook, dict)
-                        and isinstance(hook.get("command"), str)
-                        and hook["command"] in known_commands
-                    ):
-                        removed += 1
-                        removed_in_event += 1
-                        changed = True
-                    else:
-                        remaining_hooks.append(hook)
-                if remaining_hooks:
-                    if len(remaining_hooks) != len(original_hooks):
-                        updated_wrapper = dict(wrapper)
-                        updated_wrapper["hooks"] = remaining_hooks
-                        new_entries.append(updated_wrapper)
-                    else:
-                        new_entries.append(wrapper)
-                elif len(remaining_hooks) != len(original_hooks):
-                    changed = True  # emptied wrapper is dropped
-                else:
-                    new_entries.append(wrapper)
+    # Ownership-gated cleanup of retired hook events (e.g. legacy Codex
+    # PostToolUseFailure) using only exact wrappers for verified owned commands.
+    for legacy_event in legacy_drop_events:
+        if legacy_event in events:
+            continue
+        entries = hooks_obj.get(legacy_event)
+        if not isinstance(entries, list):
+            continue
+        removed_legacy = False
+        for cmd in owned_commands:
+            legacy_wrapper = _make_hook_wrapper(legacy_event, cmd)
+            if entries.count(legacy_wrapper) == 1:
+                entries.remove(legacy_wrapper)
+                removed += 1
+                removed_legacy = True
+        if removed_legacy and not entries:
+            del hooks_obj[legacy_event]
 
-        if new_entries:
-            hooks_obj[event] = new_entries
-        else:
-            if created_event_by_event.get(event) is True or (
-                removed_in_event > 0 and event in drop_empty_events
-            ):
-                del hooks_obj[event]
-                changed = True
-            else:
-                if entries:
-                    changed = True
-                hooks_obj[event] = []
-
-    if not hooks_obj and created_hooks_key and "hooks" in settings:
+    for event in created_events:
+        if event in hooks_obj and not hooks_obj[event]:
+            del hooks_obj[event]
+    if not hooks_obj and created_hooks_key:
         del settings["hooks"]
-        changed = True
 
-    if changed:
+    if removed:
         _atomic_write_text(
             target,
             json.dumps(settings, ensure_ascii=False, indent=2) + "\n",
         )
-    return removed, changed
-
-
-def _record_known_commands(
-    record: HostInstallRecord | None,
-) -> set[str]:
-    known: set[str] = set()
-    if record is None:
-        return known
-    for entry in record.installed_entries:
-        if isinstance(entry, Mapping) and _entry_is_owned(entry):
-            cmd = entry.get("command")
-            if isinstance(cmd, str) and cmd.strip():
-                known.add(cmd)
-    return known
-
-
-def _fallback_command(state_dir: Path, host: str) -> str | None:
-    if not config_path(state_dir).is_file():
-        return None
-    try:
-        cfg = load_config(state_dir)
-    except Exception:  # noqa: BLE001 - best effort fallback
-        return None
-    client = hook_client_path_for(cfg.repo_root)
-    if host == "claude":
-        return build_claude_hook_command(
-            cfg.python_exe, client, cfg.state_dir
-        )
-    return build_codex_hook_command(cfg.python_exe, client, cfg.state_dir)
+    return removed, bool(removed), warnings
 
 
 # ---------------------------------------------------------------------------
@@ -806,7 +654,6 @@ def _install_claude(
 
 
 def _uninstall_claude(
-    state_dir: Path,
     previous_record: HostInstallRecord | None,
     claude_settings_path: Path | str | None,
     manifest: InstallManifest,
@@ -818,17 +665,13 @@ def _uninstall_claude(
         target = Path(previous_record.config_paths[0])
     else:
         target = _default_claude_settings_path()
-    known = _record_known_commands(previous_record)
-    if previous_record is None:
-        fallback = _fallback_command(state_dir, "claude")
-        if fallback:
-            known.add(fallback)
-    removed, changed = _uninstall_json_hooks(
-        target, known, previous_record, events=CLAUDE_HOOK_EVENTS
+    removed, changed, warnings = _uninstall_json_hooks(
+        target, previous_record, host="claude", events=CLAUDE_HOOK_EVENTS
     )
     manifest.remove_host("claude")
     return {
         "host": "claude",
+        "warnings": warnings,
         "ok": True,
         "removed": removed,
         "changed": changed,
@@ -1745,7 +1588,6 @@ def _install_codex(
 
 
 def _uninstall_codex(
-    state_dir: Path,
     previous_record: HostInstallRecord | None,
     codex_home: Path | str | None,
     manifest: InstallManifest,
@@ -1765,16 +1607,12 @@ def _uninstall_codex(
         default_home = _default_codex_home()
         target = default_home / "hooks.json"
         config_toml = default_home / "config.toml"
-    known = _record_known_commands(previous_record)
-    fallback = _fallback_command(state_dir, "codex")
-    if fallback:
-        known.add(fallback)
-    removed, changed = _uninstall_json_hooks(
+    removed, changed, warnings = _uninstall_json_hooks(
         target,
-        known,
         previous_record,
+        host="codex",
         events=CODEX_HOOK_EVENTS,
-        drop_empty_events=frozenset({"PostToolUseFailure"}),
+        legacy_drop_events=frozenset({"PostToolUseFailure"}),
     )
     trust_removed = 0
     owned_trust_keys = set(_record_owned_codex_trust_keys(previous_record))
@@ -1789,6 +1627,7 @@ def _uninstall_codex(
     manifest.remove_host("codex")
     return {
         "host": "codex",
+        "warnings": warnings,
         "ok": True,
         "removed": removed,
         "trust_entries_removed": trust_removed,
@@ -1853,30 +1692,33 @@ def _dsh_contains(data: list[Any], plugin_entry: str) -> bool:
 
 
 def _dsh_sub_matches(
-    sub: Any, known_pairs: list[tuple[str, str]]
+    sub: Any, pid: str, norm_name: str
 ) -> bool:
-    if not isinstance(sub, Mapping):
-        return False
-    sub_id = sub.get("id")
-    sub_norm = _norm_path_str(str(sub.get("name", "")))
-    return any(
-        sub_id == pid and sub_norm == norm for pid, norm in known_pairs
+    return (
+        isinstance(sub, Mapping)
+        and set(sub) == {"id", "name"}
+        and sub["id"] == pid
+        and _norm_path_str(str(sub["name"])) == norm_name
     )
 
 
-def _dsh_contains_any(
-    data: list[Any], known_pairs: list[tuple[str, str]]
-) -> bool:
-    for item in data:
-        if not isinstance(item, Mapping):
+def _dsh_owned_locations(
+    data: list[Any], pid: str, norm_name: str
+) -> tuple[list[tuple[int, int]], bool]:
+    matches: list[tuple[int, int]] = []
+    modified = False
+    for item_index, item in enumerate(data):
+        if not isinstance(item, Mapping) or not isinstance(
+            item.get("insert"), list
+        ):
             continue
-        insert = item.get("insert")
-        if not isinstance(insert, list):
-            continue
-        for sub in insert:
-            if _dsh_sub_matches(sub, known_pairs):
-                return True
-    return False
+        for sub_index, sub in enumerate(item["insert"]):
+            if isinstance(sub, Mapping) and sub.get("id") == pid:
+                if _dsh_sub_matches(sub, pid, norm_name):
+                    matches.append((item_index, sub_index))
+                else:
+                    modified = True
+    return matches, modified
 
 
 def _install_dsh(
@@ -1888,6 +1730,10 @@ def _install_dsh(
     home = _resolve_dsh_home(dsh_home)
     target = home / "cordis.patch.yml"
     plugin_entry = dsh_plugin_entry_path(cfg.repo_root).as_posix()
+    if previous_record is not None and not _record_matches_target(
+        previous_record, target, "dsh"
+    ):
+        previous_record = None
     backups: list[str] = (
         list(previous_record.backup_paths)
         if previous_record is not None
@@ -1920,13 +1766,30 @@ def _install_dsh(
         if backup is not None:
             backups.append(backup)
         _atomic_write_text(target, new_text)
+    previously_owned = False
+    if previous_record is not None:
+        for entry in previous_record.installed_entries:
+            if (
+                isinstance(entry, Mapping)
+                and str(entry.get("id") or "") == DSH_PLUGIN_ID
+                and _norm_path_str(str(entry.get("name", "")))
+                == _norm_path_str(plugin_entry)
+                and entry.get("created_by_tokenguard") is True
+            ):
+                previously_owned = True
+                break
+    created_by_tokenguard = changed or previously_owned
     manifest.set_host(
         HostInstallRecord(
             host="dsh",
             config_paths=(str(target),),
             backup_paths=tuple(backups),
             installed_entries=[
-                {"id": DSH_PLUGIN_ID, "name": plugin_entry}
+                {
+                    "id": DSH_PLUGIN_ID,
+                    "name": plugin_entry,
+                    "created_by_tokenguard": created_by_tokenguard,
+                }
             ],
             version=INSTALLER_VERSION,
         )
@@ -1961,114 +1824,111 @@ def _uninstall_dsh(
     else:
         target = _default_dsh_home() / "cordis.patch.yml"
 
-    known_raw: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    if (
+        previous_record is not None
+        and previous_record.config_paths
+        and not _record_matches_target(previous_record, target, "dsh")
+    ):
+        return {
+            "host": "dsh",
+            "ok": True,
+            "removed": 0,
+            "changed": False,
+            "config_path": str(target),
+            "warnings": ["dsh_manual_review_required:config_path_mismatch"],
+        }
+
+    known_entries: dict[tuple[str, str], str] = {}
+    warnings: list[str] = []
     if previous_record is not None:
         for entry in previous_record.installed_entries:
             if isinstance(entry, Mapping) and entry.get("id"):
                 pid = str(entry["id"])
                 raw_name = str(entry.get("name", ""))
-                key = (pid, _norm_path_str(raw_name))
-                if key not in seen:
-                    seen.add(key)
-                    known_raw.append((pid, raw_name))
-    if config_path(state_dir).is_file():
-        try:
-            cfg = load_config(state_dir)
-        except Exception:  # noqa: BLE001 - best effort fallback
-            cfg = None
-        if cfg is not None:
-            raw_name = dsh_plugin_entry_path(cfg.repo_root).as_posix()
-            key = (DSH_PLUGIN_ID, _norm_path_str(raw_name))
-            if key not in seen:
-                seen.add(key)
-                known_raw.append((DSH_PLUGIN_ID, raw_name))
-
-    known_pairs = [
-        (pid, _norm_path_str(raw_name))
-        for pid, raw_name in known_raw
-    ]
-    removed = 0
-    changed = False
-    if target.exists() and known_pairs:
-        text = _read_text_lossless(target)
-        candidate = text
-        candidate_removed = 0
-        for pid, raw_name in known_raw:
-            block = _dsh_block(raw_name, pid)
-            count = candidate.count(block)
-            if count:
-                candidate = candidate.replace(block, "")
-                candidate_removed += count
-        new_text: str | None = None
-        if candidate_removed > 0:
-            try:
-                parsed_candidate = yaml.safe_load(candidate)
-            except yaml.YAMLError:
-                parsed_candidate = None
-                valid_candidate = False
-            else:
-                if parsed_candidate is None:
-                    parsed_candidate = []
-                valid_candidate = isinstance(parsed_candidate, list)
-            if valid_candidate and not _dsh_contains_any(
-                parsed_candidate, known_pairs
-            ):
-                new_text = candidate
-                removed = candidate_removed
-                changed = True
-        if new_text is None:
-            data = _parse_patch_list(text, target)
-            new_data: list[Any] = []
-            removed = 0
-            changed = False
-            for item in data:
-                if isinstance(item, Mapping) and isinstance(
-                    item.get("insert"), list
-                ):
-                    insert = item["insert"]
-                    if not insert:
-                        new_data.append(item)
-                        continue
-                    kept: list[Any] = []
-                    item_removed = 0
-                    for sub in insert:
-                        if _dsh_sub_matches(sub, known_pairs):
-                            item_removed += 1
-                        else:
-                            kept.append(sub)
-                    if item_removed:
-                        removed += item_removed
-                        changed = True
-                    if not kept:
-                        if item_removed:
-                            continue
-                        new_data.append(item)
-                        continue
-                    if item_removed:
-                        updated = dict(item)
-                        updated["insert"] = kept
-                        new_data.append(updated)
-                    else:
-                        new_data.append(item)
-                else:
-                    new_data.append(item)
-            if changed:
-                if new_data:
-                    new_text = yaml.safe_dump(
-                        new_data, sort_keys=False, allow_unicode=True
+                if entry.get("created_by_tokenguard") is not True:
+                    warnings.append(
+                        f"dsh_manual_review_required:unverified_ownership:{pid}"
                     )
-                else:
-                    new_text = "[]\n"
-        if changed and new_text is not None:
+                    continue
+                key = (pid, _norm_path_str(raw_name))
+                known_entries.setdefault(key, raw_name)
+    elif target.exists():
+        # Conservative P1-G rule: without manifest ownership proof, never
+        # delete a DSH YAML entry blindly; preserve it and warn.
+        try:
+            existing_data = _parse_patch_list(
+                _read_text_lossless(target), target
+            )
+        except ValueError:
+            existing_data = []
+        if any(
+            isinstance(item, Mapping)
+            and isinstance(item.get("insert"), list)
+            and any(
+                isinstance(sub, Mapping)
+                and str(sub.get("id") or "") == DSH_PLUGIN_ID
+                for sub in item["insert"]
+            )
+            for item in existing_data
+        ):
+            warnings.append(
+                f"dsh_manual_review_required:missing_manifest:{DSH_PLUGIN_ID}"
+            )
+
+    removed = 0
+    if target.exists() and known_entries:
+        text = _read_text_lossless(target)
+        data = _parse_patch_list(text, target)
+        to_remove: dict[int, set[int]] = {}
+        blocks: list[str] = []
+        for (pid, norm_name), raw_name in known_entries.items():
+            matches, modified = _dsh_owned_locations(data, pid, norm_name)
+            if modified:
+                warnings.append("dsh_manual_review_required:modified_entry")
+            if len(matches) > 1:
+                warnings.append("dsh_manual_review_required:duplicate_entries")
+            if not modified and len(matches) == 1:
+                item_index, sub_index = matches[0]
+                to_remove.setdefault(item_index, set()).add(sub_index)
+                blocks.append(_dsh_block(raw_name, pid))
+        if blocks:
+            new_data: list[Any] = []
+            for item_index, item in enumerate(data):
+                remove_indexes = to_remove.get(item_index)
+                if remove_indexes is None:
+                    new_data.append(item)
+                    continue
+                kept = [
+                    sub
+                    for sub_index, sub in enumerate(item["insert"])
+                    if sub_index not in remove_indexes
+                ]
+                if kept or set(item) != {"insert"}:
+                    new_data.append({**item, "insert": kept})
+
+            # Preserve the original formatting when removing an installer block.
+            candidate = text
+            for block in blocks:
+                candidate = candidate.replace(block, "", 1)
+            try:
+                candidate_matches = _parse_patch_list(candidate, target) == new_data
+            except ValueError:
+                candidate_matches = False
+            new_text = (
+                candidate
+                if candidate_matches
+                else yaml.safe_dump(new_data, sort_keys=False, allow_unicode=True)
+            )
             _atomic_write_text(target, new_text)
+            removed = len(blocks)
     manifest.remove_host("dsh")
     return {
         "host": "dsh",
         "ok": True,
         "removed": removed,
-        "changed": changed,
+        "changed": bool(removed),
         "config_path": str(target),
+        "warnings": warnings,
     }
 
 
@@ -2137,11 +1997,11 @@ def uninstall_hosts(
         previous = manifest.get_host(host)
         if host == "claude":
             report = _uninstall_claude(
-                state, previous, claude_settings_path, manifest
+                previous, claude_settings_path, manifest
             )
         elif host == "codex":
             report = _uninstall_codex(
-                state, previous, codex_home, manifest
+                previous, codex_home, manifest
             )
         else:
             report = _uninstall_dsh(

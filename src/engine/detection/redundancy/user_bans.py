@@ -773,11 +773,9 @@ def _approval_kinds(text: str) -> frozenset[str]:
     return frozenset(kinds)
 
 
-def _negated_before(text: str, start: int) -> bool:
-    before = _CLAUSE_START.split(text[max(0, start - 200) : start])[-1]
-    for phrase in ("no problem", "No problem", "没问题", "没错"):
-        before = before.replace(phrase, " ")
-    return _NEGATION.search(before) is not None
+def _has_release_negation(text: str) -> bool:
+    words = re.sub(r"\bno problem\b|没问题|没错", "", text, flags=re.IGNORECASE)
+    return _NEGATION.search(words) is not None
 
 
 def _is_question(text: str, start: int, end: int) -> bool:
@@ -788,12 +786,178 @@ def _is_question(text: str, start: int, end: int) -> bool:
     return _QUESTION_START.search(sentence) is not None
 
 
+_RELEASE_QUESTION_OR_EXAMPLE = re.compile(
+    r"[?？吗呢]|能否|是否|能不能|可不可以|要不要|举个例子|例如|比如|譬如|举例"
+    r"|\b(?:may|can|could|should|would|shall)\s+(?:I|we|you)\b"
+    r"|\b(?:for example|for instance|as an example|tell me if)\b|\be\.g\.",
+    re.IGNORECASE,
+)
+_QUOTED_RELEASE = re.compile(
+    r'["“”‘’「」『』\x60]|(?<!\w)\x27|\x27(?!\w)|^\s*>', re.MULTILINE
+)
+_WRITE_RELEASE = re.compile(
+    r"\b(?:go\s+ahead\s+and\s+|you\s+(?:may|can)\s+|now\s+)"
+    r"(?:edit|modify|write|change)\b"
+    r"|(?:现在)?(?:可以|允许|开始)(?:修改|写入|编辑|改|写)",
+    re.IGNORECASE,
+)
+_GENERAL_WRITE_TAIL = re.compile(
+    r"^\s*(?:$|[了啦吧啊嘛。，,.;；!！]|(?:所有|全部|任何|一切|代码|文件)"
+    r"|\b(?:all|any|everything|files?|code|now|it|them)\b)",
+    re.IGNORECASE,
+)
+_TEST_COMMAND = r"(?:pytest|unittest|tox|nox|ctest|(?:npm|pnpm|yarn)\s+test|(?:cargo|go)\s+test)"
+_EXEC_RELEASE = re.compile(
+    r"(?:^|(?<=[\n。；;！])|(?<=[.!])(?=\s))\s*"
+    r"(?:\b(?:(?:yes|okay|ok|sure)\s*[,，]\s*)?"
+    r"(?:(?:now|please|you\s+(?:may|can)|go\s+ahead\s+and)\s+)*"
+    rf"{_EN_RUN}\s+(?:{_EN_KIND}{_EN_NOUN}\b{_MORE_NOUNS}|{_TEST_COMMAND}\b"
+    r"|`[^`\n]+`|\x27[^\x27\n]+\x27|\x22[^\x22\n]+\x22)"
+    r"|(?:(?:行|好|可以|没问题)[，,]\s*)?(?:现在|请)?(?:可以|允许|开始)?"
+    rf"(?:跑|运行|执行)(?:一下|下|一遍)?\s*(?:所有|全部|任何)?(?:{_ZH_NOUN}{_MORE_NOUNS}|{_TEST_COMMAND}\b))",
+    re.IGNORECASE,
+)
+
+
+def release_allowed(text: str, *, semantic: bool = False) -> bool:
+    """Reject questions, examples and quoted instructions even for semantic lifts."""
+    if _RELEASE_QUESTION_OR_EXAMPLE.search(text) or _QUESTION_START.search(text):
+        return False
+    if semantic and _has_release_negation(
+        re.sub(r"\bno[-_ ](?:write|exec)\b", "", text, flags=re.IGNORECASE)
+    ):
+        return False
+    # A quoted filename is an operand, not a quoted instruction.
+    unquoted = re.sub(r'([\x27"\x60])' + _NAME + r"\1", "", text)
+    return not _QUOTED_RELEASE.search(unquoted)
+
+
 def _skip_release(text: str, match: re.Match[str]) -> bool:
+    # An explicitly authorized command may be delimited as a single operand.
+    # Keep its surrounding clause for the question, quote and negation checks.
+    clause = text
+    operand = re.search(r'([\x27"\x60])[^\n]+?\1$', match.group())
+    if operand is not None and operand.start():
+        clause = text[:match.start() + operand.start()] + text[match.end():]
+    opening, closing = _sentence(text, *match.span())
     return (
-        _is_question(text, match.start(), match.end())
-        or _negated_before(text, match.start())
+        not release_allowed(clause)
+        or _is_question(text, match.start(), match.end())
+        or _has_release_negation(text[opening:closing])
         or _quoted_bounds(text, match.start(), match.end()) is not None
     )
+
+
+def write_releases(text: str) -> Iterator[tuple[int, str]]:
+    """Yield the position and exact authorized path, or an empty path for general edits."""
+    for match in _WRITE_RELEASE.finditer(text):
+        if _skip_release(text, match):
+            continue
+        tail = text[match.end():]
+        places = re.match(rf"\s*{_PLACES}", tail, re.IGNORECASE)
+        if places:
+            for path in _names(places.group()):
+                yield match.start(), path
+        elif _GENERAL_WRITE_TAIL.match(tail):
+            _, closing = _sentence(text, *match.span())
+            if not _names(text[match.end():closing]):
+                yield match.start(), ""
+    for match in _GO_AHEAD.finditer(text):
+        if _skip_release(text, match) or not _WRITE_DOMAIN.search(match.group()):
+            continue
+        opening, closing = _sentence(text, *match.span())
+        if not _names(text[opening:closing]) and not _WRITE_RELEASE.search(text[opening:closing]):
+            yield match.start(), ""
+
+
+def exec_releases(text: str) -> tuple[str, ...]:
+    """Return explicit authorizations to run commands, tests, builds or scripts."""
+    releases = []
+    for match in _EXEC_RELEASE.finditer(text):
+        if _skip_release(text, match):
+            continue
+        _, end = _sentence(text, *match.span())
+        if not _CONDITION_AFTER.search(text, match.end(), end):
+            releases.append(match.group().strip())
+    return tuple(releases)
+
+
+def exec_release_kinds(text: str) -> frozenset[str]:
+    """Return exec run categories explicitly authorized in *text*.
+
+    ``"*"`` indicates an unrestricted command-execution authorization (such as
+    ``"you can run commands now"``).  A single quoted command operand is handled
+    by command-scoped lifts and never authorizes a broad category or all runs.
+    """
+    kinds: set[str] = set()
+    for phrase in exec_releases(text):
+        if re.search(r'([\x27"\x60])[^\n]+?\1$', phrase):
+            continue
+        parsed = _exec_kinds(phrase)
+        if parsed is None:
+            if re.search(_TEST_COMMAND, phrase, re.IGNORECASE):
+                kinds.add("test")
+            continue
+        if not parsed:
+            kinds.add("*")
+        else:
+            kinds.update(parsed)
+    return frozenset(kinds)
+
+
+def _exec_ban_covered_by_runs(ban: Ban, authorized_runs: frozenset[str]) -> bool:
+    if not authorized_runs:
+        return False
+    if "*" in authorized_runs:
+        return True
+    return bool(ban.runs) and bool(ban.runs & authorized_runs)
+
+
+def guarded_semantic_lifts(
+    text: str, bans: Iterable[Ban], ids: tuple[str, ...], scopes: tuple[str, ...]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Require the user's own positive authorization for each ban category."""
+    if not release_allowed(text, semantic=True):
+        return (), ()
+    ban_list = tuple(bans)
+    # Exact path releases are applied separately by remaining_ban().
+    blocked = {"forbidden_path"}
+    if not any(not path for _, path in write_releases(text)):
+        blocked.add("no_write")
+    exec_kinds = exec_release_kinds(text)
+    if not exec_kinds:
+        blocked.add("no_exec")
+    authorized_ids: set[str] = set()
+    for ban in ban_list:
+        if ban.scope in blocked:
+            continue
+        if ban.kind == "exec":
+            if _exec_ban_covered_by_runs(ban, exec_kinds):
+                authorized_ids.add(ban.constraint_id)
+        else:
+            authorized_ids.add(ban.constraint_id)
+    filtered_ids = [cid for cid in ids if cid in authorized_ids]
+    filtered_scopes: list[str] = []
+    for scope in scopes:
+        if scope in blocked:
+            continue
+        if scope == "no_exec" and "*" not in exec_kinds:
+            exec_bans = [ban for ban in ban_list if ban.kind == "exec"]
+            if exec_bans and all(
+                bool(ban.runs) and ban.runs <= exec_kinds for ban in exec_bans
+            ):
+                filtered_scopes.append(scope)
+            else:
+                for ban in exec_bans:
+                    if (
+                        _exec_ban_covered_by_runs(ban, exec_kinds)
+                        and ban.constraint_id
+                        and ban.constraint_id not in filtered_ids
+                    ):
+                        filtered_ids.append(ban.constraint_id)
+            continue
+        filtered_scopes.append(scope)
+    return tuple(filtered_ids), tuple(filtered_scopes)
 
 
 def _has_other_content(text: str) -> bool:
@@ -804,22 +968,9 @@ def _has_other_content(text: str) -> bool:
     return _OTHER_CONTENT.search(cleaned) is not None
 
 
-def _mentions_ban_path(text: str, ban: Ban) -> bool:
-    """True when *text* explicitly names one of *ban.paths*."""
-
-    if not ban.paths:
-        return False
-    norm_text = str(text or "").replace("\\", "/").casefold()
-    for raw_path in ban.paths:
-        norm_path = _normalize_ban_path(raw_path).rstrip("/")
-        if not norm_path:
-            continue
-        if re.search(
-            r"(?<![\w./-])" + re.escape(norm_path) + r"(?![\w.-])",
-            norm_text,
-        ):
-            return True
-    return False
+def _normalize_release_path(path: str) -> str:
+    normalized = re.sub(r"/{2,}", "/", path.strip().replace("\\", "/"))
+    return re.sub(r"^(?:\./)+", "", normalized).rstrip("/")
 
 
 def _approval_lifts(text: str, ban: Ban) -> frozenset[str]:
@@ -843,23 +994,21 @@ def _approval_lifts(text: str, ban: Ban) -> frozenset[str]:
         run_named = _RUN_DOMAIN.search(residual + " " + match.group()) is not None
         other = _has_other_content(residual)
         if ban.kind == "write":
-            if is_scoped_write:
-                # Lifting a general code edit must never lift a forbidden_path ban
-                # unless the forbidden path itself is explicitly named (or a bare
-                # approval is given to a provisional path ban).
-                if write_named:
-                    if _mentions_ban_path(text[opening : min(len(text), closing + 1)], ban):
-                        lifts.add("*")
-                elif not named and not other and not run_named:
-                    lifts.add("*")
-            elif write_named or (not named and not other and not run_named):
+            if not is_scoped_write and (
+                (
+                    write_named
+                    and not _names(text[opening:closing])
+                    and not _WRITE_RELEASE.search(text[opening:closing])
+                )
+                or (not named and not other and not run_named and not write_named)
+            ):
                 lifts.add("*")
+        elif write_named and not run_named:
+            continue
         elif "*" in named:
             lifts.add("*")
         elif named:
             lifts.update(named)
-        elif write_named:
-            continue
         elif not other:
             lifts.add("*")
     if ban.kind == "write" and not is_scoped_write and ban.provisional:
@@ -874,12 +1023,16 @@ def filter_lifted_bans(
     bans: Iterable[_BanEntryT],
     lifted_ids: Iterable[str] | None = (),
     lifted_scopes: Iterable[str] | None = (),
+    *,
+    authorized_exec_runs: Iterable[str] | None = None,
 ) -> tuple[_BanEntryT, ...]:
     """Precisely remove ONLY bans matching *lifted_ids* or valid *lifted_scopes*.
 
     Accepts either ``Iterable[Ban]`` or ``Iterable[tuple[str, Ban]]`` (as used in
     governor standing-ban lists). Empty, ``None``, or unrecognized inputs never
-    wipe any ban.
+    wipe any ban.  When *authorized_exec_runs* is supplied, ``no_exec`` lifts are
+    intersected with those authorized run categories so authorizing one category
+    (e.g. builds) never lifts another (e.g. tests).
     """
 
     entries = tuple(bans)
@@ -901,6 +1054,15 @@ def filter_lifted_bans(
                     scope_set.add(clean_scope)
     if not id_set and not scope_set:
         return entries
+    exec_auth: frozenset[str] | None = (
+        None
+        if authorized_exec_runs is None
+        else frozenset(
+            str(kind).strip().casefold()
+            for kind in authorized_exec_runs
+            if isinstance(kind, str) and kind.strip()
+        )
+    )
 
     kept: list[Any] = []
     for entry in entries:
@@ -921,6 +1083,27 @@ def filter_lifted_bans(
         if (ban.constraint_id and ban.constraint_id in id_set) or (
             ban.scope in scope_set
         ):
+            if ban.kind == "exec" and exec_auth is not None:
+                if "*" in exec_auth:
+                    continue
+                if not exec_auth or not ban.runs:
+                    kept.append(entry)
+                    continue
+                left = ban.runs - exec_auth
+                if not left:
+                    continue
+                if left != ban.runs:
+                    narrowed = replace(
+                        ban, runs=frozenset(left), constraint_id=""
+                    )
+                    kept.append(
+                        (entry[0], narrowed)
+                        if isinstance(entry, tuple)
+                        else narrowed
+                    )
+                    continue
+                kept.append(entry)
+                continue
             continue
         kept.append(entry)
     return tuple(kept)
@@ -945,6 +1128,18 @@ def remaining_ban(ban: Ban, text: str) -> Ban | None:
     """*ban* after a later message *text* lifts what it approves, if anything."""
 
     lifts = set(_requested_runs(text)) if ban.kind == "exec" else set()
+    if ban.kind == "write":
+        targets = {_normalize_release_path(path) for _, path in write_releases(text)}
+        if ban.paths:
+            remaining = tuple(
+                path for path in ban.paths if _normalize_release_path(path) not in targets
+            )
+            if not remaining:
+                return None
+            if remaining != ban.paths:
+                return replace(ban, paths=remaining, constraint_id="")
+        elif not ban.only and "" in targets:
+            return None
     if ban.provisional:
         lifts.update(_approval_lifts(text, ban))
     if not lifts:

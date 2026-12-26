@@ -23,7 +23,9 @@ from src.engine.agent_adapters.claude_online import (
 from src.engine.agent_adapters.dsh import DshOnlineBridge
 from src.engine.agent_adapters.native_session import Binding, open_session
 from src.engine.balance.lightweight_loop import LightweightBalanceLoop
+from src.engine.balance.online_proof import canonical_request_digest
 from src.engine.detection.redundancy import reminder_balance, staged_levers
+from src.engine.detection.redundancy.ineff_semantic_verifier import DeepSeekClient
 from src.engine.detection.redundancy.online_policy import (
     ACTIVE_SUBTYPES,
     AblationArm,
@@ -37,6 +39,7 @@ from src.engine.detection.redundancy.online_runtime import (
     DEFAULT_V30_TUNING,
     GOVERNANCE_TEMPLATE_VERSION_V30,
     POLICY_REVISION,
+    ROLE_F6,
     W1_MATURE_V30_ACTIONS,
     W1_V30_EDIT_STALL_MIN_STEPS,
     W1_V30_EXPLORE_CALL_FLOOR,
@@ -46,7 +49,10 @@ from src.engine.detection.redundancy.online_runtime import (
     W1_V30_SUBAGENT_F3_MAX_PATHS,
     Scope,
     SemanticRuntime,
+    SubagentSemanticBudget,
     V30SavingsTuning,
+    _AttemptSink,
+    _ThreadRoutedAttemptSink,
     build_governor,
     build_stage25_policy,
     build_v30_staged_lever_engine,
@@ -73,7 +79,7 @@ from src.engine.detection.redundancy.verified_finish import (
 from src.engine.modeling.metrics.rq4_accounting import TrajectoryLedger
 from src.engine.modeling.observation.records import PendingCall, ReplayEvent
 from src.harness.user_plugin.config import PluginConfig
-from src.harness.user_plugin.policy import resolve_policy
+from src.harness.user_plugin.policy import _BoundedF6Client, resolve_policy
 from src.harness.user_plugin.sessions import DEFAULT_RUN_ID, SessionManager
 
 V30 = "W1-MATURE-V30"
@@ -763,6 +769,20 @@ def _fake_semantic(verifier=None) -> SemanticRuntime:
     )
 
 
+def _offline_bounded_verifier(transport, *, timeout_s=2.0):
+    client = DeepSeekClient(
+        api_key="offline-test-key", transport=transport, max_retries=1, timeout=2.0
+    )
+    return _BoundedF6Client(client, timeout_s=timeout_s, model="deepseek-flash")
+
+
+def _offline_verifier_response(answer, *, prompt_tokens=17):
+    return {
+        "choices": [{"message": {"content": json.dumps(answer)}}],
+        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 5},
+    }
+
+
 def _new_ledger() -> TrajectoryLedger:
     return TrajectoryLedger(task_id="task", harness="test", model_id="main")
 
@@ -1255,9 +1275,8 @@ def test_v30_claude_pre_tool_use_agent_advisories_and_postcompact(
     assert runtime.governor._policy.max_intent_llm_calls_per_run == 0
     drift = agent_pre("drift-1", drift_prompt)
     drift_specific = drift["hookSpecificOutput"]
-    assert "may drift outside task scope (unrelated inventory)" in (
-        drift_specific["additionalContext"]
-    )
+    assert "may exceed the requested scope" in drift_specific["additionalContext"]
+    assert "unrelated inventory" not in drift_specific["additionalContext"]
     assert "permissionDecision" not in drift_specific
     agent_pre("drift-1", drift_prompt)
     bridge.handle_native_payload(
@@ -1321,6 +1340,52 @@ def test_v30_claude_pre_tool_use_agent_advisories_and_postcompact(
     assert "may duplicate" not in after_specific.get(
         "additionalContext", ""
     )
+
+
+def test_v30_claude_unrelated_dispatches_without_semantic_drift_have_no_drift_reminder(
+    tmp_path,
+) -> None:
+    def answer(prompt):
+        if "may_drift" in prompt:
+            return '{"may_drift": false, "detail": ""}'
+        return '{"kind": "change", "items": ["Fix login validation"]}'
+
+    verifier = _FakeVerifier(answer=answer)
+    bridge, _, runtime = _v30_claude_bridge(tmp_path, verifier=verifier)
+    hook = {"session_id": "v30-claude-session", "cwd": "/repo"}
+    bridge.handle_native_payload(
+        {
+            **hook,
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Use a subagent to fix login validation. Do not modify config.yaml.",
+        }
+    )
+    topics = [
+        "Refactor the entire repository and rewrite all documentation.",
+        "Organize the orchard inventory and estimate its harvest.",
+        "Translate a marine biology report into Norwegian.",
+        "同时重构账单计算并重新设计发票页面。",
+    ]
+    for index, topic in enumerate(topics):
+        output = bridge.handle_native_payload(
+            {
+                **hook,
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Agent",
+                "tool_input": {"prompt": topic},
+                "tool_use_id": f"unrelated-{index}",
+            }
+        )
+        specific = output.get("hookSpecificOutput", {})
+        assert "drift" not in specific.get("additionalContext", "").casefold()
+        assert "permissionDecision" not in specific
+
+    drift_prompts = [prompt for prompt in verifier.prompts if "may_drift" in prompt]
+    assert len(drift_prompts) == len(topics)
+    assert all(
+        topic in prompt for topic, prompt in zip(topics, drift_prompts, strict=True)
+    )
+    assert all("scope_drift" not in row["reasons"] for row in runtime.dispatch_audit_events)
 
 
 def test_v30_dsh_delegated_prompt_compensation_and_post_folding(
@@ -1573,6 +1638,8 @@ def test_v30_block_wording_and_length(subtype, hint, body, repair) -> None:
         expected = f"{prefix}: {body}"
     assert result == expected
     assert len(result) <= 160
+    if subtype == "C.2" and not repair:
+        assert len(result) == 77
 
 
 @pytest.mark.parametrize("host", ["claude", "dsh"])
@@ -1740,7 +1807,7 @@ def test_v30_b1_noop_write_through_real_plugin_facts_and_host(tmp_path, case) ->
     repo.mkdir()
     target = repo / "app.py"
     content = "value = 42\nother = 10\n"
-    target.write_text(content, encoding="utf-8")
+    target.write_text(content, encoding="utf-8", newline="\n")
     manager = SessionManager(_plugin_config(tmp_path), environ={}, persist_config=False)
     read = {
         "tool_name": "Read",
@@ -1768,7 +1835,7 @@ def test_v30_b1_noop_write_through_real_plugin_facts_and_host(tmp_path, case) ->
     if case == "disk-changed":
         # Preserve size and mtime so that stale content cannot pass on stat alone.
         old_stat = target.stat()
-        target.write_text(content.replace("42", "99"), encoding="utf-8")
+        target.write_text(content.replace("42", "99"), encoding="utf-8", newline="\n")
         os.utime(target, ns=(old_stat.st_atime_ns, old_stat.st_mtime_ns))
     if case == "identical-edit":
         tool = "Edit"
@@ -1807,18 +1874,191 @@ def test_v30_b1_noop_write_through_real_plugin_facts_and_host(tmp_path, case) ->
         assert permission != "deny"
 
 
-def _native_session(tmp_path, host="dsh", *, preset=V30, verifier=None):
+@pytest.mark.parametrize(
+    ("host", "tool", "case"),
+    [
+        pytest.param("claude_code", "Read", "read", id="read"),
+        pytest.param("claude_code", "Write", "missing-digest", id="missing-digest"),
+        pytest.param("claude_code", "Write", "wrong-target", id="wrong-target"),
+        pytest.param("claude_code", "Write", "valid-write", id="valid-write"),
+        pytest.param(
+            "claude_code", "Edit", "valid-same-strings", id="valid-same-strings"
+        ),
+        pytest.param(
+            "claude_code", "Write", "unrecorded-producer", id="unrecorded-producer"
+        ),
+        pytest.param("claude_code", "Edit", "missing-producer", id="missing-producer"),
+        pytest.param("dsh", "Write", "valid-write", id="valid-dsh-source"),
+        pytest.param("dsh", "Write", "cross-host-source", id="cross-host-source"),
+    ],
+)
+def test_v30_b1_governor_binds_noop_proof_to_write_request(
+    tmp_path, host, tool, case
+) -> None:
+    session = _native_session(tmp_path, host)
+    governor = session.governor
+    target = "/repo/app.py"
+    content = "value = 42\n"
+    source = {"file_path": target}
+    read, read_event = _call_and_event(
+        session, 1, "Read", source, attempt="source-read", batch=None, cwd="/repo"
+    )
+    assert session.pre(
+        turn="turn-1",
+        attempt=read.call_id,
+        call=read,
+        event=read_event,
+        facts={"is_final_deliverable": False},
+    ).allow_execution
+    session.post(
+        turn="turn-1",
+        event=replace(
+            read_event,
+            event_id="source-read-result",
+            order_key=(2,),
+            kind="tool_result",
+            content=content,
+            result_status="complete",
+        ),
+        facts={"call_succeeded": True},
+    )
+
+    arguments = {"file_path": target}
+    if tool == "Write":
+        arguments["content"] = content
+    elif tool == "Edit":
+        arguments.update(old_string=content, new_string=content)
+    call, event = _call_and_event(
+        session, 3, tool, arguments, attempt="proof-check", batch=None, cwd="/repo"
+    )
+    proof = {
+        "disk_verified": True,
+        "target": "/repo/other.py" if case == "wrong-target" else target,
+        "form": "same_strings" if tool == "Edit" else "same_content",
+        "source_id": "user-plugin:dsh" if host == "dsh" else "claude_post_tool_use",
+        "producer": read.call_id,
+        "actor": "main",
+        "epoch": governor.proof_epoch,
+    }
+    if case != "missing-digest":
+        proof["request_digest"] = canonical_request_digest(call)
+    if case == "unrecorded-producer":
+        proof["producer"] = "never-observed"
+    elif case == "missing-producer":
+        del proof["producer"]
+    elif case == "cross-host-source":
+        proof["source_id"] = "user-plugin:claude"
+    decision = governor.handle_pre_tool_call(
+        turn_id="turn-1",
+        attempt_id=call.call_id,
+        call=call,
+        event=event,
+        tool_name=tool,
+        tool_input=arguments,
+        cwd="/repo",
+        path_platform="posix",
+        is_final_deliverable=False,
+        noop_write_proof=proof,
+    )
+
+    if case in {"valid-write", "valid-same-strings"}:
+        assert decision.action is InterventionAction.BLOCK_PRE
+        assert not decision.allow_execution
+        assert decision.hit.subtype.policy_subtype == "B.1"
+    else:
+        assert decision.allow_execution
+        if case == "missing-producer":
+            assert decision.action is InterventionAction.OBSERVE_ONLY
+            assert decision.payload is None
+        else:
+            assert decision.hit is None or decision.hit.subtype.policy_subtype != "B.1"
+
+
+@pytest.mark.parametrize(
+    "proven",
+    [
+        pytest.param(True, id="full-read"),
+        pytest.param(False, id="partial-read"),
+    ],
+)
+def test_v30_c2_host_blocks_only_a_proven_infeasible_edit(tmp_path, proven) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "app.py"
+    content = "value = 42\nother = 10\n"
+    target.write_text(content, encoding="utf-8", newline="\n")
+    manager = SessionManager(_plugin_config(tmp_path), environ={}, persist_config=False)
+    read = {
+        "tool_name": "Read",
+        "tool_input": {"file_path": str(target)},
+        "tool_use_id": "read",
+    }
+    if not proven:
+        read["tool_input"]["limit"] = 1
+    lines = content.splitlines() if proven else content.splitlines()[:1]
+    output = "\n".join(f"{number:6}→{line}" for number, line in enumerate(lines, 1))
+    _wire_claude(manager, repo, "PreToolUse", "read-pre", **read)
+    _wire_claude(
+        manager,
+        repo,
+        "PostToolUse",
+        "read-post",
+        tool_response={
+            "file": {
+                "content": output,
+                "startLine": 1,
+                "numLines": len(lines),
+                "totalLines": 2,
+            }
+        },
+        **read,
+    )
+    result = _wire_claude(
+        manager,
+        repo,
+        "PreToolUse",
+        "edit-pre",
+        tool_name="Edit",
+        tool_input={
+            "file_path": str(target),
+            "old_string": "value = 99",
+            "new_string": "value = 100",
+        },
+        tool_use_id="edit",
+    )
+
+    scope = manager._scopes[("claude", DEFAULT_RUN_ID, "wave3-claude", "main", 0)]
+    decision = scope.session.governor._pending["edit"].decision
+    specific = result["body"]["output"].get("hookSpecificOutput", {})
+    if proven:
+        assert decision.hit is not None
+        assert decision.hit.subtype.policy_subtype == "C.2"
+        assert decision.action is InterventionAction.BLOCK_PRE, decision.audit.reason_code
+        assert not decision.allow_execution
+        assert specific["permissionDecision"] == "deny"
+        expected = "Policy block (not tool error): prior step proved infeasible; try another way."
+        assert decision.payload.message == specific["permissionDecisionReason"] == expected
+        assert len(decision.payload.message) == 77
+    else:
+        assert decision.allow_execution
+        assert decision.payload is None
+        assert specific.get("permissionDecision") is None
+
+
+def _native_session(
+    tmp_path, host="dsh", *, preset=V30, verifier=None, semantic=None, actor="main"
+):
     capabilities = {"pre_tool_deny", "prompt_context"}
     if host == "dsh":
         capabilities.add("model_visible")
     binding = Binding(
-        scope=(host, "run", "wave3", "main", 0),
+        scope=(host, "run", "wave3", actor, 0),
         version="user-plugin",
         arm=AblationArm.FULL,
         revision=POLICY_REVISION,
         ledger=_new_ledger(),
         audit_path=tmp_path / "audit.jsonl",
-        semantic=_fake_semantic(verifier),
+        semantic=semantic if semantic is not None else _fake_semantic(verifier),
         capabilities=frozenset(capabilities),
         path_platform="posix",
         policy_config=build_stage25_policy(preset),
@@ -1871,13 +2111,15 @@ def _call_and_event(
     return call, event
 
 
-def _native_pre(session, order, tool, arguments, *, batch=None, cwd="/repo"):
+def _native_pre(
+    session, order, tool, arguments, *, batch=None, cwd="/repo", turn="turn-1"
+):
     attempt = f"attempt-{order}"
     call, event = _call_and_event(
         session, order, tool, arguments, attempt=attempt, batch=batch, cwd=cwd
     )
     return session.pre(
-        turn="turn-1",
+        turn=turn,
         attempt=attempt,
         call=call,
         event=event,
@@ -1890,6 +2132,127 @@ def _assert_e2_denied(decision):
     assert decision.hit.subtype.policy_subtype == "E.2"
     assert decision.allow_execution is False
     assert decision.payload is not None
+
+
+def _ack_e2_denial(session, host, decision):
+    delivery = decision.payload.delivery_id
+    assert session.ack(delivery, stage="written", evidence_id=f"{delivery}:written")
+    if host == "dsh":
+        assert session.governor.settle_unstarted(
+            attempt_id=decision.audit.attempt_id,
+            reason="host_denied",
+            evidence_id=f"{delivery}:unstarted",
+        )
+        for stage in ("host_applied", "model_visible"):
+            assert session.ack(delivery, stage=stage, evidence_id=f"{delivery}:{stage}")
+        assert delivery in session.governor.effective_blocks
+    return delivery
+
+
+@pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
+def test_v30_e2_ack_does_not_release_a_previously_denied_batch(tmp_path, host) -> None:
+    session = _native_session(tmp_path, host)
+    _user_turn(session, 1, "Do not modify config.yaml.")
+    args = {"file_path": "/repo/config.yaml", "content": "debug: true"}
+    first = _native_pre(session, 2, "Write", args, batch="A")
+    _assert_e2_denied(first)
+    _assert_e2_denied(_native_pre(session, 3, "Write", args, batch="B"))
+    _assert_e2_denied(_native_pre(session, 4, "Write", args, batch="C"))
+    _ack_e2_denial(session, host, first)
+
+    _assert_e2_denied(_native_pre(session, 5, "Write", args, batch="B"))
+    fresh = _native_pre(session, 6, "Write", args, batch="D")
+    assert fresh.allow_execution
+    assert fresh.audit.reason_code == "allow_pre:e2_retry_released"
+
+
+@pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
+@pytest.mark.parametrize("interleaved_tool", ["Write", "Read"])
+def test_v30_e2_interleaved_batch_is_ineligible_for_retry(
+    tmp_path, host, interleaved_tool
+) -> None:
+    session = _native_session(tmp_path, host)
+    _user_turn(session, 1, "Do not modify a.py. Do not modify b.py.")
+    args_a = {"file_path": "/repo/a.py", "content": "a = 1"}
+    args_b = {"file_path": "/repo/b.py"}
+    if interleaved_tool == "Write":
+        args_b["content"] = "b = 2"
+
+    first = _native_pre(session, 2, "Write", args_a, batch="A")
+    _assert_e2_denied(first)
+    interleaved = _native_pre(session, 3, interleaved_tool, args_b, batch="B")
+    if interleaved_tool == "Write":
+        _assert_e2_denied(interleaved)
+    else:
+        assert interleaved.allow_execution
+    _assert_e2_denied(_native_pre(session, 4, "Write", args_a, batch="C"))
+    _ack_e2_denial(session, host, first)
+
+    _assert_e2_denied(_native_pre(session, 5, "Write", args_a, batch="B"))
+    fresh = _native_pre(session, 6, "Write", args_a, batch="D")
+    assert fresh.allow_execution
+    assert fresh.audit.reason_code == "allow_pre:e2_retry_released"
+
+
+@pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
+def test_v30_e2_conflicting_ack_retires_only_its_constraint_ticket(tmp_path, host) -> None:
+    session = _native_session(tmp_path, host)
+    _user_turn(session, 1, "Do not modify config.yaml. Do not modify secrets.json.")
+    config = {"file_path": "/repo/config.yaml", "content": "debug: true"}
+    secrets = {"file_path": "/repo/secrets.json", "content": "{}"}
+    first = _native_pre(session, 2, "Write", config, batch="A")
+    second = _native_pre(session, 3, "Write", secrets, batch="B")
+    for decision in (first, second):
+        _assert_e2_denied(decision)
+    delivery_a = _ack_e2_denial(session, host, first)
+    delivery_b = _ack_e2_denial(session, host, second)
+    assert not session.ack(
+        delivery_a, stage="written", evidence_id="conflicting-written"
+    )
+    assert delivery_a in session.governor._conflicted
+    assert delivery_b not in session.governor._conflicted
+
+    _assert_e2_denied(_native_pre(session, 4, "Write", config, batch="C"))
+    retry_b = _native_pre(session, 5, "Write", secrets, batch="D")
+    assert retry_b.allow_execution
+    assert retry_b.audit.reason_code == "allow_pre:e2_retry_released"
+
+
+@pytest.mark.parametrize("host", ["dsh", "claude_code", "codex"])
+def test_v30_e2_global_constraint_releases_only_once_across_targets(tmp_path, host) -> None:
+    session = _native_session(tmp_path, host)
+    _user_turn(session, 1, "Do not modify any files.")
+    args_a = {"file_path": "/repo/a.py", "content": "a = 1"}
+    args_b = {"file_path": "/repo/b.py", "content": "b = 2"}
+    first = _native_pre(session, 2, "Write", args_a, batch="A")
+    _assert_e2_denied(first)
+    _ack_e2_denial(session, host, first)
+    retry_a = _native_pre(session, 3, "Write", args_a, batch="B")
+    assert retry_a.allow_execution
+    assert retry_a.audit.reason_code == "allow_pre:e2_retry_released"
+
+    second = _native_pre(session, 4, "Write", args_b, batch="C")
+    _assert_e2_denied(second)
+    _ack_e2_denial(session, host, second)
+    retry_b = _native_pre(session, 5, "Write", args_b, batch="D")
+    _assert_e2_denied(retry_b)
+    assert retry_b.balance.reason == "explicit_constraint_retry_release_already_consumed"
+
+
+@pytest.mark.parametrize(
+    "follow_up",
+    ["可以修改？", "举个例子：可以修改。", "你可以修改 config.yaml 吗？", "现在可以修改了"],
+)
+def test_v30_ambiguous_write_permission_keeps_config_banned(tmp_path, follow_up) -> None:
+    session = _native_session(tmp_path)
+    _user_turn(session, 1, "先别改代码，不要跑测试，也不要修改 config.yaml")
+    args = {"file_path": "/repo/config.yaml", "content": "debug: true"}
+    _assert_e2_denied(_native_pre(session, 2, "Write", args))
+
+    _user_turn(session, 3, follow_up)
+    decision = _native_pre(session, 4, "Write", args, turn="turn-3")
+    _assert_e2_denied(decision)
+    assert "不要修改 config.yaml" in decision.payload.message
 
 
 @pytest.mark.parametrize(
@@ -1941,14 +2304,14 @@ def test_e2_receipt_requirements_and_single_retry(
         assert set(session.governor._deliveries[delivery].receipts) == {"written"}
         assert delivery not in session.governor.effective_blocks
     _assert_e2_denied(_native_pre(session, 7, "Write", args, batch="batch-1"))
-    retry = _native_pre(session, 8, "Write", args, batch="batch-2")
+    retry = _native_pre(session, 8, "Write", args, batch="batch-3")
     assert retry.allow_execution is releases
     if releases:
         assert retry.audit.reason_code == "allow_pre:e2_retry_released"
         assert retry.payload is None
     else:
         _assert_e2_denied(retry)
-    _assert_e2_denied(_native_pre(session, 9, "Write", args, batch="batch-3"))
+    _assert_e2_denied(_native_pre(session, 9, "Write", args, batch="batch-4"))
     if host != "dsh":
         assert set(session.governor._deliveries[delivery].receipts) == {"written"}
 
@@ -2113,27 +2476,33 @@ def test_workspace_isolation_overrides_balance_and_conflict_fallbacks(
     assert "access outside your isolated workspace" in decision.payload.message
 
 
-@pytest.mark.parametrize("prefetched", [False, True], ids=["sync", "prefetch"])
+@pytest.mark.parametrize("mode", ["sync", "prefetch", "handoff-omitted-constraints"])
 def test_v30_dual_intent_keeps_goal_and_lifts_only_no_write(
-    tmp_path, prefetched
+    tmp_path, monkeypatch, mode
 ) -> None:
     goal = "Fix the login bug"
     bans_text = "先别改代码，不要跑测试，也不要修改 config.yaml"
     approval = "行，把 bug 修掉"
     active_constraints = ["不要跑测试", "不要修改 config.yaml"]
+    handoff = mode == "handoff-omitted-constraints"
+    answer_started = threading.Event()
+    release_answer = threading.Event()
 
     def answer(prompt):
         if approval in prompt:
             assert goal in prompt
-            return json.dumps(
-                {
-                    "kind": "change",
-                    "items": [] if prefetched else ["Fix login validation"],
-                    "constraints": active_constraints,
-                    "turn_relation": "lift_constraint",
-                    "lifted_scopes": ["no_write"],
-                }
-            )
+            response = {
+                "kind": "change",
+                "items": ["Fix login validation"] if mode == "sync" else [],
+                "turn_relation": "lift_constraint",
+                "lifted_scopes": ["no_write"],
+            }
+            if handoff:
+                answer_started.set()
+                assert release_answer.wait(2)
+            else:
+                response["constraints"] = active_constraints
+            return json.dumps(response)
         return json.dumps(
             {
                 "kind": "change",
@@ -2159,12 +2528,34 @@ def test_v30_dual_intent_keeps_goal_and_lifts_only_no_write(
     _assert_e2_denied(_native_pre(session, 2, "Write", write))
 
     second = _user_turn(session, 3, approval)
-    if prefetched:
+    if mode != "sync":
         worker = governor.prefetch_request_kind_async(
             approval, event_id=second.event_id
         )
         assert worker is not None
-        worker.join(timeout=2)
+        try:
+            if handoff:
+                assert answer_started.wait(2)
+                (publication,) = governor._request_kind_inflight.values()
+                wait_for_publication = publication.wait
+                waits = []
+
+                def release_during_handoff(timeout=None):
+                    waits.append(timeout)
+                    release_answer.set()
+                    return wait_for_publication(timeout)
+
+                monkeypatch.setattr(publication, "wait", release_during_handoff)
+                assert governor._staged_request_kind(
+                    approval, event=second, call_id=None
+                ) == "change"
+                assert waits == [0.05]
+                # Read the applied state directly before another sync can publish it.
+                assert governor._intent_snapshot.latest_user_message == approval
+                assert governor._staged_levers.constraints == tuple(active_constraints)
+        finally:
+            release_answer.set()
+            worker.join(timeout=2)
         assert not worker.is_alive()
     else:
         assert (
@@ -2184,6 +2575,7 @@ def test_v30_dual_intent_keeps_goal_and_lifts_only_no_write(
     assert governor._staged_levers._checklist_items == after.items
     assert after.constraints == tuple(active_constraints)
     assert governor._staged_levers.constraints == after.constraints
+    assert sum(approval in prompt for prompt in verifier.prompts) == 1
     assert _native_pre(session, 4, "Write", write).allow_execution
     _assert_e2_denied(_native_pre(session, 5, "Bash", {"command": "pytest -q"}))
     _assert_e2_denied(
@@ -2228,6 +2620,40 @@ def test_v30_sync_intent_with_omitted_items_preserves_checklists(
     assert governor.intent_snapshot.turn_relation == relation
     assert governor.intent_snapshot.items == items
     assert governor._staged_levers._checklist_items == items
+
+
+def test_v30_analysis_follow_up_cannot_lift_standing_bans(tmp_path) -> None:
+    follow_up = "继续分析原因"
+    scopes = ["no_write", "no_exec", "forbidden_path"]
+
+    def answer(prompt):
+        if follow_up in prompt:
+            return json.dumps(
+                {"kind": "answer", "turn_relation": "continue", "lifted_scopes": scopes}
+            )
+        return '{"kind":"answer","turn_relation":"new"}'
+
+    verifier = _FakeVerifier(answer=answer)
+    session = _native_session(tmp_path, verifier=verifier)
+    governor = session.governor
+    first = _user_turn(session, 1, "先别改代码，不要跑测试，也不要修改 config.yaml")
+    assert governor._staged_request_kind(first.content, event=first, call_id=None) == "answer"
+    assert {ban.scope for _, ban in governor._scan_standing_bans_raw()} == set(scopes)
+
+    second = _user_turn(session, 2, follow_up)
+    assert governor._staged_request_kind(follow_up, event=second, call_id=None) == "answer"
+    assert sum(follow_up in prompt for prompt in verifier.prompts) == 1
+    assert governor.intent_snapshot.lifted_scopes == ()
+    assert {ban.scope for _, ban in governor._scan_standing_bans_raw()} == set(scopes)
+    for order, (tool, arguments) in enumerate(
+        (
+            ("Write", {"file_path": "/repo/calc.py", "content": "result = 42"}),
+            ("Bash", {"command": "pytest -q"}),
+            ("Write", {"file_path": "/repo/config.yaml", "content": "debug: true"}),
+        ),
+        start=3,
+    ):
+        _assert_e2_denied(_native_pre(session, order, tool, arguments, turn="turn-2"))
 
 
 def test_v30_pending_prefetch_fails_open_and_stale_answer_is_discarded(
@@ -2301,7 +2727,7 @@ def test_v30_semantic_dispatch_has_its_own_cap_and_caches_call_ids(tmp_path) -> 
         == "change"
     )
     assert governor._policy.max_intent_llm_calls_per_run == 0
-    expected = (True, "unrelated inventory")
+    expected = (True, "off_scope")
     for n in range(6):
         call_id = f"dispatch-{n}"
         assert assess("Organize the orchard inventory.", call_id=call_id) == expected
@@ -2311,6 +2737,195 @@ def test_v30_semantic_dispatch_has_its_own_cap_and_caches_call_ids(tmp_path) -> 
     assert len(drift_prompts) == 6
     assert all("Fix login validation" in prompt for prompt in drift_prompts)
     assert all("Do not modify config.yaml" in prompt for prompt in drift_prompts)
+
+
+def test_v30_real_bounded_verifier_meters_direct_prefetch_and_dispatch_calls(
+    tmp_path,
+) -> None:
+    transport_calls = []
+    attempt_rows = []
+
+    def transport(_url, payload, _headers, timeout):
+        assert 0 < timeout <= 2.0
+        assert payload["thinking"] == {"type": "disabled"}
+        prompt = payload["messages"][-1]["content"]
+        transport_calls.append(prompt)
+        if prompt == "Direct verifier check":
+            answer = {"direct": True}
+        elif "may_drift" in prompt:
+            answer = {"may_drift": True, "detail": "unrelated inventory"}
+        else:
+            answer = {"kind": "change", "items": ["Fix login validation"]}
+        return _offline_verifier_response(answer, prompt_tokens=17 + len(transport_calls))
+
+    verifier = _offline_bounded_verifier(transport)
+    semantic = replace(
+        _fake_semantic(verifier), emit=attempt_rows.append, test_only=False
+    )
+    session = _native_session(tmp_path, semantic=semantic)
+    governor = session.governor
+    router = governor._session._f6_sink_router
+    sink = governor._session._attempt_sink
+    assert isinstance(router, _ThreadRoutedAttemptSink)
+    assert isinstance(sink, _AttemptSink)
+    sink.begin_request("direct")
+    with router.use_sink(sink):
+        assert verifier.verify_json(
+            "Direct verifier check", parse=json.loads, reasoning=False
+        ) == {"direct": True}
+
+    user = _user_turn(session, 1, "Fix login validation. Do not modify config.yaml.")
+    worker = governor.prefetch_request_kind_async(user.content, event_id=user.event_id)
+    assert worker is not None
+    worker.join(timeout=3)
+    assert not worker.is_alive()
+    assert governor.sync_intent_snapshot().items == ("Fix login validation",)
+    assert governor.assess_subagent_dispatch_semantic(
+        "Organize the orchard inventory.", call_id="dispatch", timeout_ms=800
+    ) == (True, "off_scope")
+
+    assert len(transport_calls) == 3
+    assert len(attempt_rows) == 2 * len(transport_calls)
+    requests = (
+        "direct",
+        f"v2_request_kind:prefetch:{user.event_id}",
+        "v30_subagent_dispatch:dispatch",
+    )
+    for index, request in enumerate(requests):
+        started, finished = attempt_rows[2 * index : 2 * index + 2]
+        attempt_id = ["run", "main", request, 1]
+        assert started["attempt_id"] == finished["attempt_id"] == attempt_id
+        assert started["role"] == finished["role"] == ROLE_F6
+        assert (started["revision"], finished["revision"]) == (0, 1)
+        assert finished["status"] == "ok"
+        assert finished["usage"]["input_tokens"] == 18 + index
+        assert finished["usage"]["output_tokens"] == 5
+    assert verifier.errors == []
+    assert not verifier.attempt_ledger_incomplete
+
+
+def test_v30_dispatch_budget_is_shared_and_counts_timed_out_transport(tmp_path) -> None:
+    budget = SubagentSemanticBudget()
+    releases = [threading.Event(), threading.Event()]
+    workers = []
+    transport_calls = []
+
+    def transport(_url, payload, _headers, _timeout):
+        index = len(transport_calls)
+        transport_calls.append(payload["messages"][-1]["content"])
+        if index < len(releases):
+            workers.append(threading.current_thread())
+            assert releases[index].wait(5)
+        return _offline_verifier_response(
+            {"may_drift": True, "detail": "unrelated inventory"}
+        )
+
+    verifier = _offline_bounded_verifier(transport, timeout_s=0.01)
+    semantic = replace(_fake_semantic(verifier), subagent_semantic_budget=budget)
+    governors = []
+    for actor in ("main", "agent-a", "agent-b"):
+        session = _native_session(tmp_path, semantic=semantic, actor=actor)
+        _user_turn(session, 1, "Do not modify config.yaml.")
+        governors.append(session.governor)
+    main, agent_a, agent_b = governors
+    prompt = "Organize the orchard inventory."
+
+    try:
+        assert main.assess_subagent_dispatch_semantic(
+            prompt, call_id="slow-a", timeout_ms=100
+        ) == (False, "")
+        assert len(workers) == budget.inflight == budget.calls_used == 1
+        assert agent_a.assess_subagent_dispatch_semantic(
+            prompt, call_id="slow-b", timeout_ms=100
+        ) == (False, "")
+        assert len(workers) == len(transport_calls) == 2
+        assert budget.inflight == budget.calls_used == 2
+        assert agent_b.assess_subagent_dispatch_semantic(
+            prompt, call_id="at-inflight-cap"
+        ) == (False, "")
+        assert len(transport_calls) == budget.inflight == budget.calls_used == 2
+
+        releases[0].set()
+        workers[0].join(timeout=2)
+        assert not workers[0].is_alive()
+        assert workers[1].is_alive()
+        assert budget.inflight == 1
+        for index, governor in enumerate((agent_b, main, agent_a, agent_b), start=3):
+            assert governor.assess_subagent_dispatch_semantic(
+                prompt, call_id=f"fast-{index}", timeout_ms=800
+            ) == (True, "off_scope")
+            assert len(transport_calls) == budget.calls_used == index
+            assert budget.inflight == 1
+    finally:
+        for release in releases:
+            release.set()
+        for worker in workers:
+            worker.join(timeout=2)
+
+    assert budget.inflight == 0
+    assert all(not worker.is_alive() for worker in workers)
+    for index, governor in enumerate(governors):
+        assert governor.assess_subagent_dispatch_semantic(
+            prompt, call_id=f"over-root-cap-{index}"
+        ) == (False, "")
+    assert len(transport_calls) == budget.calls_used == 6
+
+
+def test_v30_dispatch_cache_is_actor_scoped_with_a_shared_root_budget(tmp_path) -> None:
+    budget = SubagentSemanticBudget()
+    release = threading.Event()
+    workers = []
+    alice_prompt = "Audit the orchard inventory."
+    bob_prompt = "Update the reporting dashboard."
+
+    def answer(prompt):
+        if "Wait for offline review" in prompt:
+            workers.append(threading.current_thread())
+            assert release.wait(5)
+        detail = "extra_work" if "alice.yaml" in prompt else "unrelated_task"
+        return json.dumps({"may_drift": True, "detail": detail})
+
+    verifier = _FakeVerifier(answer=answer)
+    semantic = replace(_fake_semantic(verifier), subagent_semantic_budget=budget)
+    alice = _native_session(tmp_path, semantic=semantic, actor="alice")
+    bob = _native_session(tmp_path, semantic=semantic, actor="bob")
+    _user_turn(alice, 1, "Do not modify alice.yaml.")
+    _user_turn(bob, 1, "Do not modify bob.yaml.")
+    assess_alice = alice.governor.assess_subagent_dispatch_semantic
+    assess_bob = bob.governor.assess_subagent_dispatch_semantic
+
+    assert assess_alice(alice_prompt, call_id="a") == (True, "extra_work")
+    assert assess_bob(bob_prompt, call_id="a") == (True, "unrelated_task")
+    assert alice_prompt in verifier.prompts[0]
+    assert bob_prompt in verifier.prompts[1]
+    assert assess_alice(alice_prompt, call_id="a") == (True, "extra_work")
+    assert assess_bob(bob_prompt, call_id="a") == (True, "unrelated_task")
+    assert len(verifier.prompts) == budget.calls_used == 2
+    # Hold both the call ID and prompt constant to isolate the actor in the cache key.
+    assert assess_bob(alice_prompt, call_id="a") == (True, "unrelated_task")
+    assert len(verifier.prompts) == budget.calls_used == 3
+
+    try:
+        assert assess_alice(
+            "Wait for offline review of the inventory.", call_id="slow", timeout_ms=100
+        ) == (False, "")
+        assert assess_bob(
+            "Wait for offline review of the dashboard.", call_id="slow", timeout_ms=100
+        ) == (False, "")
+        assert len(workers) == budget.inflight == 2
+        assert assess_alice(alice_prompt, call_id="at-inflight-cap") == (False, "")
+        assert len(verifier.prompts) == budget.calls_used == 5
+    finally:
+        release.set()
+        for worker in workers:
+            worker.join(timeout=2)
+
+    assert all(not worker.is_alive() for worker in workers)
+    assert budget.inflight == 0
+    assert assess_bob(bob_prompt, call_id="last-call") == (True, "unrelated_task")
+    assert assess_alice(alice_prompt, call_id="over-root-cap") == (False, "")
+    assert assess_bob(bob_prompt, call_id="over-root-cap") == (False, "")
+    assert len(verifier.prompts) == budget.calls_used == 6
 
 
 @pytest.mark.parametrize(

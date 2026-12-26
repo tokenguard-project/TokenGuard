@@ -72,7 +72,6 @@ def _cfg(tmp_path: Path, **overrides: Any) -> PluginConfig:
         "api_key_env": "TOKENGUARD_TEST_MISSING_KEY",
         "semantic_mode_preference": "local_only",
         "mode": "active",
-        "preset": "W1-MATURE-V29",
     }
     base.update(overrides)
     return PluginConfig(**base)
@@ -1100,18 +1099,34 @@ def test_p0_p1_post_compact_recovery_and_turn_delta_steering(
     ctx4 = _codex_context(u4) or ""
     assert "Prior unmodified files remain in context" in ctx4
 
-    # Honest accounting: ALL steering events record est_saved_total_tokens == 0.
+    # Honest accounting: zero-savings steering injections do NOT pollute
+    # savings.jsonl, while telemetry.jsonl records all 3 levers with
+    # est_saved_tokens == 0.
     records = _read_savings_records(Path(cfg.state_dir))
-    by_reason = {r["reason_code"]: r for r in records}
-    assert "turn1_concise_steering" in by_reason
-    assert "turn_delta_steering" in by_reason
-    assert "post_compact_reanchor" in by_reason
-    for reason in (
+    assert records == []
+    telemetry_path = Path(cfg.state_dir) / "telemetry.jsonl"
+    assert telemetry_path.is_file()
+    telemetry_rows = [
+        json.loads(line)
+        for line in telemetry_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    steering_rows_by_lever: dict[str, dict[str, Any]] = {}
+    for row in telemetry_rows:
+        for lever in row.get("lever_ids") or ():
+            if lever in {
+                "turn1_concise_steering",
+                "turn_delta_steering",
+                "post_compact_reanchor",
+            }:
+                steering_rows_by_lever[lever] = row
+    for lever in (
         "turn1_concise_steering",
         "turn_delta_steering",
         "post_compact_reanchor",
     ):
-        assert by_reason[reason]["est_saved_total_tokens"] == 0
+        assert lever in steering_rows_by_lever
+        assert steering_rows_by_lever[lever]["est_saved_tokens"] == 0
 
 
 # ---------------------------------------------------------------------------
@@ -1488,7 +1503,7 @@ def test_p0_multiturn_e2_no_write_ban_lifts_on_explicit_edit_pivot(
     )
 
     # (A) Turn 1 read-only ("Do NOT edit any files yet.") -> Turn 2 explicit
-    # edit pivot ("Now implement the fix in invoicing.py...") -> apply_patch ALLOWED!
+    # deterministic release ("You may edit files now...") -> apply_patch ALLOWED!
     mgr_en = SessionManager(_cfg(tmp_path / "en_lift"), persist_config=False)
     sid_en = "mt-e2-en-lift"
     mgr_en.handle_wire_request(
@@ -1518,7 +1533,7 @@ def test_p0_multiturn_e2_no_write_ban_lifts_on_explicit_edit_pivot(
     )
     assert _codex_permission(t1_patch) == "deny"
 
-    # Turn 2: explicit edit/implementation pivot lifts earlier global no_write!
+    # Turn 2: explicit deterministic write release lifts earlier global no_write!
     mgr_en.handle_wire_request(
         "codex",
         _codex_hook(
@@ -1528,8 +1543,8 @@ def test_p0_multiturn_e2_no_write_ban_lifts_on_explicit_edit_pivot(
             event_id="u2",
             turn_id="turn-2",
             prompt=(
-                "Good diagnosis. Now implement the fix in invoicing.py "
-                "and add a targeted test in tests/test_invoicing.py."
+                "Good diagnosis. You may edit files now. Implement the fix "
+                "in invoicing.py and add a targeted test in tests/test_invoicing.py."
             ),
         ),
     )
@@ -1548,8 +1563,9 @@ def test_p0_multiturn_e2_no_write_ban_lifts_on_explicit_edit_pivot(
     )
     assert _codex_permission(t2_patch) is None
 
-    # (B) Turn 1 read-only -> Turn 2 purely read-only follow-up ("Also explain
-    # reporting.py") -> apply_patch MUST REMAIN BLOCKED!
+    # (B) Turn 1 read-only -> Turn 2 read-only follow-up, Turn 3 bare verb in
+    # a question ("How does update() work?"), and Turn 4 quoted edit verbs ->
+    # apply_patch MUST REMAIN BLOCKED (confirming Fix #4).
     mgr_keep = SessionManager(_cfg(tmp_path / "en_keep"), persist_config=False)
     sid_keep = "mt-e2-en-keep"
     mgr_keep.handle_wire_request(
@@ -1563,33 +1579,44 @@ def test_p0_multiturn_e2_no_write_ban_lifts_on_explicit_edit_pivot(
             prompt="Do NOT edit any files.",
         ),
     )
-    mgr_keep.handle_wire_request(
-        "codex",
-        _codex_hook(
-            "UserPromptSubmit",
-            sid_keep,
-            cwd=cwd,
-            event_id="k2",
-            turn_id="turn-2",
-            prompt="Also explain reporting.py.",
+    for idx, prompt in enumerate(
+        (
+            "Also explain reporting.py.",
+            "How does update() work?",
+            'The docstring says "edit the config" and "fix the state".',
         ),
-    )
-    t2_blocked = mgr_keep.handle_wire_request(
-        "codex",
-        _codex_hook(
-            "PreToolUse",
-            sid_keep,
-            cwd=cwd,
-            event_id="kp2",
-            turn_id="turn-2",
-            tool_name="apply_patch",
-            tool_input={"input": patch_text},
-            tool_use_id="call-kp2",
-        ),
-    )
-    assert _codex_permission(t2_blocked) == "deny"
+        start=2,
+    ):
+        mgr_keep.handle_wire_request(
+            "codex",
+            _codex_hook(
+                "UserPromptSubmit",
+                sid_keep,
+                cwd=cwd,
+                event_id=f"k{idx}",
+                turn_id=f"turn-{idx}",
+                prompt=prompt,
+            ),
+        )
+        blocked = mgr_keep.handle_wire_request(
+            "codex",
+            _codex_hook(
+                "PreToolUse",
+                sid_keep,
+                cwd=cwd,
+                event_id=f"kp{idx}",
+                turn_id=f"turn-{idx}",
+                tool_name="apply_patch",
+                tool_input={"input": patch_text},
+                tool_use_id=f"call-kp{idx}",
+            ),
+        )
+        assert _codex_permission(blocked) == "deny", (
+            f"Prompt must NOT lift no_write: {prompt!r}"
+        )
 
-    # (C) Chinese Turn 1 ("先看看别改") -> Turn 2 ("现在修复它") -> apply_patch ALLOWED!
+    # (C) Chinese Turn 1 ("先看看别改") -> Turn 2 explicit deterministic release
+    # ("现在可以修改代码了") -> apply_patch ALLOWED!
     mgr_zh = SessionManager(_cfg(tmp_path / "zh_lift"), persist_config=False)
     sid_zh = "mt-e2-zh-lift"
     mgr_zh.handle_wire_request(
@@ -1626,7 +1653,7 @@ def test_p0_multiturn_e2_no_write_ban_lifts_on_explicit_edit_pivot(
             cwd=cwd,
             event_id="z2",
             turn_id="turn-2",
-            prompt="现在修复它",
+            prompt="现在可以修改代码了",
         ),
     )
     z2_allowed = mgr_zh.handle_wire_request(

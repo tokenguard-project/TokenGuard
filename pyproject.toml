@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "tokenguard"
-version = "0.3.0"
+version = "0.3.1"
 description = "TokenGuard (W1-MATURE-V30) online token-efficiency governor and silent multi-host plugin for Claude Code, Codex, and DSH"
 readme = "README.md"
 requires-python = ">=3.11"

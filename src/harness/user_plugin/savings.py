@@ -1,11 +1,11 @@
-"""Real-time honest token-savings log writer and summary formatter.
+"""Real-time user-readable savings log writer and dual-currency (USD/CNY) formatter.
 
 Every intervention recorded here appends to two files inside ``state_dir`` with
 restrictive POSIX permissions (``0600``):
 
 - ``savings.jsonl``: structured, redacted, machine-readable accounting records
-  including both estimated gross savings and auxiliary LLM overhead so net
-  savings are always honest (positive, zero, or negative).
+  including conservative token estimates, USD/CNY cost estimates, model pricing
+  provenance, and internal net accounting fields.
 - ``savings.log``: crisp single-line human-readable audit log suitable for
   ``tail -f ~/.tokenguard/savings.log``.
 """
@@ -30,7 +30,13 @@ from src.harness.user_plugin.telemetry import (
     read_fail_open_summary,
     scrub_text,
 )
-from src.harness.user_plugin.usage import estimate_cost_usd
+from src.harness.user_plugin.usage import (
+    DEFAULT_USD_TO_CNY,
+    CostEstimate,
+    estimate_cost_dual,
+    estimate_cost_usd,
+    get_usd_to_cny_rate,
+)
 
 SAVINGS_JSONL_FILENAME: str = "savings.jsonl"
 SAVINGS_LOG_FILENAME: str = "savings.log"
@@ -153,25 +159,19 @@ def _finite_float(value: Any) -> float:
     return 0.0
 
 
+def _optional_float(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)) and math.isfinite(value):
+        return round(float(value), 8)
+    return None
+
+
 def _is_block_decision(decision: Any) -> bool:
     if not isinstance(decision, str):
         return False
     upper = decision.strip().upper()
     return "BLOCK" in upper or upper == "DENY"
-
-
-def _estimate_saved_usd(
-    main_model: str | None, input_tokens: int, output_tokens: int
-) -> tuple[float, bool]:
-    if main_model:
-        cost, _version = estimate_cost_usd(
-            main_model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-        )
-        if cost is not None:
-            return round(max(0.0, float(cost)), 8), True
-    return 0.0, False
 
 
 def _estimate_aux_usd(
@@ -193,20 +193,85 @@ def _estimate_aux_usd(
     return 0.0
 
 
+def _action_label(decision: Any) -> str:
+    return "prevented" if _is_block_decision(decision) else "nudge"
+
+
+def _classify_scenario(
+    lever_ids: Sequence[str],
+    subtype: str | None,
+    reason_code: str | None,
+) -> str:
+    codes = {item.strip().upper() for item in lever_ids if item and item.strip()}
+    text = " ".join(
+        part.lower()
+        for part in (subtype or "", reason_code or "", *lever_ids)
+        if part
+    )
+    if "B.1" in codes or "noop" in text or "no_op" in text or "no-op" in text:
+        return "no-op-edit"
+    if (
+        codes & {"D.1", "F.3"}
+        or "subagent" in text
+        or "dispatch" in text
+        or "teammate" in text
+    ):
+        return "subagent-overhead"
+    if (
+        codes & {"E.1", "E.2", "E.3"}
+        or "constraint" in text
+        or "drift" in text
+        or "finish" in text
+        or "explore" in text
+        or "stall" in text
+        or "check_streak" in text
+    ):
+        return "instruction-drift"
+    if (
+        codes & {"A.1", "C.1", "C.2"}
+        or "retry" in text
+        or "infeasible" in text
+        or "repeat" in text
+        or "duplicate" in text
+    ):
+        return "redundant-retry"
+    return "execution-guard"
+
+
 def _format_usd(amount: float) -> str:
     if amount < 0:
         return f"-${abs(amount):.4f}"
     return f"${amount:.4f}"
 
 
+def _format_cny(amount: float) -> str:
+    if amount < 0:
+        return f"-¥{abs(amount):.4f}"
+    return f"¥{amount:.4f}"
+
+
+def _format_dual_cost(
+    usd: float | None,
+    cny: float | None,
+    *,
+    cost_known: bool = True,
+    price_source: str | None = None,
+    fx_rate: float = DEFAULT_USD_TO_CNY,
+) -> str:
+    if not cost_known or usd is None:
+        return "N/A"
+    resolved_cny = cny if cny is not None else round(usd * fx_rate, 8)
+    suffix = " [family rate]" if price_source == "family_fallback" else ""
+    return f"~{_format_usd(usd)} / {_format_cny(resolved_cny)}{suffix}"
+
+
 def _format_log_line(record: Mapping[str, Any]) -> str:
     ts = _clean_single_line(record.get("ts"), default="unknown", max_len=64)
     host = _clean_single_line(record.get("host"), default="unknown", max_len=32)
-    session_id = _clean_single_line(
-        record.get("session_id"), default="unknown", max_len=64
-    )
-    decision = _clean_single_line(
-        record.get("decision"), default="UNKNOWN", max_len=64
+    action = _clean_single_line(
+        record.get("action_label") or _action_label(record.get("decision")),
+        default="nudge",
+        max_len=24,
     )
     raw_levers = record.get("lever_ids")
     levers: list[str] = []
@@ -217,21 +282,82 @@ def _format_log_line(record: Mapping[str, Any]) -> str:
             cleaned = _clean_single_line(item, default="", max_len=32)
             if cleaned:
                 levers.append(cleaned)
-    lever_str = ",".join(levers) if levers else "-"
-    tool_name = _clean_single_line(
-        record.get("tool_name"), default="unknown", max_len=64
+    scenario = _clean_single_line(
+        record.get("scenario")
+        or _classify_scenario(
+            levers,
+            _clean_optional_str(record.get("subtype"), max_len=48),
+            _clean_optional_str(record.get("reason_code"), max_len=64),
+        ),
+        default="execution-guard",
+        max_len=32,
     )
-    subtype = _clean_optional_str(record.get("subtype"), max_len=48)
-    subtype_part = f" ({subtype})" if subtype else ""
-    est_saved = _non_neg_int(record.get("est_saved_total_tokens"))
+    tool_name = _clean_single_line(
+        record.get("tool_name"), default="unknown", max_len=48
+    )
+    est_in = _non_neg_int(record.get("est_saved_input_tokens"))
+    est_out = _non_neg_int(record.get("est_saved_output_tokens"))
+    est_total = (
+        _non_neg_int(record.get("est_saved_total_tokens"))
+        if "est_saved_total_tokens" in record
+        else est_in + est_out
+    )
+    session_id = _clean_optional_str(
+        record.get("session_id"), max_len=_MAX_FIELD_LEN
+    )
+    session_suffix = f" | session={session_id}" if session_id else ""
+    reason_code = _clean_optional_str(record.get("reason_code"), max_len=64)
     aux_total = _non_neg_int(record.get("aux_total_tokens"))
-    net_tok = _finite_int(record.get("net_saved_tokens"))
-    net_usd = _finite_float(record.get("net_saved_usd"))
+    if reason_code == "aux_usage_flush" or (
+        est_total == 0
+        and aux_total > 0
+        and _clean_single_line(record.get("decision"), default="").lower()
+        in {"neutral", "allow", "unknown", ""}
+    ):
+        aux_usd = _non_neg_float(record.get("aux_cost_usd"))
+        fx_rate = _optional_float(record.get("usd_to_cny_rate")) or get_usd_to_cny_rate()
+        aux_cny = round(aux_usd * fx_rate, 8)
+        aux_model = (
+            _clean_optional_str(record.get("aux_model"), max_len=64)
+            or "unknown"
+        )
+        return (
+            f"[{ts}] [{host}] aux_usage (tool={tool_name})"
+            f" | aux={aux_total} tok ({_format_usd(aux_usd)} / {_format_cny(aux_cny)})"
+            f" | aux_model={aux_model}{session_suffix}"
+        )
+
+    model = _clean_optional_str(
+        record.get("main_model") or record.get("model"), max_len=64
+    )
+    cost_known = bool(
+        record.get(
+            "cost_known",
+            record.get("est_saved_usd_known", "est_saved_usd" in record),
+        )
+    )
+    est_usd = _optional_float(record.get("est_saved_usd"))
+    est_cny = _optional_float(record.get("est_saved_cny"))
+    price_source = _clean_optional_str(record.get("price_source"), max_len=32)
+    fx_rate = _optional_float(record.get("usd_to_cny_rate")) or get_usd_to_cny_rate()
+
+    if cost_known and est_usd is not None:
+        cost_str = _format_dual_cost(
+            est_usd,
+            est_cny,
+            cost_known=True,
+            price_source=price_source,
+            fx_rate=fx_rate,
+        )
+    else:
+        cost_str = (
+            "N/A (unknown model)" if model else "N/A (model not detected)"
+        )
+    model_str = model or "unknown"
     return (
-        f"[{ts}] [{host}] session={session_id} {decision} {lever_str}"
-        f"{subtype_part} tool={tool_name} | est_saved={est_saved} tok"
-        f" | aux={aux_total} tok | net_saved={net_tok:+d} tok"
-        f" ({_format_usd(net_usd)})"
+        f"[{ts}] [{host}] {action} {scenario} (tool={tool_name})"
+        f" | saved ~{est_total:,} tok (in={est_in:,} out={est_out:,})"
+        f" | cost {cost_str} | model={model_str}{session_suffix}"
     )
 
 
@@ -253,8 +379,9 @@ def record_savings_event(
     main_model: str | None = None,
     aux_model: str | None = None,
     reason_code: str | None = None,
+    usd_to_cny_rate: float | None = None,
 ) -> dict[str, Any]:
-    """Append one honest savings record to ``savings.jsonl`` and ``savings.log``."""
+    """Append one redacted savings record to ``savings.jsonl`` and ``savings.log``."""
     state = Path(state_dir)
     clean_host = _clean_single_line(host, default="unknown", max_len=32).lower()
     clean_session = _clean_single_line(
@@ -284,6 +411,8 @@ def record_savings_event(
         else clean_legacy_model
     )
     clean_reason = _clean_optional_str(reason_code, max_len=_MAX_FIELD_LEN)
+    scenario = _classify_scenario(clean_levers, clean_subtype, clean_reason)
+    action_label = _action_label(clean_decision)
 
     est_in = _non_neg_int(est_saved_input_tokens)
     est_out = _non_neg_int(est_saved_output_tokens)
@@ -292,12 +421,22 @@ def record_savings_event(
     aux_out = _non_neg_int(aux_output_tokens)
     aux_total = aux_in + aux_out
 
-    est_usd, est_usd_known = _estimate_saved_usd(
-        effective_main_model, est_in, est_out
+    cost_est: CostEstimate = estimate_cost_dual(
+        effective_main_model,
+        input_tokens=est_in,
+        output_tokens=est_out,
+        state_dir=state,
+        usd_to_cny_rate=usd_to_cny_rate,
     )
+    cost_known = cost_est.usd is not None
+    est_usd = cost_est.usd if cost_est.usd is not None else 0.0
+    est_cny = cost_est.cny
+    fx_rate = cost_est.usd_to_cny_rate
+
     aux_usd = _estimate_aux_usd(clean_aux_model, aux_in, aux_out, aux_cost_usd)
     net_tokens = est_total - aux_total
     net_usd = round(est_usd - aux_usd, 8)
+    net_cny = round(net_usd * fx_rate, 8) if cost_known else None
 
     record: dict[str, Any] = {
         "ts": _utc_now_iso(),
@@ -306,19 +445,27 @@ def record_savings_event(
         "session_id": clean_session,
         "tool_name": clean_tool,
         "decision": clean_decision,
+        "action_label": action_label,
+        "scenario": scenario,
         "lever_ids": clean_levers,
         "subtype": clean_subtype,
         "est_saved_input_tokens": est_in,
         "est_saved_output_tokens": est_out,
         "est_saved_total_tokens": est_total,
         "est_saved_usd": est_usd,
-        "est_saved_usd_known": est_usd_known,
+        "est_saved_usd_known": cost_known,
+        "est_saved_cny": est_cny,
+        "cost_known": cost_known,
+        "price_source": cost_est.price_source,
+        "matched_model": cost_est.matched_model,
+        "usd_to_cny_rate": fx_rate,
         "aux_input_tokens": aux_in,
         "aux_output_tokens": aux_out,
         "aux_total_tokens": aux_total,
         "aux_cost_usd": aux_usd,
         "net_saved_tokens": net_tokens,
         "net_saved_usd": net_usd,
+        "net_saved_cny": net_cny,
         "main_model": effective_main_model,
         "aux_model": clean_aux_model,
         "model": effective_main_model,
@@ -364,6 +511,10 @@ def record_session_summary(
     aux_tokens: int | None = None,
     net_saved_tokens: int | None = None,
     net_saved_usd: float | None = None,
+    est_saved_usd: float | None = None,
+    est_saved_cny: float | None = None,
+    net_saved_cny: float | None = None,
+    usd_to_cny_rate: float | None = None,
 ) -> str:
     """Append a single-line ``[SESSION-SUMMARY]`` entry to ``savings.log``."""
     state = Path(state_dir)
@@ -382,6 +533,7 @@ def record_session_summary(
             aux_tokens,
             net_saved_tokens,
             net_saved_usd,
+            net_saved_cny,
         )
     ):
         summary = summarize_savings(
@@ -393,6 +545,7 @@ def record_session_summary(
     else:
         summary = {}
 
+    del est_saved_usd, est_saved_cny
     n_int = _non_neg_int(
         summary.get("interventions") if interventions is None else interventions
     )
@@ -413,13 +566,29 @@ def record_session_summary(
     n_usd = _finite_float(
         summary.get("net_saved_usd") if net_saved_usd is None else net_saved_usd
     )
+    fx_rate = (
+        _optional_float(usd_to_cny_rate)
+        or _optional_float(summary.get("usd_to_cny_rate"))
+        or get_usd_to_cny_rate()
+    )
+    if net_saved_cny is not None:
+        n_cny = _finite_float(net_saved_cny)
+    elif net_saved_usd is None and "net_saved_cny" in summary:
+        raw_sum_cny = _finite_float(summary.get("net_saved_cny"))
+        n_cny = (
+            raw_sum_cny
+            if (raw_sum_cny != 0.0 or n_usd == 0.0)
+            else round(n_usd * fx_rate, 8)
+        )
+    else:
+        n_cny = round(n_usd * fx_rate, 8)
 
     line = (
         f"[{_utc_now_iso()}] [SESSION-SUMMARY] [{clean_host}]"
         f" session={clean_session} reason={clean_reason}"
         f" | interventions={n_int} (blocks={n_blk})"
         f" | est_saved={n_est} tok | aux={n_aux} tok"
-        f" | net_saved={n_net:+d} tok ({_format_usd(n_usd)})"
+        f" | net_saved={n_net:+d} tok ({_format_usd(n_usd)} / {_format_cny(n_cny)})"
     )
     log_file = savings_log_path(state)
     lock = _lock_for(state)
@@ -445,12 +614,16 @@ def write_status_snapshot(
     interventions: int | None = None,
     blocks: int | None = None,
     est_saved_tokens: int | None = None,
+    est_saved_usd: float | None = None,
+    est_saved_cny: float | None = None,
     aux_tokens: int | None = None,
     net_saved_tokens: int | None = None,
     net_saved_usd: float | None = None,
+    net_saved_cny: float | None = None,
     fail_open_total: int | None = None,
+    usd_to_cny_rate: float | None = None,
 ) -> dict[str, Any]:
-    """Atomically write compact ``status.json`` (<300B, ``0600``) for passive pills."""
+    """Atomically write compact ``status.json`` (<350B, ``0600``) for passive pills."""
     state = Path(state_dir)
     snap_path = status_snapshot_path(state)
 
@@ -487,9 +660,12 @@ def write_status_snapshot(
             interventions,
             blocks,
             est_saved_tokens,
+            est_saved_usd,
+            est_saved_cny,
             aux_tokens,
             net_saved_tokens,
             net_saved_usd,
+            net_saved_cny,
         )
     ):
         summary = summarize_savings(state, tail=0)
@@ -502,6 +678,48 @@ def write_status_snapshot(
         )
     else:
         fail_open_val = _non_neg_int(fail_open_total)
+
+    fx_rate = (
+        _optional_float(usd_to_cny_rate)
+        or _optional_float(summary.get("usd_to_cny_rate"))
+        or get_usd_to_cny_rate()
+    )
+    has_summary_events = _non_neg_int(summary.get("interventions")) > 0
+    eff_est_usd = round(
+        _non_neg_float(
+            summary.get("est_saved_usd")
+            if est_saved_usd is None
+            else est_saved_usd
+        ),
+        6,
+    )
+    if est_saved_cny is not None:
+        eff_est_cny = round(_non_neg_float(est_saved_cny), 6)
+    elif est_saved_usd is None and has_summary_events:
+        eff_est_cny = round(_non_neg_float(summary.get("est_saved_cny")), 6)
+    else:
+        eff_est_cny = round(eff_est_usd * fx_rate, 6)
+
+    eff_net_usd = round(
+        _finite_float(
+            summary.get("net_saved_usd")
+            if net_saved_usd is None
+            else net_saved_usd
+        ),
+        6,
+    )
+    if net_saved_cny is not None:
+        eff_net_cny = round(_finite_float(net_saved_cny), 6)
+    elif net_saved_usd is None and has_summary_events:
+        raw_sum_net_cny = _finite_float(summary.get("net_saved_cny"))
+        eff_net_cny = round(
+            raw_sum_net_cny
+            if (raw_sum_net_cny != 0.0 or eff_net_usd == 0.0)
+            else eff_net_usd * fx_rate,
+            6,
+        )
+    else:
+        eff_net_cny = round(eff_net_usd * fx_rate, 6)
 
     payload: dict[str, Any] = {
         "running": eff_running,
@@ -523,6 +741,8 @@ def write_status_snapshot(
             if est_saved_tokens is None
             else est_saved_tokens
         ),
+        "est_saved_usd": eff_est_usd,
+        "est_saved_cny": eff_est_cny,
         "aux_tokens": _non_neg_int(
             summary.get("aux_tokens") if aux_tokens is None else aux_tokens
         ),
@@ -531,14 +751,8 @@ def write_status_snapshot(
             if net_saved_tokens is None
             else net_saved_tokens
         ),
-        "net_saved_usd": round(
-            _finite_float(
-                summary.get("net_saved_usd")
-                if net_saved_usd is None
-                else net_saved_usd
-            ),
-            6,
-        ),
+        "net_saved_usd": eff_net_usd,
+        "net_saved_cny": eff_net_cny,
         "fail_open_total": fail_open_val,
         "updated_at": _utc_now_iso(),
     }
@@ -550,10 +764,15 @@ def _empty_bucket() -> dict[str, Any]:
     return {
         "interventions": 0,
         "blocks": 0,
+        "nudges": 0,
         "est_saved_tokens": 0,
+        "est_saved_usd": 0.0,
+        "est_saved_cny": 0.0,
+        "unknown_cost_events": 0,
         "aux_tokens": 0,
         "net_saved_tokens": 0,
         "net_saved_usd": 0.0,
+        "net_saved_cny": 0.0,
     }
 
 
@@ -562,17 +781,29 @@ def _accumulate_bucket(
     *,
     is_block: bool,
     est_tokens: int,
+    est_usd: float,
+    est_cny: float,
+    cost_known: bool,
     aux_tokens: int,
     net_tokens: int,
     net_usd: float,
+    net_cny: float,
 ) -> None:
     bucket["interventions"] += 1
     if is_block:
         bucket["blocks"] += 1
+    else:
+        bucket["nudges"] += 1
     bucket["est_saved_tokens"] += est_tokens
+    if cost_known:
+        bucket["est_saved_usd"] = round(bucket["est_saved_usd"] + est_usd, 8)
+        bucket["est_saved_cny"] = round(bucket["est_saved_cny"] + est_cny, 8)
+    else:
+        bucket["unknown_cost_events"] += 1
     bucket["aux_tokens"] += aux_tokens
     bucket["net_saved_tokens"] += net_tokens
     bucket["net_saved_usd"] = round(bucket["net_saved_usd"] + net_usd, 8)
+    bucket["net_saved_cny"] = round(bucket["net_saved_cny"] + net_cny, 8)
 
 
 def summarize_savings(
@@ -586,8 +817,11 @@ def summarize_savings(
     state = Path(state_dir)
     jsonl_file = savings_jsonl_path(state)
     log_file = savings_log_path(state)
+    default_fx = get_usd_to_cny_rate()
 
-    host_filter = host.strip().lower() if isinstance(host, str) and host.strip() else None
+    host_filter = (
+        host.strip().lower() if isinstance(host, str) and host.strip() else None
+    )
     session_filter = (
         session_id.strip()
         if isinstance(session_id, str) and session_id.strip()
@@ -624,18 +858,42 @@ def summarize_savings(
     totals = _empty_bucket()
     est_saved_input_total = 0
     est_saved_output_total = 0
-    est_saved_usd_total = 0.0
     aux_input_total = 0
     aux_output_total = 0
     aux_cost_usd_total = 0.0
+    effective_fx = default_fx
 
+    by_scenario: dict[str, dict[str, Any]] = {}
     by_host: dict[str, dict[str, Any]] = {}
+    by_host_model: dict[str, dict[str, Any]] = {}
     by_session: dict[str, dict[str, Any]] = {}
 
     for ev in matched:
         ev_host = str(ev.get("host") or "unknown").strip().lower() or "unknown"
         ev_session = str(ev.get("session_id") or "unknown").strip() or "unknown"
+        ev_model = _clean_optional_str(ev.get("model"), max_len=64) or "unknown"
         is_block = _is_block_decision(ev.get("decision"))
+
+        raw_levers = ev.get("lever_ids")
+        levers = (
+            [str(x) for x in raw_levers if x]
+            if isinstance(raw_levers, Sequence)
+            and not isinstance(raw_levers, (str, bytes))
+            else []
+        )
+        ev_scenario = _clean_single_line(
+            ev.get("scenario")
+            or _classify_scenario(
+                levers,
+                _clean_optional_str(ev.get("subtype"), max_len=48),
+                _clean_optional_str(ev.get("reason_code"), max_len=64),
+            ),
+            default="execution-guard",
+            max_len=32,
+        )
+
+        ev_fx = _optional_float(ev.get("usd_to_cny_rate")) or default_fx
+        effective_fx = ev_fx
 
         est_in = _non_neg_int(ev.get("est_saved_input_tokens"))
         est_out = _non_neg_int(ev.get("est_saved_output_tokens"))
@@ -656,68 +914,96 @@ def summarize_savings(
             if "net_saved_tokens" in ev
             else est_total - aux_total
         )
-        est_usd = _non_neg_float(ev.get("est_saved_usd"))
+
+        cost_known = bool(ev.get("cost_known", "est_saved_usd" in ev))
+        est_usd = _non_neg_float(ev.get("est_saved_usd")) if cost_known else 0.0
+        raw_est_cny = _optional_float(ev.get("est_saved_cny"))
+        est_cny = (
+            raw_est_cny
+            if (cost_known and raw_est_cny is not None)
+            else (round(est_usd * ev_fx, 8) if cost_known else 0.0)
+        )
         aux_usd = _non_neg_float(ev.get("aux_cost_usd"))
         net_usd = (
             _finite_float(ev.get("net_saved_usd"))
             if "net_saved_usd" in ev
             else round(est_usd - aux_usd, 8)
         )
+        raw_net_cny = _optional_float(ev.get("net_saved_cny"))
+        net_cny = (
+            raw_net_cny
+            if raw_net_cny is not None
+            else (round(net_usd * ev_fx, 8) if cost_known else 0.0)
+        )
 
         est_saved_input_total += est_in
         est_saved_output_total += est_out
-        est_saved_usd_total = round(est_saved_usd_total + est_usd, 8)
         aux_input_total += aux_in
         aux_output_total += aux_out
         aux_cost_usd_total = round(aux_cost_usd_total + aux_usd, 8)
 
-        _accumulate_bucket(
-            totals,
-            is_block=is_block,
-            est_tokens=est_total,
-            aux_tokens=aux_total,
-            net_tokens=net_tok,
-            net_usd=net_usd,
-        )
+        acc_kwargs = {
+            "is_block": is_block,
+            "est_tokens": est_total,
+            "est_usd": est_usd,
+            "est_cny": est_cny,
+            "cost_known": cost_known,
+            "aux_tokens": aux_total,
+            "net_tokens": net_tok,
+            "net_usd": net_usd,
+            "net_cny": net_cny,
+        }
+        _accumulate_bucket(totals, **acc_kwargs)
+
+        scen_bucket = by_scenario.setdefault(ev_scenario, _empty_bucket())
+        _accumulate_bucket(scen_bucket, **acc_kwargs)
 
         host_bucket = by_host.setdefault(ev_host, _empty_bucket())
-        _accumulate_bucket(
-            host_bucket,
-            is_block=is_block,
-            est_tokens=est_total,
-            aux_tokens=aux_total,
-            net_tokens=net_tok,
-            net_usd=net_usd,
+        _accumulate_bucket(host_bucket, **acc_kwargs)
+
+        hm_key = f"{ev_host} ({ev_model})"
+        hm_bucket = by_host_model.setdefault(
+            hm_key, {"host": ev_host, "model": ev_model, **_empty_bucket()}
         )
+        _accumulate_bucket(hm_bucket, **acc_kwargs)
 
         sess_bucket = by_session.setdefault(
-            ev_session, {"host": ev_host, **_empty_bucket()}
+            ev_session,
+            {"host": ev_host, "model": ev_model, **_empty_bucket()},
         )
-        _accumulate_bucket(
-            sess_bucket,
-            is_block=is_block,
-            est_tokens=est_total,
-            aux_tokens=aux_total,
-            net_tokens=net_tok,
-            net_usd=net_usd,
-        )
+        _accumulate_bucket(sess_bucket, **acc_kwargs)
 
     recent_events = matched[-tail_n:] if tail_n > 0 else []
 
     return {
         "interventions": totals["interventions"],
         "blocks": totals["blocks"],
+        "nudges": totals["nudges"],
         "est_saved_input_tokens": est_saved_input_total,
         "est_saved_output_tokens": est_saved_output_total,
         "est_saved_tokens": totals["est_saved_tokens"],
-        "est_saved_usd": est_saved_usd_total,
+        "est_saved_usd": totals["est_saved_usd"],
+        "est_saved_cny": totals["est_saved_cny"],
+        "unknown_cost_events": totals["unknown_cost_events"],
+        "usd_to_cny_rate": effective_fx,
         "aux_input_tokens": aux_input_total,
         "aux_output_tokens": aux_output_total,
         "aux_tokens": totals["aux_tokens"],
         "aux_cost_usd": aux_cost_usd_total,
         "net_saved_tokens": totals["net_saved_tokens"],
         "net_saved_usd": totals["net_saved_usd"],
+        "net_saved_cny": totals["net_saved_cny"],
+        "by_scenario": dict(
+            sorted(
+                by_scenario.items(),
+                key=lambda kv: (
+                    -int(kv[1].get("est_saved_tokens", 0)),
+                    kv[0],
+                ),
+            )
+        ),
         "by_host": dict(sorted(by_host.items())),
+        "by_host_model": dict(sorted(by_host_model.items())),
         "by_session": by_session,
         "recent_events": recent_events,
         "log_path": str(log_file),
@@ -725,43 +1011,86 @@ def summarize_savings(
     }
 
 
+def _bucket_cost_text(
+    stats: Mapping[str, Any], fx_rate: float
+) -> str:
+    interventions = _non_neg_int(stats.get("interventions"))
+    unknown = _non_neg_int(stats.get("unknown_cost_events"))
+    if interventions > 0 and unknown >= interventions:
+        return "cost N/A"
+    usd = _non_neg_float(stats.get("est_saved_usd"))
+    cny = _optional_float(stats.get("est_saved_cny"))
+    base = _format_dual_cost(usd, cny, cost_known=True, fx_rate=fx_rate)
+    if unknown > 0:
+        return f"{base} (+{unknown} unpriced)"
+    return base
+
+
 def format_savings_report(summary: Mapping[str, Any]) -> str:
-    """Format a ``summarize_savings()`` dictionary for clean terminal display."""
+    """Format a ``summarize_savings()`` dictionary for crisp terminal display."""
     interventions = _non_neg_int(summary.get("interventions"))
     blocks = _non_neg_int(summary.get("blocks"))
+    nudges = (
+        _non_neg_int(summary.get("nudges"))
+        if "nudges" in summary
+        else max(0, interventions - blocks)
+    )
+    est_in = _non_neg_int(summary.get("est_saved_input_tokens"))
+    est_out = _non_neg_int(summary.get("est_saved_output_tokens"))
     est_tokens = _non_neg_int(summary.get("est_saved_tokens"))
-    aux_tokens = _non_neg_int(summary.get("aux_tokens"))
-    net_tokens = _finite_int(summary.get("net_saved_tokens"))
-    net_usd = _finite_float(summary.get("net_saved_usd"))
+    fx_rate = _optional_float(summary.get("usd_to_cny_rate")) or get_usd_to_cny_rate()
     log_path = summary.get("log_path")
+
+    cost_line = _bucket_cost_text(summary, fx_rate)
 
     lines = [
         "TokenGuard Savings Summary",
         "==========================",
-        (
-            f"Interventions : {interventions} (blocks: {blocks})"
-        ),
-        (
-            f"Tokens        : est_saved={est_tokens:,} | aux={aux_tokens:,}"
-            f" | net_saved={net_tokens:+,} ({_format_usd(net_usd)})"
-        ),
+        f"Interventions : {interventions} (prevented: {blocks}, nudges: {nudges})",
+        f"Est. Saved    : ~{est_tokens:,} tok (in={est_in:,}, out={est_out:,})",
+        f"Est. Cost     : {cost_line} (conservative lower bound; 1 USD = {fx_rate:.2f} CNY)",
     ]
 
-    by_host = summary.get("by_host")
-    if isinstance(by_host, Mapping) and by_host:
+    by_scenario = summary.get("by_scenario")
+    if isinstance(by_scenario, Mapping) and by_scenario:
         lines.append("")
-        lines.append("By Host:")
-        for host_name, stats in sorted(by_host.items()):
+        lines.append("By Scenario:")
+        for scen_name, stats in by_scenario.items():
             if not isinstance(stats, Mapping):
                 continue
             lines.append(
-                f"  - {host_name}: interventions={_non_neg_int(stats.get('interventions'))}"
-                f" blocks={_non_neg_int(stats.get('blocks'))}"
-                f" est_saved={_non_neg_int(stats.get('est_saved_tokens')):,}"
-                f" aux={_non_neg_int(stats.get('aux_tokens')):,}"
-                f" net={_finite_int(stats.get('net_saved_tokens')):+,}"
-                f" ({_format_usd(_finite_float(stats.get('net_saved_usd')))})"
+                f"  - {scen_name:<18}: {_non_neg_int(stats.get('interventions'))} interventions"
+                f" | ~{_non_neg_int(stats.get('est_saved_tokens')):,} tok"
+                f" | {_bucket_cost_text(stats, fx_rate)}"
             )
+
+    by_host_model = summary.get("by_host_model")
+    if isinstance(by_host_model, Mapping) and by_host_model:
+        lines.append("")
+        lines.append("By Host & Model:")
+        for hm_name, stats in sorted(by_host_model.items()):
+            if not isinstance(stats, Mapping):
+                continue
+            lines.append(
+                f"  - {hm_name}: {_non_neg_int(stats.get('interventions'))} interventions"
+                f" (prevented: {_non_neg_int(stats.get('blocks'))})"
+                f" | ~{_non_neg_int(stats.get('est_saved_tokens')):,} tok"
+                f" | {_bucket_cost_text(stats, fx_rate)}"
+            )
+    else:
+        by_host = summary.get("by_host")
+        if isinstance(by_host, Mapping) and by_host:
+            lines.append("")
+            lines.append("By Host:")
+            for host_name, stats in sorted(by_host.items()):
+                if not isinstance(stats, Mapping):
+                    continue
+                lines.append(
+                    f"  - {host_name}: {_non_neg_int(stats.get('interventions'))} interventions"
+                    f" (prevented: {_non_neg_int(stats.get('blocks'))})"
+                    f" | ~{_non_neg_int(stats.get('est_saved_tokens')):,} tok"
+                    f" | {_bucket_cost_text(stats, fx_rate)}"
+                )
 
     by_session = summary.get("by_session")
     if isinstance(by_session, Mapping) and by_session:
@@ -772,10 +1101,9 @@ def format_savings_report(summary: Mapping[str, Any]) -> str:
                 continue
             s_host = str(stats.get("host") or "unknown")
             lines.append(
-                f"  - {sid} [{s_host}]: interventions={_non_neg_int(stats.get('interventions'))}"
-                f" blocks={_non_neg_int(stats.get('blocks'))}"
-                f" net={_finite_int(stats.get('net_saved_tokens')):+,} tok"
-                f" ({_format_usd(_finite_float(stats.get('net_saved_usd')))})"
+                f"  - {sid} [{s_host}]: {_non_neg_int(stats.get('interventions'))} interventions"
+                f" | ~{_non_neg_int(stats.get('est_saved_tokens')):,} tok"
+                f" | {_bucket_cost_text(stats, fx_rate)}"
             )
 
     recent = summary.get("recent_events")
@@ -788,8 +1116,12 @@ def format_savings_report(summary: Mapping[str, Any]) -> str:
     else:
         lines.append("Recent Events: (none recorded yet)")
 
+    lines.append("")
+    lines.append(
+        "Note: Conservative lower-bound estimate from avoided immediate steps;"
+        " downstream loop/rollback savings are not overstated."
+    )
     if log_path:
-        lines.append("")
         lines.append(f"Log file: {log_path}")
 
     return "\n".join(lines)

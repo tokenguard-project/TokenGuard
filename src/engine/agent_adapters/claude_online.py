@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -85,8 +86,13 @@ _DELIVERY_ACTIONS = frozenset(
 _RECEIPT_STAGES = frozenset({"written", "host_applied", "model_visible"})
 _WRITE_INPUT_KEYS = ("file_path", "path", "notebook_path", "target_file", "file")
 _NON_HUMAN_ORIGINS = frozenset(
-    {"agent", "assistant", "model", "synthetic", "tool", "system"}
+    {
+        "agent", "assistant", "model", "synthetic", "tool", "system",
+        "delegated", "delegated_prompt", "subagent", "sub-agent", "parent", "task",
+    }
 )
+_DISPATCH_MAX = 128
+_DISPATCH_TTL_S = 600.0
 
 SUBAGENT_START_REMINDER = (
     "Stay strictly within your delegated scope, reuse existing evidence, "
@@ -232,6 +238,7 @@ class ClaudeHookEvent:
     teammate_name: str | None = None
     task_id: str | None = None
     transcript_path: str | None = None
+    is_delegated: bool = False
 
 
 def _mapping(value: object) -> dict[str, Any]:
@@ -252,6 +259,22 @@ def _duration(value: object) -> int | float | None:
 
 def _sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _is_delegated(data: Mapping[str, Any]) -> bool:
+    return any(data.get(key) for key in ("is_delegated", "isDelegated", "delegated"))
+
+
+def _prompt_origin(data: Mapping[str, Any]) -> str | None:
+    origins = [
+        value
+        for key in ("origin", "source", "message_origin", "messageOrigin", "role")
+        if (value := _non_blank(data.get(key)))
+    ]
+    return next(
+        (value for value in origins if value.casefold() in _NON_HUMAN_ORIGINS),
+        origins[0] if origins else None,
+    )
 
 
 def parse_claude_hook_payload(data: Mapping[str, Any]) -> ClaudeHookEvent:
@@ -307,7 +330,8 @@ def parse_claude_hook_payload(data: Mapping[str, Any]) -> ClaudeHookEvent:
         duration_ms=_duration(data.get("duration_ms")),
         is_interrupt=is_interrupt,
         prompt=_non_blank(data.get("prompt")),
-        prompt_origin=_non_blank(data.get("origin") or data.get("source")),
+        prompt_origin=_prompt_origin(data),
+        is_delegated=_is_delegated(data),
         last_assistant_message=_non_blank(data.get("last_assistant_message")),
         stop_hook_active=bool(data.get("stop_hook_active")),
         error=error,
@@ -877,9 +901,12 @@ def _policy_for_arm(name: str | None) -> OnlinePolicyConfig:
 
 
 def _is_human_prompt(ev: ClaudeHookEvent) -> bool:
-    if ev.prompt_origin is not None:
-        return ev.prompt_origin.casefold() not in _NON_HUMAN_ORIGINS
-    return True
+    return (
+        not ev.is_delegated
+        and ev.delegated_prompt is None
+        and not (ev.message_id or "").startswith("rq4-guidance:")
+        and (ev.prompt_origin or "").casefold() not in _NON_HUMAN_ORIGINS
+    )
 
 
 def _verified_success(ev: ClaudeHookEvent) -> bool:
@@ -1387,6 +1414,15 @@ class ClaudeOnlineHookBridge:
             raise ValueError("invalid_facts")
         ev = parse_claude_hook_payload(payload)
         self._check_bound_event(binding, ev)
+        if (
+            payload is not data
+            and ev.hook_event_name == "UserPromptSubmit"
+            and (
+                (_prompt_origin(data) or "").casefold() in _NON_HUMAN_ORIGINS
+                or _is_delegated(data)
+            )
+        ):
+            return Receipt(seq=0, body={"output": {}}, delivery_ids=(), valid=True)
         runtime = self._runtime_for_binding(bound)
         body = self._handle_event(runtime, ev, facts=facts)
         return Receipt(
@@ -1443,7 +1479,9 @@ class ClaudeOnlineHookBridge:
         runtime.last_turn_end = False
         runtime.last_session_end = None
         runtime.last_reset = False
+        self._prune_dispatches(runtime)
         output = self._dispatch(runtime, ev, runtime.seq)
+        self._prune_dispatches(runtime)
         runtime.seq += 1
         body: dict[str, Any] = {
             "output": output,
@@ -1462,14 +1500,13 @@ class ClaudeOnlineHookBridge:
     def _advance_turn(self, runtime: _SessionRuntime, ev: ClaudeHookEvent) -> None:
         name = ev.hook_event_name
         if name == "UserPromptSubmit":
-            if _is_human_prompt(ev):
-                if ev.prompt_id is not None:
-                    runtime.turn = ev.prompt_id
-                else:
-                    runtime.turn_counter += 1
-                    runtime.turn = f"{ev.session_id}#{runtime.turn_counter}"
-            elif ev.prompt_id is not None and ev.prompt_id != runtime.turn:
+            if not _is_human_prompt(ev):
+                return
+            if ev.prompt_id is not None:
                 runtime.turn = ev.prompt_id
+            else:
+                runtime.turn_counter += 1
+                runtime.turn = f"{ev.session_id}#{runtime.turn_counter}"
         elif ev.prompt_id is not None and ev.prompt_id != runtime.turn:
             runtime.turn = ev.prompt_id
 
@@ -1501,6 +1538,11 @@ class ClaudeOnlineHookBridge:
             return self._dispatch_stop(runtime, ev, seq)
         if name in _RESET_EVENTS:
             return self._dispatch_reset(runtime, ev, seq)
+        if name in {"clear", "Clear", "SessionClear", "SessionReset"} or (
+            name == "SessionStart" and (ev.prompt_origin or "").casefold() == "clear"
+        ):
+            self._clear_dispatches(runtime)
+            return {}
         if name == "SessionEnd":
             return self._dispatch_session_end(runtime, ev, seq)
         # PreCompact deliberately does not clear the detection graph.
@@ -1608,10 +1650,7 @@ class ClaudeOnlineHookBridge:
         runtime.session.boundary(
             turn=self._turn(runtime, ev), kind="reset", event=event
         )
-        runtime.dispatched_scopes.clear()
-        runtime.evaluated_dispatch_call_ids.clear()
-        runtime.reminded_dispatch_call_ids.clear()
-        runtime.pending_dispatches.clear()
+        self._clear_dispatches(runtime)
         staged = getattr(runtime.governor, "_staged_levers", None)
         if staged is not None:
             reset_dispatches = getattr(
@@ -1731,6 +1770,45 @@ class ClaudeOnlineHookBridge:
                 return value
         return None
 
+    def clear_dispatches(self, session: NativeSession) -> None:
+        runtime = self._runtime_by_governor.get(id(session.governor))
+        if runtime is not None and runtime.session is session:
+            self._clear_dispatches(runtime)
+
+    @staticmethod
+    def _clear_dispatches(runtime: _SessionRuntime) -> None:
+        runtime.dispatched_scopes.clear()
+        runtime.evaluated_dispatch_call_ids.clear()
+        runtime.reminded_dispatch_call_ids.clear()
+        runtime.pending_dispatches.clear()
+        runtime.dispatched_by_agent_id.clear()
+
+    @staticmethod
+    def _forget_dispatch(runtime: _SessionRuntime, call_id: str) -> None:
+        runtime.pending_dispatches.pop(call_id, None)
+        runtime.evaluated_dispatch_call_ids.discard(call_id)
+        runtime.reminded_dispatch_call_ids.discard(call_id)
+        for agent_id, record in list(runtime.dispatched_by_agent_id.items()):
+            if record["call_id"] == call_id:
+                del runtime.dispatched_by_agent_id[agent_id]
+
+    @classmethod
+    def _prune_dispatches(cls, runtime: _SessionRuntime) -> None:
+        cutoff = time.monotonic() - _DISPATCH_TTL_S
+        # Both advisory sets are subsets of the pending calls.
+        for call_id, record in list(runtime.pending_dispatches.items()):
+            if (
+                record["created_ts"] < cutoff
+                or len(runtime.pending_dispatches) > _DISPATCH_MAX
+            ):
+                cls._forget_dispatch(runtime, call_id)
+        for agent_id, record in list(runtime.dispatched_by_agent_id.items()):
+            if (
+                record["created_ts"] < cutoff
+                or len(runtime.dispatched_by_agent_id) > _DISPATCH_MAX
+            ):
+                del runtime.dispatched_by_agent_id[agent_id]
+
     def _dispatch_record(
         self, runtime: _SessionRuntime, ev: ClaudeHookEvent
     ) -> dict[str, Any]:
@@ -1738,6 +1816,7 @@ class ClaudeOnlineHookBridge:
         target_paths = _extract_target_paths(prompt_text, ev.tool_input)
         return {
             "call_id": ev.call_id,
+            "created_ts": time.monotonic(),
             "tool_name": ev.tool_name,
             "prompt": prompt_text,
             "delegated_prompt": prompt_text,
@@ -1815,6 +1894,10 @@ class ClaudeOnlineHookBridge:
                         if ev.call_id is not None
                         else None
                     )
+                    if record is not None and record["agent_id"] not in (
+                        None, agent_id
+                    ):
+                        return
                     if record is None:
                         record = self._dispatch_record(runtime, ev)
                         record["correlated"] = True
@@ -1975,20 +2058,22 @@ class ClaudeOnlineHookBridge:
             correlation_source = "event"
         else:
             dispatch_key = ev.parent_tool_use_id or ev.call_id
-            if (
-                dispatch_key is not None
-                and dispatch_key in runtime.pending_dispatches
-            ):
-                record = runtime.pending_dispatches[dispatch_key]
-                correlated = True
+            if dispatch_key is not None:
+                record = runtime.pending_dispatches.get(dispatch_key)
                 correlation_source = "parent_tool_use_id"
-            elif (
-                ev.agent_id is not None
-                and ev.agent_id in runtime.dispatched_by_agent_id
-            ):
-                record = runtime.dispatched_by_agent_id[ev.agent_id]
-                correlated = True
+            elif ev.agent_id is not None:
+                record = runtime.dispatched_by_agent_id.get(ev.agent_id)
                 correlation_source = "agent_id"
+            if record is not None and (
+                ev.agent_id is None
+                or record["agent_id"] not in (None, ev.agent_id)
+                or ev.parent_agent_id not in (None, runtime.binding.scope[3])
+                or ev.parent_session_id not in (None, runtime.binding.scope[2])
+            ):
+                record = None
+            correlated = record is not None
+            if not correlated:
+                correlation_source = "uncorrelated"
         if record is not None:
             record["correlated"] = True
             if ev.agent_id is not None:
@@ -2008,8 +2093,27 @@ class ClaudeOnlineHookBridge:
         ):
             staged = getattr(runtime.governor, "_staged_levers", None)
             binder = getattr(staged, "bind_delegated_prompt", None)
-            if callable(binder):
+            if (
+                callable(binder)
+                and getattr(staged, "delegated_prompt", None) != delegated_prompt
+            ):
                 binder(delegated_prompt)
+            # Record the actual delegation as agent context. The E.2 floor
+            # requires an observed event even when the child has no user turn.
+            runtime.governor.handle_lifecycle_event(
+                ReplayEvent(
+                    event_id=f"claude:{ev.session_id}:{seq}:delegation",
+                    trace_id=ev.session_id,
+                    order_key=(seq * 2,),
+                    kind="message",
+                    role="agent",
+                    origin="agent",
+                    content=delegated_prompt,
+                    visible_text=delegated_prompt,
+                    cwd=ev.cwd,
+                    source_ref={"kind": "delegation", "agent_id": ev.agent_id},
+                )
+            )
         child_key = ev.agent_id or ev.parent_tool_use_id or f"subagent-{seq}"
         child = runtime.child_scopes.setdefault(child_key, {})
         child.update(
@@ -2137,6 +2241,8 @@ class ClaudeOnlineHookBridge:
         runtime = self._runtime_by_governor[id(governor)]
         if ev.call_id is None:
             runtime.gaps.append("missing_call")
+        elif ev.hook_event_name == "PostToolUseFailure":
+            self._forget_dispatch(runtime, ev.call_id)
         event = to_post_result_event(ev, seq=seq)
         facts: dict[str, Any] = (
             dict(runtime.facts) if isinstance(runtime.facts, Mapping) else {}
@@ -2171,7 +2277,10 @@ class ClaudeOnlineHookBridge:
             runtime, decisions, hook_event_name=ev.hook_event_name
         )
         low_tool = ev.tool_name.casefold()
-        if low_tool in _TEAM_TOOL_NAMES:
+        if (
+            low_tool in _TEAM_TOOL_NAMES
+            and ev.hook_event_name != "PostToolUseFailure"
+        ):
             self._record_team_tool_event(runtime, ev, stage="post", seq=seq)
         output = base_output
         policy = getattr(governor, "_policy", None)

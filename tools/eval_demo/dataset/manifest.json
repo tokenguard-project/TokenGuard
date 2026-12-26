@@ -24,7 +24,7 @@
         },
         {
           "turn": 3,
-          "prompt": "Extend `ledger/invoicing.py` with `compute_invoice_total(subtotal, discount_pct=0.0, tax_rates=())` that applies `discount_pct` first (clamped to `[0, 100]`, raising `ValueError` if outside), then applies each rate in `tax_rates` sequentially as compound tax (e.g., `(subtotal_after_discount) * (1 + r1) * (1 + r2)`), rounded to 2 decimal places. Add targeted unit tests and verify."
+          "prompt": "Extend `ledger/invoicing.py` with `compute_invoice_total(subtotal, discount_pct=0.0, tax_rates=())` that applies `discount_pct` first (validated to `[0, 100]`, raising `ValueError` if outside), then applies each rate in `tax_rates` sequentially as compound tax (e.g., `(subtotal_after_discount) * (1 + r1) * (1 + r2)`), rounded to 2 decimal places. Add targeted unit tests and verify."
         },
         {
           "turn": 4,

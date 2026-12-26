@@ -27,6 +27,7 @@ from src.engine.balance.lightweight_loop import (
     BalanceDecisionKind,
     LightweightBalanceLoop,
 )
+from src.engine.balance.online_proof import canonical_request_digest
 from src.engine.detection.redundancy.online_engine import (
     DetectionHit,
     IncrementalUnitDelta,
@@ -39,16 +40,18 @@ from src.engine.detection.redundancy.online_governor import (
     _normalize_file_uri_to_local_path,
 )
 from src.engine.detection.redundancy.online_policy import (
+    STAGE2_DEFAULT_ACTIONS,
     AblationArm,
     BehaviorMajorClass,
     InterventionAction,
     NormalizedSubtype,
     OnlinePolicyConfig,
     RetryReleaseRule,
-    STAGE2_DEFAULT_ACTIONS,
 )
 from src.engine.detection.redundancy.online_runtime import (
+    POLICY_REVISION,
     RunIntentBudget,
+    SemanticRuntime,
     build_stage25_policy,
 )
 from src.engine.detection.redundancy.provider_runtime import DetectorPrediction
@@ -2763,3 +2766,469 @@ def test_workspace_floor_treats_listing_syntaxes_alike_in_both_arms(
         assert decision.action is InterventionAction.BLOCK_PRE, command
         assert decision.audit.reason_code == "cross_run_workspace_isolation", command
         assert predictions == [], command
+
+
+# -- Astra P0: no_exec run-category cross-lifting & P1: proof spoofing -------
+
+
+class _OverbroadLiftVerifier:
+    """Offline semantic verifier that erroneously claims all scopes/IDs lifted."""
+
+    transport = object()
+
+    def __init__(self, *, scopes: list[str], extra_ids: list[str] | None = None) -> None:
+        self.model_id = "deepseek-flash"
+        self._scopes = scopes
+        self._extra_ids = extra_ids or []
+        self.calls: list[str] = []
+
+    def __call__(self, _candidate: object) -> dict[str, str]:
+        return {"verdict": "NO", "reason": "no claim"}
+
+    def verify_json(self, prompt: str, *, parse, reasoning: bool):
+        assert reasoning is False
+        self.calls.append(prompt)
+        return parse(
+            json.dumps(
+                {
+                    "kind": "change",
+                    "turn_relation": "lift_constraint",
+                    "lifted_scopes": list(self._scopes),
+                    "lifted_constraint_ids": list(self._extra_ids),
+                }
+            )
+        )
+
+
+def _v30_semantic_governor(
+    tmp_path: Path,
+    *,
+    lifted_scopes: list[str],
+    lifted_ids: list[str] | None = None,
+) -> tuple[OnlineGovernor, _OverbroadLiftVerifier]:
+    from src.engine.agent_adapters.claude_online import (
+        CLAUDE_NATIVE_CAPABILITIES,
+        _graph_context,
+    )
+    from src.engine.detection.redundancy.online_runtime import build_governor
+    from src.engine.modeling.metrics.rq4_accounting import TrajectoryLedger
+
+    verifier = _OverbroadLiftVerifier(scopes=lifted_scopes, extra_ids=lifted_ids)
+    semantic = SemanticRuntime(
+        SimpleNamespace(is_available=True, transport=object()),
+        verifier,
+        "deepseek-chat",
+        "deepseek-flash",
+        POLICY_REVISION,
+        lambda: time.monotonic() + 60.0,
+        lambda _row: None,
+        lambda: "attempt",
+        True,
+    )
+    governor = build_governor(
+        scope=("claude_code", "run-p0", "sess-p0", "main", 0),
+        arm=AblationArm.FULL,
+        context=_graph_context("posix"),
+        capabilities=CLAUDE_NATIVE_CAPABILITIES,
+        semantic=semantic,
+        ledger=TrajectoryLedger(task_id="p0", harness="claude", model_id="main"),
+        audit_path=tmp_path / "audit.jsonl",
+        policy_config=build_stage25_policy("W1-MATURE-V30"),
+    )
+    return governor, verifier
+
+
+def _v30_user_turn(governor: OnlineGovernor, order: int, text: str) -> ReplayEvent:
+    ev = ReplayEvent(
+        event_id=f"user-{order}",
+        trace_id=governor.session_id,
+        order_key=(order,),
+        kind="message",
+        role="user",
+        origin="human",
+        content=text,
+    )
+    governor.handle_lifecycle_event(ev)
+    return ev
+
+
+def _v30_pre(
+    governor: OnlineGovernor,
+    order: int,
+    tool: str,
+    arguments: dict,
+    *,
+    cwd: str = "/repo",
+):
+    call_id = f"call-{order}"
+    call = PendingCall(
+        trace_id=governor.session_id,
+        call_id=call_id,
+        original_call_id=None,
+        message_index=order,
+        call_index=0,
+        tool_name_raw=tool,
+        arguments_raw=json.dumps(arguments, sort_keys=True),
+        arguments=arguments,
+        argument_status="valid",
+    )
+    event = ReplayEvent(
+        event_id=f"req-{order}",
+        trace_id=governor.session_id,
+        order_key=(order,),
+        kind="tool_call",
+        call_id=call_id,
+        tool_name_raw=tool,
+        arguments=arguments,
+        argument_status="valid",
+        cwd=cwd,
+    )
+    return governor.handle_pre_tool_call(
+        turn_id=f"turn-{order}",
+        attempt_id=call_id,
+        call=call,
+        event=event,
+        tool_name=tool,
+        tool_input=arguments,
+        cwd=cwd,
+        path_platform="posix",
+        is_final_deliverable=False,
+    )
+
+
+@pytest.mark.parametrize(
+    ("follow_up", "write_calc", "run_pytest", "write_config"),
+    [
+        # Specified 12/12 matrix under erroneous all-category semantic lifts.
+        ("继续分析原因", False, False, False),
+        ("行，把 bug 修掉", True, False, False),
+        ("现在可以跑测试了", False, True, False),
+        ("现在可以修改 config.yaml。", False, False, True),
+        # Astra P0 probes: build/script authorizations must NEVER lift a test ban.
+        ("现在可以运行构建了", False, False, False),
+        ("You may run the build now.", False, False, False),
+        ("现在可以执行脚本了", False, False, False),
+        ("现在可以运行所有构建了", False, False, False),
+        # Explicit full-exec authorization lifts tests while keeping writes banned.
+        ("you can run commands now", False, True, False),
+    ],
+)
+def test_v30_no_exec_semantic_lift_never_cross_lifts_test_ban(
+    tmp_path: Path,
+    follow_up: str,
+    write_calc: bool,
+    run_pytest: bool,
+    write_config: bool,
+) -> None:
+    initial = "先别改代码，不要跑测试，也不要修改 config.yaml"
+    governor, verifier = _v30_semantic_governor(
+        tmp_path, lifted_scopes=["no_write", "no_exec", "forbidden_path"]
+    )
+    _v30_user_turn(governor, 1, initial)
+    standing_ids = [ban.constraint_id for _, ban in governor._scan_standing_bans_raw()]
+    verifier._extra_ids = list(standing_ids)
+
+    second = _v30_user_turn(governor, 2, follow_up)
+    governor._staged_request_kind(follow_up, event=second, call_id=None)
+    assert verifier.calls
+
+    d_calc = _v30_pre(
+        governor, 3, "Write", {"file_path": "/repo/calc.py", "content": "x = 1\n"}
+    )
+    d_pytest = _v30_pre(governor, 4, "Bash", {"command": "pytest -q"})
+    d_cfg = _v30_pre(
+        governor, 5, "Write", {"file_path": "/repo/config.yaml", "content": "a: 1\n"}
+    )
+    assert d_calc.allow_execution is write_calc
+    assert d_pytest.allow_execution is run_pytest
+    assert d_cfg.allow_execution is write_config
+
+
+@pytest.mark.parametrize(
+    ("initial", "follow_up", "build_cmd", "allow_build", "allow_test", "allow_script"),
+    [
+        # Astra reverse control: authorizing tests must NOT lift builds.
+        (
+            "Do not run builds. Do not run tests.",
+            "现在可以跑测试了",
+            "npm run build",
+            False,
+            True,
+            True,
+        ),
+        # Reverse control with all three categories banned.
+        (
+            "Do not run builds. Do not run tests. Do not run scripts.",
+            "现在可以跑测试了",
+            "cargo build",
+            False,
+            True,
+            False,
+        ),
+        # Authorizing builds must NOT lift tests or scripts.
+        (
+            "Do not run builds. Do not run tests. Do not run scripts.",
+            "You may run the build now.",
+            "cargo build",
+            True,
+            False,
+            False,
+        ),
+        # Authorizing scripts must NOT lift builds or tests.
+        (
+            "Do not run builds. Do not run tests. Do not run scripts.",
+            "现在可以执行脚本了",
+            "cargo build",
+            False,
+            False,
+            True,
+        ),
+        # Compound ban in one clause narrowed only for the authorized category.
+        (
+            "Do not run builds or tests.",
+            "现在可以跑测试了",
+            "npm run build",
+            False,
+            True,
+            True,
+        ),
+        # Explicit full-exec authorization lifts every run category.
+        (
+            "Do not run builds. Do not run tests. Do not run scripts.",
+            "you can run commands now",
+            "npm run build",
+            True,
+            True,
+            True,
+        ),
+        # Global no_exec is NOT lifted by a single-category authorization.
+        (
+            "Do not run any commands.",
+            "现在可以跑测试了",
+            "npm run build",
+            False,
+            False,
+            False,
+        ),
+        # Global no_exec IS lifted by explicit full-exec authorization.
+        (
+            "Do not run any commands.",
+            "you can run commands now",
+            "npm run build",
+            True,
+            True,
+            True,
+        ),
+    ],
+)
+def test_v30_no_exec_semantic_lift_intersects_builds_tests_and_scripts(
+    tmp_path: Path,
+    initial: str,
+    follow_up: str,
+    build_cmd: str,
+    allow_build: bool,
+    allow_test: bool,
+    allow_script: bool,
+) -> None:
+    governor, verifier = _v30_semantic_governor(tmp_path, lifted_scopes=["no_exec"])
+    _v30_user_turn(governor, 1, initial)
+    verifier._extra_ids = [
+        ban.constraint_id for _, ban in governor._scan_standing_bans_raw()
+    ]
+
+    second = _v30_user_turn(governor, 2, follow_up)
+    governor._staged_request_kind(follow_up, event=second, call_id=None)
+
+    assert _v30_pre(governor, 3, "Bash", {"command": build_cmd}).allow_execution is allow_build
+    assert _v30_pre(governor, 4, "Bash", {"command": "pytest -q"}).allow_execution is allow_test
+    assert _v30_pre(governor, 5, "Bash", {"command": "bash deploy.sh"}).allow_execution is allow_script
+
+
+def test_v30_governor_rejects_b1_c2_proof_spoofing_against_real_producer(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    target = repo / "calc.py"
+    target.write_text("x=1\n", encoding="utf-8", newline="\n")
+    platform = "windows" if os.name == "nt" else "posix"
+
+    governor, _ = _v30_semantic_governor(tmp_path, lifted_scopes=[])
+    cwd = str(repo)
+    read_args = {"file_path": str(target)}
+    read_call = PendingCall(
+        trace_id=governor.session_id,
+        call_id="r",
+        original_call_id=None,
+        message_index=1,
+        call_index=0,
+        tool_name_raw="Read",
+        arguments_raw=json.dumps(read_args, sort_keys=True),
+        arguments=read_args,
+        argument_status="valid",
+    )
+    read_ev = ReplayEvent(
+        event_id="r-pre",
+        trace_id=governor.session_id,
+        order_key=(1,),
+        kind="tool_call",
+        call_id="r",
+        tool_name_raw="Read",
+        arguments=read_args,
+        argument_status="valid",
+        cwd=cwd,
+    )
+    assert governor.handle_pre_tool_call(
+        turn_id="t1",
+        attempt_id="r",
+        call=read_call,
+        event=read_ev,
+        tool_name="Read",
+        tool_input=read_args,
+        cwd=cwd,
+        path_platform=platform,
+        is_final_deliverable=False,
+    ).allow_execution
+    governor.handle_post_tool_result(
+        turn_id="t1",
+        event=ReplayEvent(
+            event_id="r-post",
+            trace_id=governor.session_id,
+            order_key=(2,),
+            kind="tool_result",
+            call_id="r",
+            tool_name_raw="Read",
+            content="x=1\n",
+            status="success",
+            result_status="complete",
+            cwd=cwd,
+        ),
+        call_succeeded=True,
+        tool_name="Read",
+        tool_input=read_args,
+        cwd=cwd,
+        path_platform=platform,
+    )
+
+    def _run_probe(
+        order: int,
+        tool: str,
+        args: dict,
+        *,
+        noop_proof: dict | None = None,
+        infeasible_proof: dict | None = None,
+    ):
+        call_id = f"probe-{order}"
+        call = PendingCall(
+            trace_id=governor.session_id,
+            call_id=call_id,
+            original_call_id=None,
+            message_index=order,
+            call_index=0,
+            tool_name_raw=tool,
+            arguments_raw=json.dumps(args, sort_keys=True),
+            arguments=args,
+            argument_status="valid",
+        )
+        ev = ReplayEvent(
+            event_id=f"ev-{order}",
+            trace_id=governor.session_id,
+            order_key=(order,),
+            kind="tool_call",
+            call_id=call_id,
+            tool_name_raw=tool,
+            arguments=args,
+            argument_status="valid",
+            cwd=cwd,
+        )
+        digest = canonical_request_digest(call)
+        if noop_proof is not None:
+            noop_proof = {**noop_proof, "request_digest": digest}
+        if infeasible_proof is not None:
+            infeasible_proof = {**infeasible_proof, "request_digest": digest}
+        return governor.handle_pre_tool_call(
+            turn_id="t2",
+            attempt_id=call_id,
+            call=call,
+            event=ev,
+            tool_name=tool,
+            tool_input=args,
+            cwd=cwd,
+            path_platform=platform,
+            is_final_deliverable=False,
+            noop_write_proof=noop_proof,
+            infeasible_edit_proof=infeasible_proof,
+        )
+
+    base_noop = {
+        "disk_verified": True,
+        "target": str(target),
+        "source_id": "user-plugin:claude",
+        "producer": "r",
+        "actor": "main",
+        "epoch": governor.proof_epoch,
+    }
+    base_infeasible = {
+        "disk_verified": True,
+        "complete_read": True,
+        "reason": "old_string_not_found",
+        "target": str(target),
+        "source_id": "user-plugin:claude",
+        "producer": "r",
+        "actor": "main",
+        "proof_epoch": governor.proof_epoch,
+    }
+
+    # Spoof 1: same_content on a real change (x=2) must ALLOW.
+    assert _run_probe(
+        3,
+        "Write",
+        {"file_path": str(target), "content": "x=2\n"},
+        noop_proof={**base_noop, "form": "same_content"},
+    ).allow_execution
+
+    # Spoof 2: same_strings on x=1 -> x=2 must ALLOW.
+    assert _run_probe(
+        4,
+        "Edit",
+        {"file_path": str(target), "old_string": "x=1", "new_string": "x=2"},
+        noop_proof={**base_noop, "form": "same_strings"},
+    ).allow_execution
+
+    # Spoof 3: fake infeasible_edit when old_string exists must ALLOW.
+    assert _run_probe(
+        5,
+        "Edit",
+        {"file_path": str(target), "old_string": "x=1", "new_string": "x=2"},
+        infeasible_proof=base_infeasible,
+    ).allow_execution
+
+    # Genuine B.1 same_content must DENY.
+    genuine_b1 = _run_probe(
+        6,
+        "Write",
+        {"file_path": str(target), "content": "x=1\n"},
+        noop_proof={**base_noop, "form": "same_content"},
+    )
+    assert not genuine_b1.allow_execution
+    assert genuine_b1.hit is not None and genuine_b1.hit.subtype.policy_subtype == "B.1"
+
+    # Genuine B.1 same_strings must DENY.
+    genuine_same = _run_probe(
+        7,
+        "Edit",
+        {"file_path": str(target), "old_string": "x=1", "new_string": "x=1"},
+        noop_proof={**base_noop, "form": "same_strings"},
+    )
+    assert not genuine_same.allow_execution
+    assert genuine_same.hit is not None and genuine_same.hit.subtype.policy_subtype == "B.1"
+
+    # Genuine C.2 infeasible_edit when old_string is absent must DENY.
+    genuine_c2 = _run_probe(
+        8,
+        "Edit",
+        {"file_path": str(target), "old_string": "MISSING", "new_string": "x=2"},
+        infeasible_proof=base_infeasible,
+    )
+    assert not genuine_c2.allow_execution
+    assert genuine_c2.hit is not None and genuine_c2.hit.subtype.policy_subtype == "C.2"

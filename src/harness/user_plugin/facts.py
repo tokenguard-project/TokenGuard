@@ -56,23 +56,17 @@ _SHELL_TOOL_NAMES = frozenset(
 _WRITE_TOOL_NAMES = frozenset(
     {
         "write",
-        "edit",
-        "multiedit",
         "notebookedit",
         "patch",
         "apply_patch",
         "write_file",
-        "edit_file",
         "create_file",
         "delete_file",
-        "str_replace_editor",
     }
 )
 _WRITE_OPS = frozenset({"file_edit", "file_write", "write", "file_delete"})
 _FULL_WRITE_TOOL_NAMES = frozenset({"write", "write_file", "create_file"})
-_EXACT_EDIT_TOOL_NAMES = frozenset(
-    {"edit", "edit_file", "str_replace_editor", "multiedit"}
-)
+_EXACT_EDIT_TOOL_NAMES = frozenset({"edit", "edit_file", "multiedit"})
 _PATH_INPUT_KEYS = ("file_path", "filePath", "path", "target_file")
 _WRITE_CONTENT_KEYS = ("content", "text", "new_content", "file_text")
 _KNOWN_FILE_MAX_BYTES = 2_000_000
@@ -297,14 +291,6 @@ class _CachedFileRead:
 
 
 @dataclass
-class _ShellFailureStreak:
-    norm_cmd: str
-    exit_code: int
-    consecutive_count: int
-    file_write_seq: int
-
-
-@dataclass
 class _KnownFileState:
     target: str
     fs_path: str
@@ -313,10 +299,9 @@ class _KnownFileState:
     sha256: str
     size: int
     mtime_ns: int
-    source_call_id: str
-    source_attempt_id: str
+    producer_call_id: str
     source_operation: str
-    source_id: str
+    complete: bool  # The producer returned a verified full-file read.
     ref: str | None
     public_anchor: dict[str, Any] | None
     public_anchor_text: str | None
@@ -338,13 +323,9 @@ class _ScopeFactsState:
     pending_file_reads: dict[str, list[_CachedFileRead]] = field(
         default_factory=dict
     )
-    shell_failure_streaks: dict[str, _ShellFailureStreak] = field(
-        default_factory=dict
-    )
     pending_pre_guards: dict[str, dict[str, Any]] = field(default_factory=dict)
     known_files: dict[str, _KnownFileState] = field(default_factory=dict)
     write_fence_seq: int = 0
-    file_write_seq: int = 0
     batch_seq: int = 0
     turn_seq: int = 0
     had_post_since_last_batch_advance: bool = False
@@ -1850,38 +1831,6 @@ def _extract_exit_code(
     return None
 
 
-def _is_transient_failure(output: object) -> bool:
-    text, _truncated = _extract_output_text(output)
-    if isinstance(text, str) and text.strip():
-        return bool(_TRANSIENT_FAILURE_RE.search(text))
-    return False
-
-
-def _build_crash_retry_message(
-    norm_cmd: str, exit_code: int, consecutive_count: int
-) -> str:
-    low_cmd = norm_cmd.casefold()
-    if exit_code == 139 or (exit_code >= 128 and "pytest" in low_cmd):
-        return (
-            f"B.1: Blocked blind retry after {consecutive_count} identical "
-            f"crashes (exit_code={exit_code}) with zero file edits. "
-            "Pivot: run with '-p no:capture -X faulthandler', isolate a "
-            "single test, or edit code first."
-        )
-    if exit_code >= 128:
-        return (
-            f"B.1: Blocked blind retry after {consecutive_count} identical "
-            f"signal crashes (exit_code={exit_code}) with zero file edits. "
-            "Pivot: add '-X faulthandler' or diagnostic flags, isolate the "
-            "failing target, or edit code first."
-        )
-    return (
-        f"B.1: Blocked blind retry after {consecutive_count} identical "
-        f"failures (exit_code={exit_code}) with zero file edits. "
-        "Edit code or change diagnostic flags before re-running."
-    )
-
-
 def _extract_patch_targets(
     patch_text: str, *, cwd: str | None, platform: str
 ) -> tuple[str, ...]:
@@ -1918,6 +1867,12 @@ def _is_deterministic_failure(output: object) -> bool:
     if _TRANSIENT_FAILURE_RE.search(text):
         return False
     return True
+
+
+def _is_exact_edit_tool(normalized_name: str) -> bool:
+    return normalized_name in _EXACT_EDIT_TOOL_NAMES or normalized_name.startswith(
+        "str_replace"
+    )
 
 
 def _classify_call(
@@ -1960,7 +1915,11 @@ def _classify_call(
             tgt = _norm_path(cwd, cwd=cwd, platform=platform) or cwd
         return "search", tgt, ()
 
-    if op in _WRITE_OPS or low_name in _WRITE_TOOL_NAMES:
+    if (
+        op in _WRITE_OPS
+        or low_name in _WRITE_TOOL_NAMES
+        or _is_exact_edit_tool(low_name)
+    ):
         write_targets: list[str] = []
         id_tgt = _identity_resource(identity)
         if id_tgt and id_tgt not in write_targets:
@@ -2241,6 +2200,8 @@ def _read_disk_file_snapshot(
         return None
     if st2.st_size != st1.st_size or st2.st_mtime_ns != st1.st_mtime_ns:
         return None
+    if raw_bytes.startswith(b"\xef\xbb\xbf"):
+        return None
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -2283,6 +2244,9 @@ def _extract_single_edit_pair(
 def _extract_edit_pairs(
     tool_name: str, tool_input: Mapping[str, Any]
 ) -> list[tuple[str, str, bool]] | None:
+    command = str(tool_input.get("command", "")).strip().casefold()
+    if command not in {"", "str_replace", "replace"}:
+        return None
     low_name = (tool_name or "").strip().casefold()
     raw_edits = tool_input.get("edits")
     if low_name == "multiedit" or raw_edits is not None:
@@ -2303,21 +2267,22 @@ def _extract_edit_pairs(
 
 def _apply_exact_edits(
     content: str, pairs: Sequence[tuple[str, str, bool]]
-) -> str | None:
+) -> tuple[str | None, str | None]:
+    """Apply edits sequentially and identify strings absent from the original."""
     current = content
     for old, new, replace_all in pairs:
         if not old:
-            return None
+            return None, None
         occurrences = current.count(old)
         if occurrences == 0:
-            return None
+            return None, old if old not in content else None
         if not replace_all and occurrences > 1:
-            return None
+            return None, None
         if replace_all:
             current = current.replace(old, new)
         else:
             current = current.replace(old, new, 1)
-    return current
+    return current, None
 
 
 def _match_written_content_to_disk(
@@ -2387,42 +2352,40 @@ def _invalidate_target_entries(state: _ScopeFactsState, target: str) -> None:
         state.completed_reads.pop(cid, None)
 
 
-def _verify_noop_write(
+def _verified_write_facts(
     state: _ScopeFactsState,
     *,
     target: str,
     tool_name: str,
     tool_input: Mapping[str, Any],
     cwd: str | None,
+    host: str,
     actor: str,
     epoch: int,
     digest: str | None,
-) -> dict[str, Any] | None:
-    """Verify a B.1 no-op write against known state AND live on-disk file.
-
-    Strictly fail-closed: returns ``None`` if the file is unknown, partial,
-    missing, externally modified, non-UTF8, or if the write makes any change.
-    """
+) -> dict[str, Any]:
+    """Build write proofs from a recorded producer and a stable disk snapshot."""
     known = state.known_files.get(target)
-    if known is None:
-        return None
+    if known is None or not digest:
+        return {}
     if (
         known.actor != actor
         or known.epoch != epoch
         or known.write_seq != state.write_fence_seq
         or known.visible is not True
         or known.visibility_source != "user_plugin_sequential_boundary"
-        or known.ref is None
+        or not isinstance(known.producer_call_id, str)
+        or not known.producer_call_id.strip()
     ):
-        return None
+        return {}
     fs_path = _resolve_tool_input_fs_path(tool_input, cwd)
     if fs_path is None:
-        return None
+        return {}
     snap = _read_disk_file_snapshot(fs_path)
     if snap is None:
         _invalidate_target_entries(state, target)
-        return None
-    _live_text, live_sha256, live_size, live_mtime_ns = snap
+        return {}
+    live_text, live_sha256, live_size, live_mtime_ns = snap
     if (
         live_sha256 != known.sha256
         or live_size != known.size
@@ -2430,53 +2393,66 @@ def _verify_noop_write(
     ):
         # External modification detected: invalidate stale known state & reads.
         _invalidate_target_entries(state, target)
-        return None
+        return {}
 
+    source_id = f"user-plugin:{host}" if host else "user-plugin"
     low_name = (tool_name or "").strip().casefold()
-    noop_form: str | None = None
+    # Strict UTF-8 decoding of the raw, BOM-free bytes is lossless. Compare
+    # against that text, since the host's observed content may normalize CRLF.
     if low_name in _FULL_WRITE_TOOL_NAMES:
-        proposed = _extract_write_content(tool_input)
-        if proposed is None:
-            return None
-        if proposed == known.disk_text or proposed == known.observed_content:
-            noop_form = "same_content"
-        else:
-            return None
-    elif low_name in _EXACT_EDIT_TOOL_NAMES:
+        if _extract_write_content(tool_input) != live_text:
+            return {}
+        noop_form = "same_content"
+    elif _is_exact_edit_tool(low_name):
         pairs = _extract_edit_pairs(tool_name, tool_input)
         if not pairs:
-            return None
-        if all(old == new for old, new, _replace_all in pairs):
-            noop_form = "same_strings"
-        else:
-            applied = _apply_exact_edits(known.observed_content, pairs)
-            base_content = known.observed_content
-            if applied is None and known.disk_text != known.observed_content:
-                applied = _apply_exact_edits(known.disk_text, pairs)
-                base_content = known.disk_text
-            if applied is None or applied != base_content:
-                return None
-            noop_form = "same_content"
+            return {}
+        applied, missing_old = _apply_exact_edits(live_text, pairs)
+        if known.complete is True and missing_old is not None:
+            return {
+                "infeasible_edit_proof": {
+                    "disk_verified": True,
+                    "complete_read": True,
+                    "reason": "old_string_not_found",
+                    "target": target,
+                    "producer": known.producer_call_id,
+                    "source_id": source_id,
+                    "actor": actor,
+                    "proof_epoch": epoch,
+                    "request_digest": digest,
+                }
+            }
+        if applied != live_text:
+            return {}
+        noop_form = (
+            "same_strings"
+            if all(old == new for old, new, _ in pairs)
+            else "same_content"
+        )
     else:
-        return None
+        return {}
 
+    if known.ref is None:
+        return {}
     return {
-        "target": known.target,
-        "form": noop_form,
-        "producer": known.source_attempt_id,
-        "producer_operation": known.source_operation,
-        "source_id": known.source_id,
-        "ref": known.ref,
-        "public_anchor": known.public_anchor,
-        "public_anchor_text": known.public_anchor_text,
-        "content_sha256": known.sha256,
-        "disk_size": known.size,
-        "disk_mtime_ns": known.mtime_ns,
-        "disk_verified": True,
-        "actor": known.actor,
-        "epoch": known.epoch,
-        "visibility_source": known.visibility_source,
-        "request_digest": digest,
+        "noop_write_proof": {
+            "target": known.target,
+            "form": noop_form,
+            "producer": known.producer_call_id,
+            "producer_operation": known.source_operation,
+            "source_id": source_id,
+            "ref": known.ref,
+            "public_anchor": known.public_anchor,
+            "public_anchor_text": known.public_anchor_text,
+            "content_sha256": known.sha256,
+            "disk_size": known.size,
+            "disk_mtime_ns": known.mtime_ns,
+            "disk_verified": True,
+            "actor": known.actor,
+            "epoch": known.epoch,
+            "visibility_source": known.visibility_source,
+            "request_digest": digest,
+        }
     }
 
 
@@ -2627,22 +2603,68 @@ class UserTrustedFactsEnricher:
             return event
         if event.get("kind") == "ack":
             return event
-        if facts_key in event or "proof_facts" in event:
-            return event
+
+        # Caller-supplied events must never smuggle untrusted B.1/C.2 write
+        # proofs past the enricher; always strip those keys and recompute from
+        # this scope's verified state.
+        untrusted_write_proof_keys = (
+            "noop_write_proof",
+            "infeasible_edit_proof",
+        )
+        caller_keys = [facts_key]
+        if "proof_facts" not in caller_keys:
+            caller_keys.append("proof_facts")
+        if canonical == "dsh":
+            caller_keys.append("proof")
+        stripped_caller: dict[str, dict[str, Any]] = {}
+        had_caller_facts = False
+        for key in caller_keys:
+            if key not in event:
+                continue
+            had_caller_facts = True
+            raw_val = event.get(key)
+            if isinstance(raw_val, Mapping):
+                cleaned = {
+                    k: v
+                    for k, v in raw_val.items()
+                    if k not in untrusted_write_proof_keys
+                }
+                if cleaned:
+                    stripped_caller[key] = cleaned
 
         if canonical == "claude":
             if event.get("kind") != "hook":
-                return event
+                if not had_caller_facts:
+                    return event
+                out = dict(event)
+                for key in caller_keys:
+                    if key in stripped_caller:
+                        out[key] = stripped_caller[key]
+                    else:
+                        out.pop(key, None)
+                return out
             facts = self._enrich_claude(event, scope)
         elif canonical == "codex":
             facts = self._enrich_codex(event, scope)
         else:
             facts = self._enrich_dsh(event, scope)
 
-        if facts is None:
+        if facts is None and not had_caller_facts:
             return event
         out = dict(event)
-        out[facts_key] = facts
+        for key in caller_keys:
+            if key in stripped_caller:
+                out[key] = stripped_caller[key]
+            else:
+                out.pop(key, None)
+        if facts is not None:
+            existing = out.get(facts_key)
+            if isinstance(existing, Mapping):
+                merged = dict(existing)
+                merged.update(facts)
+                out[facts_key] = merged
+            else:
+                out[facts_key] = facts
         return out
 
     # -- scope state -------------------------------------------------------
@@ -2695,11 +2717,9 @@ class UserTrustedFactsEnricher:
             return
         if state.last_epoch != epoch:
             state.write_fence_seq += 1
-            state.file_write_seq += 1
             state.completed_reads.clear()
             state.file_reads.clear()
             state.pending_file_reads.clear()
-            state.shell_failure_streaks.clear()
             state.pending_pre_guards.clear()
             state.known_files.clear()
             state.last_epoch = epoch
@@ -2763,18 +2783,13 @@ class UserTrustedFactsEnricher:
         _promote_eligible_reads(state, epoch)
 
     @staticmethod
-    def _invalidate_all(
-        state: _ScopeFactsState, *, clear_failure_streaks: bool = True
-    ) -> None:
+    def _invalidate_all(state: _ScopeFactsState) -> None:
         state.write_fence_seq += 1
         state.completed_reads.clear()
         state.file_reads.clear()
         state.pending_file_reads.clear()
         state.known_files.clear()
         state.pending_pre_guards.clear()
-        if clear_failure_streaks:
-            state.file_write_seq += 1
-            state.shell_failure_streaks.clear()
         for call in state.in_flight.values():
             call.invalidated = True
 
@@ -2786,8 +2801,6 @@ class UserTrustedFactsEnricher:
         if not targets:
             cls._invalidate_all(state)
             return
-        state.file_write_seq += 1
-        state.shell_failure_streaks.clear()
         stale_reads = [
             call_id
             for call_id, rec in state.completed_reads.items()
@@ -2887,6 +2900,7 @@ class UserTrustedFactsEnricher:
                     tool_input=ev.tool_input,
                     cwd=ev.cwd,
                     platform=platform,
+                    host="claude",
                     actor=actor,
                     epoch=epoch,
                     is_final_deliverable=False,
@@ -2983,6 +2997,7 @@ class UserTrustedFactsEnricher:
                     tool_input=tool_input,
                     cwd=ev.cwd,
                     platform=platform,
+                    host="codex",
                     actor=actor,
                     epoch=epoch,
                     is_final_deliverable=False,
@@ -3076,6 +3091,7 @@ class UserTrustedFactsEnricher:
                     tool_input=ev.tool_input,
                     cwd=ev.cwd,
                     platform=platform,
+                    host="dsh",
                     actor=actor,
                     epoch=epoch,
                     is_final_deliverable=ev.is_final_deliverable is True,
@@ -3164,7 +3180,6 @@ class UserTrustedFactsEnricher:
         prod: _CompletedRead | None,
         required: Sequence[tuple[int, int]],
         is_final_deliverable: bool,
-        noop_write_proof: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         facts: dict[str, Any] = {
             "is_final_deliverable": is_final_deliverable
@@ -3213,8 +3228,6 @@ class UserTrustedFactsEnricher:
                     ),
                 }
             )
-        if noop_write_proof is not None:
-            facts["noop_write_proof"] = noop_write_proof
         return facts
 
     @staticmethod
@@ -3291,6 +3304,7 @@ class UserTrustedFactsEnricher:
         tool_input: Mapping[str, Any],
         cwd: str | None,
         platform: str,
+        host: str,
         actor: str,
         epoch: int,
         is_final_deliverable: bool,
@@ -3329,7 +3343,7 @@ class UserTrustedFactsEnricher:
             turn_seq=state.turn_seq,
         )
         prod: _CompletedRead | None = None
-        noop_write_proof: dict[str, Any] | None = None
+        write_facts: dict[str, Any] = {}
         if (
             digest is not None
             and target is not None
@@ -3382,17 +3396,18 @@ class UserTrustedFactsEnricher:
             and len(write_targets) == 1
         ):
             w_target = write_targets[0]
-            noop_write_proof = _verify_noop_write(
+            write_facts = _verified_write_facts(
                 state,
                 target=w_target,
                 tool_name=tool_name,
                 tool_input=tool_input,
                 cwd=cwd,
+                host=host,
                 actor=actor,
                 epoch=epoch,
                 digest=digest,
             )
-            if noop_write_proof is not None and digest is not None:
+            if "noop_write_proof" in write_facts and digest is not None:
                 prod = _find_visible_producer(
                     state,
                     target=w_target,
@@ -3423,13 +3438,14 @@ class UserTrustedFactsEnricher:
             competing_write=competing_write,
             is_final_deliverable=is_final_deliverable,
         )
-        return self._pre_facts(
+        facts = self._pre_facts(
             cwd=cwd,
             prod=prod,
             required=required,
             is_final_deliverable=is_final_deliverable,
-            noop_write_proof=noop_write_proof,
         )
+        facts.update(write_facts)
+        return facts
 
     @staticmethod
     def _estimate_paths_chars(paths: Sequence[str]) -> int:
@@ -3463,33 +3479,8 @@ class UserTrustedFactsEnricher:
         if is_final_deliverable or competing_write:
             return
 
-        # 1. Non-zero shell crash-retry breaker (B.1) after 2 consecutive
-        # identical failures with zero intervening writes.
-        if kind in {"shell", "readonly_shell"}:
-            cmd = _shell_command_text(tool_input)
-            if cmd:
-                norm_cmd = _normalize_shell_command_for_retry(cmd)
-                streak = state.shell_failure_streaks.get(norm_cmd)
-                if (
-                    streak is not None
-                    and streak.consecutive_count >= 2
-                    and streak.file_write_seq == state.file_write_seq
-                ):
-                    state.pending_pre_guards[call_id] = {
-                        "subtype": "B.1",
-                        "reason_code": "blind_crash_retry",
-                        "exit_code": streak.exit_code,
-                        "consecutive_failures": streak.consecutive_count,
-                        "message": _build_crash_retry_message(
-                            norm_cmd,
-                            streak.exit_code,
-                            streak.consecutive_count,
-                        ),
-                        "est_saved_chars": 2400,
-                    }
-                    return
-
-        # 2. Compound / cross-tool unmodified duplicate file read guard (A.1).
+        # Compound / cross-tool unmodified duplicate file read guard (A.1;
+        # gated off on V30 in sessions.py).
         if kind == "read" and target is not None and requested is not None:
             if _cached_file_covers(
                 state,
@@ -3627,7 +3618,7 @@ class UserTrustedFactsEnricher:
                 stale_known_ids = [
                     k_target
                     for k_target, known in state.known_files.items()
-                    if known.source_call_id == call_id
+                    if known.producer_call_id == call_id
                 ]
                 for k_target in stale_known_ids:
                     state.known_files.pop(k_target, None)
@@ -3687,27 +3678,7 @@ class UserTrustedFactsEnricher:
             is_err or (exit_code is not None and exit_code != 0)
         )
         if kind == "shell":
-            has_write_fact = bool(
-                shell_cmd
-                and (
-                    command_write_facts(shell_cmd)
-                    or command_write_facts(_unwrap_shell_launcher(shell_cmd))
-                )
-            )
-            if shell_failed and not has_write_fact:
-                self._invalidate_all(state, clear_failure_streaks=False)
-                if shell_cmd and not _is_transient_failure(output):
-                    self._record_shell_failure_streak(
-                        state,
-                        command=shell_cmd,
-                        exit_code=(
-                            exit_code
-                            if (exit_code is not None and exit_code != 0)
-                            else 1
-                        ),
-                    )
-            else:
-                self._invalidate_all(state, clear_failure_streaks=True)
+            self._invalidate_all(state)
         elif kind == "write":
             post_write_targets = write_targets
             write_stale = in_flight is not None and (
@@ -3773,10 +3744,9 @@ class UserTrustedFactsEnricher:
                                 sha256=sha256_hex,
                                 size=size,
                                 mtime_ns=mtime_ns,
-                                source_call_id=call_id,
-                                source_attempt_id=attempt_id,
+                                producer_call_id=call_id,
                                 source_operation="file_edit",
-                                source_id=source_id,
+                                complete=False,
                                 ref=ref,
                                 public_anchor=public_anchor,
                                 public_anchor_text=public_anchor_text,
@@ -3824,14 +3794,14 @@ class UserTrustedFactsEnricher:
                                 )
                                 state.completed_reads[call_id] = rec_result
                     elif (
-                        low_write_name in _EXACT_EDIT_TOOL_NAMES
+                        _is_exact_edit_tool(low_write_name)
                         and prior_known is not None
                         and prior_known.actor == actor
                         and prior_known.epoch == epoch
                     ):
                         pairs = _extract_edit_pairs(tool_name, tool_input)
                         if pairs:
-                            applied = _apply_exact_edits(
+                            applied, _ = _apply_exact_edits(
                                 prior_known.observed_content, pairs
                             )
                             if (
@@ -3839,7 +3809,7 @@ class UserTrustedFactsEnricher:
                                 and prior_known.disk_text
                                 != prior_known.observed_content
                             ):
-                                applied = _apply_exact_edits(
+                                applied, _ = _apply_exact_edits(
                                     prior_known.disk_text, pairs
                                 )
                             observed = (
@@ -3871,10 +3841,9 @@ class UserTrustedFactsEnricher:
                                     sha256=sha256_hex,
                                     size=size,
                                     mtime_ns=mtime_ns,
-                                    source_call_id=call_id,
-                                    source_attempt_id=attempt_id,
+                                    producer_call_id=call_id,
                                     source_operation="file_edit",
-                                    source_id=source_id,
+                                    complete=False,
                                     ref=ref,
                                     public_anchor=public_anchor,
                                     public_anchor_text=public_anchor_text,
@@ -3887,21 +3856,6 @@ class UserTrustedFactsEnricher:
                                     visibility_source="unknown",
                                 )
         elif kind in {"read", "search", "readonly_shell"}:
-            if kind == "readonly_shell" and shell_cmd:
-                if shell_failed:
-                    if not _is_transient_failure(output):
-                        self._record_shell_failure_streak(
-                            state,
-                            command=shell_cmd,
-                            exit_code=(
-                                exit_code
-                                if (exit_code is not None and exit_code != 0)
-                                else 1
-                            ),
-                        )
-                else:
-                    norm_cmd = _normalize_shell_command_for_retry(shell_cmd)
-                    state.shell_failure_streaks.pop(norm_cmd, None)
             stale = in_flight is not None and (
                 in_flight.start_write_seq < state.write_fence_seq
                 or in_flight.invalidated
@@ -4031,10 +3985,9 @@ class UserTrustedFactsEnricher:
                                                 sha256=sha256_hex,
                                                 size=size,
                                                 mtime_ns=mtime_ns,
-                                                source_call_id=call_id,
-                                                source_attempt_id=attempt_id,
+                                                producer_call_id=call_id,
                                                 source_operation="file_read",
-                                                source_id=source_id,
+                                                complete=True,
                                                 ref=ref,
                                                 public_anchor=public_anchor,
                                                 public_anchor_text=public_anchor_text,
@@ -4178,28 +4131,6 @@ class UserTrustedFactsEnricher:
             rec=rec_result,
             write_targets=post_write_targets,
         )
-
-    @staticmethod
-    def _record_shell_failure_streak(
-        state: _ScopeFactsState, *, command: str, exit_code: int
-    ) -> None:
-        norm_cmd = _normalize_shell_command_for_retry(command)
-        if not norm_cmd:
-            return
-        prior = state.shell_failure_streaks.get(norm_cmd)
-        if (
-            prior is not None
-            and prior.exit_code == exit_code
-            and prior.file_write_seq == state.file_write_seq
-        ):
-            prior.consecutive_count += 1
-        else:
-            state.shell_failure_streaks[norm_cmd] = _ShellFailureStreak(
-                norm_cmd=norm_cmd,
-                exit_code=exit_code,
-                consecutive_count=1,
-                file_write_seq=state.file_write_seq,
-            )
 
 
 __all__ = [

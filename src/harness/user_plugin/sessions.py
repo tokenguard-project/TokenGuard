@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import hashlib
 import inspect
+import json
 import os
 import re
 import threading
@@ -27,12 +29,17 @@ from typing import Any, Literal
 
 from src.engine.agent_adapters.claude_online import ClaudeOnlineHookBridge
 from src.engine.agent_adapters.codex import CodexOnlineHookBridge
-from src.engine.agent_adapters.dsh import DshOnlineBridge
+from src.engine.agent_adapters.dsh import (
+    DshOnlineBridge,
+    has_dsh_delegation_marker,
+    is_dsh_synthetic_message,
+)
 from src.engine.agent_adapters.harness_identity import (
     canonical_harness_name,
     supports_user_plugin_version,
 )
-from src.engine.agent_adapters.native_session import NativeSession
+from src.engine.agent_adapters.native_session import NativeSession, open_session
+from src.engine.detection.redundancy import online_runtime
 from src.engine.detection.redundancy.online_policy import AblationArm
 from src.engine.detection.redundancy.online_runtime import (
     F6_MODEL_ID,
@@ -40,10 +47,12 @@ from src.engine.detection.redundancy.online_runtime import (
     SemanticRuntime,
     policy_digest,
 )
+from src.engine.detection.redundancy.user_bans import Ban
 from src.engine.modeling.metrics.rq4_accounting import (
     TrajectoryLedger,
     normalize_usage,
 )
+from src.harness.user_plugin import telemetry as session_telemetry
 from src.harness.user_plugin.config import (
     PluginConfig,
     apply_restrictive_permissions,
@@ -62,21 +71,30 @@ from src.harness.user_plugin.facts import (
 )
 from src.harness.user_plugin.observation import (
     ObserveModeAdapter,
-    neutral_wire_body,
     neutral_wire_envelope,
 )
 from src.harness.user_plugin.policy import (
-    LOCAL_ONLY_PRESET,
+    LOCAL_ONLY_V29_PRESET,
+    LOCAL_ONLY_V30_PRESET,
     V30_PRESET,
     _resolve_base_policy,
     apply_active_policy_overrides,
-    build_user_plugin_session,
+    build_user_plugin_binding,
+    graph_context_for,
 )
 from src.harness.user_plugin.telemetry import (
     SessionLedgerStore,
     TelemetryLogger,
 )
-from src.harness.user_plugin.usage import estimate_cost_usd, extract_session_usage
+from src.harness.user_plugin.usage import (
+    estimate_cost_usd,
+    extract_session_usage,
+    maybe_refresh_litellm_pricing_async,
+)
+
+# Register the policy metadata with both whitelisted, redacting writers.
+session_telemetry.ALLOWED_TELEMETRY_KEYS |= {"resolved_base_preset"}
+session_telemetry._ALLOWED_SESSION_KEYS |= {"resolved_base_preset"}
 
 try:
     from .savings import (
@@ -90,7 +108,9 @@ except ImportError:
     write_status_snapshot = None
 
 ScopeKey = tuple[str, str, str, str, int]
+ParentKey = tuple[str, str, str, str, str, int]
 PendingSubagentKey = tuple[str, str, str, str, str, int, str]
+ParentConstraints = tuple[tuple[Ban, ...], tuple[str, ...]]
 ConfirmedAgentKey = tuple[str, str, str, str]
 
 DEFAULT_HARNESS_VERSIONS: dict[str, str] = {
@@ -258,8 +278,12 @@ def _initial_policy_metadata(
 
     semantic_mode = effective_semantic_mode(cfg, environ)
     resolved_preset, base = _resolve_base_policy(cfg.preset)
+    is_v30 = base.stage25_variant == V30_PRESET
     base = apply_active_policy_overrides(cfg, base)
     if semantic_mode == "local_only":
+        effective_preset = (
+            LOCAL_ONLY_V30_PRESET if is_v30 else LOCAL_ONLY_V29_PRESET
+        )
         local_policy = dataclasses.replace(
             base,
             ablation_arm=AblationArm.NO_INTENT,
@@ -268,11 +292,11 @@ def _initial_policy_metadata(
             enable_exploration_drift_semantic=False,
             staged_enable_semantic=False,
             max_intent_llm_calls_per_run=0,
-            stage25_variant=LOCAL_ONLY_PRESET,
+            stage25_variant=effective_preset,
         )
         return (
             semantic_mode,
-            LOCAL_ONLY_PRESET,
+            effective_preset,
             policy_digest(local_policy),
             resolved_preset,
         )
@@ -328,6 +352,8 @@ class _PendingSubagentPrompt:
     parent_scope_key: ScopeKey
     agent_id: str | None = None
     consumed: bool = False
+    claimed_agent_id: str | None = None
+    inherited_bans: tuple[Ban, ...] = ()
 
 
 @dataclass
@@ -348,10 +374,13 @@ class RootSessionRecord:
     resolved_base_preset: str = ""
     baseline_usage: dict[str, Any] | None = None
     native_log_path: str | None = None
+    host_model: str | None = None
+    host_model_probe_ts: float = 0.0
     emergency_stopped: bool = False
     truncated: bool = False
     truncated_reason: str | None = None
-    next_generation: dict[tuple[str, str], int] = field(default_factory=dict)
+    run_generations: dict[tuple[str, str, str], int] = field(default_factory=dict)
+    subagent_semantic_budget: Any = None
     turn_count: int = 0
     flushed_aux_attempts: set[str] = field(default_factory=set)
     aux_usage_totals: dict[str, Any] = field(
@@ -365,6 +394,15 @@ class RootSessionRecord:
     )
     summary_recorded: bool = False
     observed_main_model: str | None = None
+
+
+    @property
+    def next_generation(self) -> dict[tuple[str, str], int]:
+        """Expose the legacy session/actor view for status consumers."""
+        return {
+            (session, actor): generation
+            for (_, session, actor), generation in self.run_generations.items()
+        }
 
 
 @dataclass
@@ -382,6 +420,7 @@ class ScopeRuntime:
     dedup_cache: OrderedDict[str, dict[str, Any]] = field(
         default_factory=OrderedDict
     )
+    dedup_digests: dict[str, str] = field(default_factory=dict)
     turn_index: int = 0
     prompt_seq: int = 0
     facts: dict[str, Any] = field(default_factory=dict)
@@ -533,10 +572,26 @@ def _extract_event_info(host: str, event: Mapping[str, Any]) -> _EventInfo:
         )
     )
 
+    nested_message = (
+        payload.get("message")
+        if isinstance(payload.get("message"), Mapping)
+        else {}
+    )
+    nested_session = (
+        payload.get("session")
+        if isinstance(payload.get("session"), Mapping)
+        else {}
+    )
     model = _first_non_blank(
         (
             (event, "model"),
+            (event, "model_id"),
+            (event, "model_name"),
             (payload, "model"),
+            (payload, "model_id"),
+            (payload, "model_name"),
+            (nested_message, "model"),
+            (nested_session, "model"),
         )
     )
 
@@ -634,19 +689,15 @@ def _extract_human_user_prompt(
         return False, ""
 
     sources = (event, info.payload)
-
-    if canonical == "dsh" or info.hook_event_name == "user/message":
-        message_id = _first_non_blank(
-            tuple(
-                (src, key)
-                for src in sources
-                for key in ("message_id", "messageId", "id")
-            )
-        )
-        if message_id and message_id.startswith(_DSH_GUIDANCE_MESSAGE_PREFIX):
-            return False, ""
+    if canonical == "dsh" and any(is_dsh_synthetic_message(src) for src in sources):
+        return False, ""
 
     for src in sources:
+        if any(
+            (str(src.get(key) or "")).startswith(_DSH_GUIDANCE_MESSAGE_PREFIX)
+            for key in ("message_id", "messageId", "id")
+        ):
+            return False, ""
         if (
             bool(src.get("is_delegated"))
             or bool(src.get("isDelegated"))
@@ -655,25 +706,12 @@ def _extract_human_user_prompt(
             or _non_blank_str(src.get("delegatedPrompt")) is not None
         ):
             return False, ""
-
-    origin = _first_non_blank(
-        tuple(
-            (src, key)
-            for src in sources
-            for key in ("origin", "message_origin", "messageOrigin", "source")
-        )
-    )
-    if origin is not None:
-        origin_low = origin.casefold()
-        if (
-            origin_low in _NON_HUMAN_ORIGINS
-            or origin_low in _DELEGATED_ORIGINS
-        ):
-            return False, ""
-
-    role = _first_non_blank(tuple((src, "role") for src in sources))
-    if role is not None and role.casefold() in _NON_HUMAN_ORIGINS:
-        return False, ""
+        for key in ("origin", "message_origin", "messageOrigin", "source", "role"):
+            origin = _non_blank_str(src.get(key))
+            if origin and origin.casefold() in (
+                _NON_HUMAN_ORIGINS | _DELEGATED_ORIGINS
+            ):
+                return False, ""
 
     field_order = (
         ("visible_text", "content", "prompt", "text", "message")
@@ -778,7 +816,7 @@ class SessionManager:
             ConfirmedAgentKey, _PendingSubagentPrompt
         ] = OrderedDict()
         self._parent_constraints_cache: OrderedDict[
-            tuple[str, str, str], tuple[str, ...]
+            ParentKey, ParentConstraints
         ] = OrderedDict()
         self._pending_subagent_max = DEFAULT_PENDING_SUBAGENT_MAX
         self._pending_subagent_ttl_s = DEFAULT_PENDING_SUBAGENT_TTL_S
@@ -791,6 +829,7 @@ class SessionManager:
         self._effective_preset = effective_preset
         self._policy_digest = digest
         self._resolved_base_preset = resolved_base_preset
+        maybe_refresh_litellm_pricing_async(self._cfg.state_dir)
 
     @property
     def pending_subagent_prompts(
@@ -871,9 +910,10 @@ class SessionManager:
         if info.model:
             with self._registry_lock:
                 root.observed_main_model = info.model
+                root.host_model = info.model
 
-        next_generation = root.next_generation.get(
-            (info.session_id, info.actor_id), 0
+        next_generation = root.run_generations.get(
+            (info.run_id, info.session_id, info.actor_id), 0
         )
         if info.explicit_generation is not None:
             generation = max(info.explicit_generation, next_generation)
@@ -952,6 +992,7 @@ class SessionManager:
                     self._cfg, self._environ
                 ),
                 "effective_preset": self._effective_preset,
+                "resolved_base_preset": self._resolved_base_preset,
                 "policy_digest": self._policy_digest,
                 "active_root_sessions": len(self._roots),
                 "active_scopes": len(self._scopes),
@@ -1231,6 +1272,9 @@ class SessionManager:
                 record.condition = (
                     "observe" if self._mode == "observe" else "active"
                 )
+            budget_type = getattr(online_runtime, "SubagentSemanticBudget", None)
+            if callable(budget_type):
+                record.subagent_semantic_budget = budget_type()
             self._roots[(canonical, root_session_id)] = record
             self._session_to_root.setdefault(
                 (canonical, session_id), root_session_id
@@ -1247,6 +1291,7 @@ class SessionManager:
                 task_id=record.task_id,
                 semantic_mode=record.semantic_mode,
                 effective_preset=record.effective_preset,
+                resolved_base_preset=record.resolved_base_preset,
                 policy_digest=record.policy_digest,
                 harness_version=record.harness_version,
                 enrolled_at=record.enrolled_at,
@@ -1271,6 +1316,7 @@ class SessionManager:
                     "task_id": record.task_id,
                     "semantic_mode": record.semantic_mode,
                     "effective_preset": record.effective_preset,
+                    "resolved_base_preset": record.resolved_base_preset,
                     "policy_digest": record.policy_digest,
                     "harness_version": record.harness_version,
                 }
@@ -1359,6 +1405,8 @@ class SessionManager:
                         return
                     record.baseline_usage = baseline_usage
                     record.native_log_path = native_log_path
+                    if snapshot.model and not record.host_model:
+                        record.host_model = snapshot.model
                 self._ledger_store.upsert_session(
                     root_session_id,
                     baseline_usage=baseline_usage,
@@ -1408,7 +1456,7 @@ class SessionManager:
             except OSError:
                 pass
 
-        session, resolution = build_user_plugin_session(
+        binding, resolution = build_user_plugin_binding(
             self._cfg,
             host=canonical,
             run_id=scope_key[1],
@@ -1421,6 +1469,17 @@ class SessionManager:
             environ=self._environ,
             semantic_factory=self._semantic_factory,
         )
+        if root.subagent_semantic_budget is not None and hasattr(
+            binding.semantic, "subagent_semantic_budget"
+        ):
+            semantic = dataclasses.replace(
+                binding.semantic,
+                subagent_semantic_budget=root.subagent_semantic_budget,
+            )
+            binding = dataclasses.replace(binding, semantic=semantic)
+        session = open_session(
+            binding, graph_context_for(canonical, binding.path_platform)
+        )
         if canonical == "claude":
             adapter: (
                 ClaudeOnlineHookBridge | CodexOnlineHookBridge | DshOnlineBridge
@@ -1430,7 +1489,7 @@ class SessionManager:
         else:
             adapter = DshOnlineBridge()
 
-        changed_policy: tuple[str, str, str] | None = None
+        changed_policy: tuple[str, str, str, str] | None = None
         with self._registry_lock:
             existing = self._scopes.get(scope_key)
             if existing is not None and not existing.closed:
@@ -1458,19 +1517,21 @@ class SessionManager:
                 root.semantic_mode,
                 root.effective_preset,
                 root.policy_digest,
+                root.resolved_base_preset,
             )
             new_policy = (
                 resolution.semantic_mode,
                 resolution.effective_preset,
                 resolution.policy_digest,
+                scope.resolved_base_preset,
             )
             root.semantic_mode = new_policy[0]
             root.effective_preset = new_policy[1]
             root.policy_digest = new_policy[2]
-            root.resolved_base_preset = scope.resolved_base_preset
+            root.resolved_base_preset = new_policy[3]
             self._effective_preset = resolution.effective_preset
             self._policy_digest = resolution.policy_digest
-            self._resolved_base_preset = scope.resolved_base_preset
+            self._resolved_base_preset = new_policy[3]
             if old_policy != new_policy:
                 changed_policy = new_policy
 
@@ -1481,6 +1542,7 @@ class SessionManager:
                     semantic_mode=changed_policy[0],
                     effective_preset=changed_policy[1],
                     policy_digest=changed_policy[2],
+                    resolved_base_preset=changed_policy[3],
                 )
             except Exception:  # noqa: BLE001 - ledger persistence is best effort
                 pass
@@ -2061,7 +2123,7 @@ class SessionManager:
         return None
 
     @staticmethod
-    def _snapshot_parent_constraints(scope: ScopeRuntime) -> tuple[str, ...]:
+    def _snapshot_parent_constraints(scope: ScopeRuntime) -> ParentConstraints:
         """Collect active user constraints from the currently locked scope."""
 
         constraints: list[str] = []
@@ -2090,23 +2152,26 @@ class SessionManager:
             )
             for item in snap_constraints or ():
                 _add(item)
-        read_bans = getattr(governor, "_read_user_bans", None)
-        if callable(read_bans):
-            try:
-                standing = read_bans()
-                if isinstance(standing, (list, tuple)):
-                    for entry in standing:
-                        ban = (
-                            entry[1]
-                            if isinstance(entry, tuple) and len(entry) == 2
-                            else entry
-                        )
-                        quote = getattr(ban, "quote", None)
-                        if isinstance(quote, str) and quote.strip():
-                            _add(quote)
-            except Exception:  # noqa: BLE001 - best effort
-                pass
-        return tuple(constraints)
+        read_bans = getattr(governor, "active_standing_bans", None)
+        bans = tuple(read_bans()) if callable(read_bans) else ()
+        for ban in bans:
+            _add(ban.quote)
+        return bans, tuple(constraints)
+
+    def _cache_parent_constraints_locked(
+        self, key: ParentKey, snapshot: ParentConstraints
+    ) -> None:
+        if any(snapshot):
+            self._parent_constraints_cache[key] = snapshot
+            self._parent_constraints_cache.move_to_end(key)
+        else:
+            self._parent_constraints_cache.pop(key, None)
+
+    def _remove_dispatch_locked(self, key: PendingSubagentKey) -> None:
+        self._pending_subagent_prompts.pop(key, None)
+        for agent_key, entry in list(self._confirmed_subagent_by_agent_id.items()):
+            if entry.key == key:
+                self._confirmed_subagent_by_agent_id.pop(agent_key, None)
 
     def _prune_pending_subagent_prompts_locked(
         self, now: float | None = None
@@ -2118,9 +2183,9 @@ class SessionManager:
             for k, entry in self._pending_subagent_prompts.items()
             if entry.created_ts < cutoff
         ]:
-            self._pending_subagent_prompts.pop(key, None)
+            self._remove_dispatch_locked(key)
         while len(self._pending_subagent_prompts) > self._pending_subagent_max:
-            self._pending_subagent_prompts.popitem(last=False)
+            self._remove_dispatch_locked(next(iter(self._pending_subagent_prompts)))
 
         for akey in [
             k
@@ -2155,7 +2220,7 @@ class SessionManager:
                 and k[5] <= generation
             )
         ]:
-            self._pending_subagent_prompts.pop(key, None)
+            self._remove_dispatch_locked(key)
         for akey in [
             k
             for k, entry in self._confirmed_subagent_by_agent_id.items()
@@ -2168,7 +2233,13 @@ class SessionManager:
             )
         ]:
             self._confirmed_subagent_by_agent_id.pop(akey, None)
-        self._parent_constraints_cache.pop((host, run_id, session_id), None)
+        for key in list(self._parent_constraints_cache):
+            if (
+                key[:2] == (host, run_id)
+                and key[3:5] == (session_id, actor_id)
+                and key[5] <= generation
+            ):
+                self._parent_constraints_cache.pop(key, None)
 
     def _record_parent_subagent_dispatch(
         self,
@@ -2187,7 +2258,9 @@ class SessionManager:
         tool_name = _first_non_blank(
             tuple((src, "tool_name") for src in sources)
         )
-        if not tool_name or tool_name.casefold() not in _CLAUDE_DISPATCH_TOOLS:
+        if stage != "post_failure" and (
+            not tool_name or tool_name.casefold() not in _CLAUDE_DISPATCH_TOOLS
+        ):
             return
         call_id = _first_non_blank(
             tuple((src, "tool_use_id") for src in sources)
@@ -2208,57 +2281,34 @@ class SessionManager:
             or _non_blank_str(tool_input.get("type"))
         )
         run_id = scope.scope_key[1]
-        parent_session_id = scope.scope_key[2]
-        parent_actor_id = scope.scope_key[3]
-        parent_generation = scope.scope_key[4]
+        parent_key: ParentKey = (
+            canonical, run_id, root_session_id, *scope.scope_key[2:]
+        )
+        if stage == "post_failure":
+            if call_id:
+                with self._registry_lock:
+                    self._remove_dispatch_locked((*parent_key, call_id))
+            return
 
         if stage == "pre":
             if denied or not call_id or not prompt_text:
                 return
-            inherited = self._snapshot_parent_constraints(scope)
-            key: PendingSubagentKey = (
-                canonical,
-                run_id,
-                root_session_id,
-                parent_session_id,
-                parent_actor_id,
-                parent_generation,
-                call_id,
-            )
+            snapshot = self._snapshot_parent_constraints(scope)
+            key = (*parent_key, call_id)
             entry = _PendingSubagentPrompt(
                 key=key,
                 delegated_prompt=prompt_text,
-                inherited_constraints=inherited,
+                inherited_constraints=snapshot[1],
+                inherited_bans=snapshot[0],
                 subagent_type=subagent_type,
                 created_ts=time.monotonic(),
                 parent_scope_key=scope.scope_key,
             )
             with self._registry_lock:
                 self._prune_pending_subagent_prompts_locked()
-                self._pending_subagent_prompts[key] = entry
-                self._pending_subagent_prompts.move_to_end(key)
-                if inherited:
-                    cache_key = (canonical, run_id, parent_session_id)
-                    self._parent_constraints_cache[cache_key] = inherited
-                    self._parent_constraints_cache.move_to_end(cache_key)
+                self._pending_subagent_prompts.setdefault(key, entry)
+                self._cache_parent_constraints_locked(parent_key, snapshot)
                 self._prune_pending_subagent_prompts_locked()
-            return
-
-        if stage == "post_failure":
-            if call_id:
-                key = (
-                    canonical,
-                    run_id,
-                    root_session_id,
-                    parent_session_id,
-                    parent_actor_id,
-                    parent_generation,
-                    call_id,
-                )
-                with self._registry_lock:
-                    existing = self._pending_subagent_prompts.get(key)
-                    if existing is not None and not existing.consumed:
-                        self._pending_subagent_prompts.pop(key, None)
             return
 
         if stage == "post":
@@ -2275,45 +2325,21 @@ class SessionManager:
                 return
             with self._registry_lock:
                 self._prune_pending_subagent_prompts_locked()
-                entry = (
-                    self._pending_subagent_prompts.get(
-                        (
-                            canonical,
-                            run_id,
-                            root_session_id,
-                            parent_session_id,
-                            parent_actor_id,
-                            parent_generation,
-                            call_id,
-                        )
-                    )
-                    if call_id
-                    else None
-                )
+                key = (*parent_key, call_id or f"post:{agent_id}")
+                entry = self._pending_subagent_prompts.get(key)
                 if entry is None and prompt_text:
-                    key = (
-                        canonical,
-                        run_id,
-                        root_session_id,
-                        parent_session_id,
-                        parent_actor_id,
-                        parent_generation,
-                        call_id or f"post:{agent_id}",
-                    )
+                    snapshot = self._snapshot_parent_constraints(scope)
                     entry = _PendingSubagentPrompt(
                         key=key,
                         delegated_prompt=prompt_text,
-                        inherited_constraints=self._snapshot_parent_constraints(
-                            scope
-                        ),
+                        inherited_constraints=snapshot[1],
+                        inherited_bans=snapshot[0],
                         subagent_type=subagent_type,
                         created_ts=time.monotonic(),
                         parent_scope_key=scope.scope_key,
-                        agent_id=agent_id,
                     )
                     self._pending_subagent_prompts[key] = entry
-                    self._pending_subagent_prompts.move_to_end(key)
-                if entry is not None:
+                if entry is not None and entry.agent_id in (None, agent_id):
                     entry.agent_id = agent_id
                     akey: ConfirmedAgentKey = (
                         canonical,
@@ -2334,6 +2360,8 @@ class SessionManager:
         dispatched: dict[str, Any],
         event: Mapping[str, Any],
         info: _EventInfo,
+        *,
+        trusted_dsh_delegation: bool,
     ) -> None:
         """Reliably correlate a child scope with its parent dispatch (ZERO guessing)."""
 
@@ -2345,17 +2373,21 @@ class SessionManager:
                 for key in ("agent_id", "agent", "actor_id", "actor")
             )
         )
-        is_child_scope = (
-            (
-                explicit_agent_id is not None
-                and scope.scope_key[3] == explicit_agent_id
-                and scope.scope_key[3] != DEFAULT_ACTOR_ID
-            )
-            or (
-                info.parent_session_id is not None
-                and info.parent_session_id != info.session_id
-            )
+        has_distinct_parent = (
+            info.parent_session_id is not None
+            and info.parent_session_id != info.session_id
         )
+        dsh_parent_id = (
+            info.parent_session_id
+            if canonical == "dsh" and has_distinct_parent
+            else None
+        )
+        child_agent_id = scope.scope_key[3]
+        is_named_child = child_agent_id.casefold() != DEFAULT_ACTOR_ID and (
+            canonical == "dsh" or explicit_agent_id == child_agent_id
+        )
+        if not is_named_child and (dsh_parent_id is None or scope.turn_index):
+            return
         is_subagent_start = (
             canonical == "claude" and info.hook_event_name == "SubagentStart"
         )
@@ -2366,6 +2398,18 @@ class SessionManager:
                 for key in ("delegated_prompt", "delegatedPrompt")
             )
         )
+        if canonical == "dsh":
+            if not trusted_dsh_delegation:
+                explicit_delegated = None
+            elif explicit_delegated is None:
+                explicit_delegated = next(
+                    (
+                        text
+                        for key in ("visible_text", "text", "prompt", "content", "message")
+                        if (text := _extract_clean_text(dispatched.get(key)))
+                    ),
+                    None,
+                )
         parent_tool_use_id = _first_non_blank(
             tuple(
                 (src, key)
@@ -2381,99 +2425,122 @@ class SessionManager:
             tuple(
                 (src, key)
                 for src in sources
-                for key in ("parent_agent_id", "parent_id")
+                for key in ("parent_actor_id", "parent_agent_id", "parent_id")
             )
         )
 
-        if not (
-            is_subagent_start
-            or (
-                is_child_scope
-                and (
-                    explicit_delegated is not None
-                    or parent_tool_use_id is not None
-                    or explicit_agent_id is not None
-                )
-            )
-        ):
-            return
-
-        correlated_prompt: str | None = explicit_delegated
+        correlated_prompt = explicit_delegated
+        parent_bans: tuple[Ban, ...] = ()
         inherited_constraints: tuple[str, ...] = ()
+        parent_scope: ScopeRuntime | None = None
         run_id = scope.scope_key[1]
+        parent_generation = next(
+            (
+                src["parent_generation"]
+                for src in sources
+                if "parent_generation" in src
+            ),
+            None,
+        )
+
+        def matches_parent(key: ParentKey) -> bool:
+            return (
+                key[:3] == (canonical, run_id, root_session_id)
+                and (
+                    info.parent_session_id is None or key[3] == info.parent_session_id
+                )
+                and (parent_agent_id is None or key[4] == parent_agent_id)
+                and (parent_generation is None or key[5] == parent_generation)
+                and key[5] >= root.run_generations.get((run_id, key[3], key[4]), 0)
+            )
+
+        def matches_dispatch(entry: _PendingSubagentPrompt) -> bool:
+            return (
+                matches_parent(entry.key[:6])
+                and (
+                    parent_tool_use_id is None or entry.key[6] == parent_tool_use_id
+                )
+                and entry.agent_id in (None, child_agent_id)
+                and (not entry.consumed or entry.claimed_agent_id == child_agent_id)
+            )
 
         with self._registry_lock:
             self._prune_pending_subagent_prompts_locked()
-            matched_entry: _PendingSubagentPrompt | None = None
-
-            if parent_tool_use_id is not None:
-                candidates: list[_PendingSubagentPrompt] = []
-                for key, entry in list(self._pending_subagent_prompts.items()):
-                    if (
-                        key[0] != canonical
-                        or key[1] != run_id
-                        or key[2] != root_session_id
-                        or key[6] != parent_tool_use_id
-                    ):
-                        continue
-                    if (
-                        info.parent_session_id is not None
-                        and key[3] != info.parent_session_id
-                    ):
-                        continue
-                    if (
-                        parent_agent_id is not None
-                        and key[4] != parent_agent_id
-                    ):
-                        continue
-                    live_gen = root.next_generation.get((key[3], key[4]), 0)
-                    if key[5] < live_gen:
-                        self._pending_subagent_prompts.pop(key, None)
-                        continue
-                    candidates.append(entry)
+            akey = (canonical, run_id, root_session_id, child_agent_id)
+            matched_entry = self._confirmed_subagent_by_agent_id.get(akey)
+            if matched_entry is not None and not matches_dispatch(matched_entry):
+                matched_entry = None
+            if matched_entry is None and parent_tool_use_id is not None:
+                candidates = [
+                    entry
+                    for entry in self._pending_subagent_prompts.values()
+                    if matches_dispatch(entry)
+                ]
                 if len(candidates) == 1:
                     matched_entry = candidates[0]
 
-            if matched_entry is None and explicit_agent_id is not None:
-                akey: ConfirmedAgentKey = (
-                    canonical,
-                    run_id,
-                    root_session_id,
-                    explicit_agent_id,
-                )
-                candidate = self._confirmed_subagent_by_agent_id.get(akey)
-                if candidate is not None:
-                    live_gen = root.next_generation.get(
-                        (candidate.key[3], candidate.key[4]), 0
-                    )
-                    if candidate.key[5] < live_gen:
-                        self._confirmed_subagent_by_agent_id.pop(akey, None)
-                    else:
-                        matched_entry = candidate
-
             if matched_entry is not None:
                 matched_entry.consumed = True
-                if explicit_agent_id is not None:
-                    matched_entry.agent_id = explicit_agent_id
-                    akey = (
-                        canonical,
-                        run_id,
-                        root_session_id,
-                        explicit_agent_id,
-                    )
-                    self._confirmed_subagent_by_agent_id[akey] = matched_entry
-                    self._confirmed_subagent_by_agent_id.move_to_end(akey)
-                if correlated_prompt is None:
-                    correlated_prompt = matched_entry.delegated_prompt
+                matched_entry.claimed_agent_id = child_agent_id
+                matched_entry.agent_id = child_agent_id
+                self._confirmed_subagent_by_agent_id[akey] = matched_entry
+                self._confirmed_subagent_by_agent_id.move_to_end(akey)
+                self._prune_pending_subagent_prompts_locked()
+                correlated_prompt = correlated_prompt or matched_entry.delegated_prompt
+                parent_bans = matched_entry.inherited_bans
                 inherited_constraints = matched_entry.inherited_constraints
+            elif dsh_parent_id is not None:
+                parents = [
+                    candidate
+                    for key, candidate in self._scopes.items()
+                    if key[:3] == (canonical, run_id, dsh_parent_id)
+                    and not candidate.closed
+                    and (parent_agent_id is None or key[3] == parent_agent_id)
+                    and (parent_generation is None or key[4] == parent_generation)
+                    and key[4] >= root.run_generations.get((run_id, key[2], key[3]), 0)
+                ]
+                main_parents = [
+                    candidate for candidate in parents
+                    if candidate.scope_key[3].casefold() == DEFAULT_ACTOR_ID
+                ]
+                candidates = main_parents or parents
+                if len(candidates) == 1:
+                    parent_scope = candidates[0]
+                    cache_key = (
+                        canonical, run_id, parent_scope.root_key[1],
+                        *parent_scope.scope_key[2:],
+                    )
+                    parent_bans, inherited_constraints = (
+                        self._parent_constraints_cache.get(cache_key, ((), ()))
+                    )
             elif (
-                correlated_prompt is not None
+                canonical != "dsh"
+                and correlated_prompt is not None
                 and info.parent_session_id is not None
             ):
-                inherited_constraints = self._parent_constraints_cache.get(
-                    (canonical, run_id, info.parent_session_id), ()
-                )
+                snapshots = [
+                    snapshot
+                    for key, snapshot in self._parent_constraints_cache.items()
+                    if matches_parent(key)
+                ]
+                if len(snapshots) == 1:
+                    parent_bans, inherited_constraints = snapshots[0]
 
+        # Use the published snapshot if the parent is busy. A blocking
+        # acquisition here would nest two scope locks in request order.
+        if parent_scope is not None and parent_scope.lock.acquire(blocking=False):
+            try:
+                if not parent_scope.closed:
+                    parent_bans, inherited_constraints = self._snapshot_parent_constraints(
+                        parent_scope
+                    )
+            finally:
+                parent_scope.lock.release()
+
+        child_governor = scope.session.governor
+        inherit = getattr(child_governor, "inherit_parent_bans", None)
+        if callable(inherit) and (parent_bans or inherited_constraints):
+            inherit(parent_bans, parent_constraints=inherited_constraints)
         if correlated_prompt is None:
             return
 
@@ -2487,10 +2554,7 @@ class SessionManager:
                     inherited_constraints
                 )
 
-        # NEVER mutate parent engine if agent_id is missing / fell back to main.
-        if not is_child_scope:
-            return
-        staged = getattr(scope.session.governor, "_staged_levers", None)
+        staged = getattr(child_governor, "_staged_levers", None)
         binder = getattr(staged, "bind_delegated_prompt", None)
         if callable(binder):
             try:
@@ -2604,6 +2668,25 @@ class SessionManager:
             canonical, event, info
         )
 
+        prompt_sources = (event, info.payload)
+        has_distinct_parent = (
+            info.parent_session_id is not None
+            and info.parent_session_id != info.session_id
+        )
+        trusted_dsh_delegation = (
+            canonical == "dsh"
+            and info.hook_event_name in {"user/message", "agent/pre-step"}
+            and (has_distinct_parent or info.actor_id.casefold() != DEFAULT_ACTOR_ID)
+            and any(has_dsh_delegation_marker(src) for src in prompt_sources)
+            and not any(is_dsh_synthetic_message(src) for src in prompt_sources)
+        )
+        if (
+            _is_user_prompt_event(info.hook_event_name)
+            and not is_prompt
+            and not trusted_dsh_delegation
+        ):
+            return neutral_wire_envelope(canonical, event, seq=scope.seq)
+
         # Reliable dedup check runs BEFORE mutating prompt_seq, turn_index,
         # root.turn_count, or staged request state.
         prompt_id_val = _first_non_blank(
@@ -2635,9 +2718,20 @@ class SessionManager:
             else (info.event_id or None)
         )
 
+        # Hash the entire wire request, including nested tool arguments,
+        # cwd and paths, since hosts can reuse a tool ID for changed inputs.
+        request_digest = ""
+        if dedup_key or next_turn_unidentified_repeat:
+            canonical_request = json.dumps(
+                event, sort_keys=True, separators=(",", ":"), default=str
+            )
+            request_digest = hashlib.sha256(canonical_request.encode()).hexdigest()
         if dedup_key:
             cached = scope.dedup_cache.get(dedup_key)
-            if cached is not None:
+            if (
+                cached is not None
+                and scope.dedup_digests.get(dedup_key) == request_digest
+            ):
                 scope.dedup_cache.move_to_end(dedup_key)
                 return copy.deepcopy(cached)
 
@@ -2692,6 +2786,7 @@ class SessionManager:
             dispatched,
             event,
             info,
+            trusted_dsh_delegation=trusted_dsh_delegation,
         )
         if self._event_enricher is not None:
             enriched = self._event_enricher(canonical, dispatched, scope)
@@ -2699,10 +2794,17 @@ class SessionManager:
                 dispatched = dict(enriched)
         t0 = time.monotonic()
         scope.seq += 1
+        raw_response = None
+
+        def invoke_adapter() -> Any:
+            nonlocal raw_response
+            raw_response = scope.adapter.handle_bound(scope.session, dispatched)
+            return raw_response
+
         envelope, obs = scope.observe_adapter.process(
             canonical,
             dispatched,
-            lambda: scope.adapter.handle_bound(scope.session, dispatched),
+            invoke_adapter,
             seq=scope.seq,
         )
         latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
@@ -2710,7 +2812,14 @@ class SessionManager:
         envelope["seq"] = int(scope.seq)
 
         if canonical == "claude":
-            if info.hook_event_name == "PreToolUse":
+            if info.hook_event_name in {
+                "PostCompact", "ContextCompacted", "CompactCompleted"
+            }:
+                with self._registry_lock:
+                    for key, entry in list(self._pending_subagent_prompts.items()):
+                        if entry.parent_scope_key == scope.scope_key:
+                            self._remove_dispatch_locked(key)
+            elif info.hook_event_name == "PreToolUse":
                 self._record_parent_subagent_dispatch(
                     canonical,
                     root_session_id,
@@ -2754,14 +2863,10 @@ class SessionManager:
         if is_prompt:
             parent_constraints = self._snapshot_parent_constraints(scope)
             with self._registry_lock:
-                cache_key = (canonical, scope.scope_key[1], scope.scope_key[2])
-                if parent_constraints:
-                    self._parent_constraints_cache[cache_key] = (
-                        parent_constraints
-                    )
-                    self._parent_constraints_cache.move_to_end(cache_key)
-                else:
-                    self._parent_constraints_cache.pop(cache_key, None)
+                cache_key = (
+                    canonical, info.run_id, root_session_id, *scope.scope_key[2:]
+                )
+                self._cache_parent_constraints_locked(cache_key, parent_constraints)
                 self._prune_pending_subagent_prompts_locked()
             try:
                 staged = getattr(
@@ -2853,7 +2958,6 @@ class SessionManager:
             envelope["delivery_ids"] = []
             envelope.pop("written_delivery_ids", None)
             envelope.pop("delivery_texts", None)
-            envelope["body"] = neutral_wire_body(canonical, dispatched)
 
         written_ids = list(envelope.get("delivery_ids") or [])
         lever_ids, primary_subtype, primary_reason_code = (
@@ -2861,6 +2965,23 @@ class SessionManager:
                 scope, obs.proposed_delivery_ids, written_ids
             )
         )
+        if scope.observe_adapter.condition == "observe" and obs.decision == "deny":
+            # Preserve only the mandatory host refusal, without delivery IDs.
+            body = (
+                raw_response.get("body", raw_response)
+                if isinstance(raw_response, Mapping)
+                else raw_response.body
+            )
+            output = body.get("output", body)
+            specific = output.get("hookSpecificOutput", output)
+            reason = specific.get("permissionDecisionReason") or specific.get("reason")
+            if (
+                primary_reason_code == "cross_run_workspace_isolation"
+                or specific.get("reason_code") == "cross_run_workspace_isolation"
+                or "cross_run_workspace_isolation" in str(reason)
+                or str(reason).startswith("Blocked: access outside your isolated workspace")
+            ):
+                envelope["body"] = copy.deepcopy(body)
         effective_decision = obs.decision
         written_count = len(written_ids)
         proposed_count = obs.proposed_count
@@ -2892,8 +3013,10 @@ class SessionManager:
                     if facts_guard is not None
                     else ""
                 )
-                if facts_guard is not None and not (
-                    is_v30 and guard_subtype == "A.1"
+                if (
+                    facts_guard is not None
+                    and not is_v30
+                    and guard_subtype == "A.1"
                 ):
                     guard_reason = str(
                         facts_guard.get("reason_code") or "facts_pre_guard"
@@ -3071,9 +3194,11 @@ class SessionManager:
 
         if dedup_key:
             scope.dedup_cache[dedup_key] = copy.deepcopy(envelope)
+            scope.dedup_digests[dedup_key] = request_digest
             scope.dedup_cache.move_to_end(dedup_key)
             while len(scope.dedup_cache) > self._dedup_max:
-                scope.dedup_cache.popitem(last=False)
+                evicted, _ = scope.dedup_cache.popitem(last=False)
+                scope.dedup_digests.pop(evicted, None)
 
         if info.hook_event_name in {"Stop", "SubagentStop", "SessionEnd"}:
             self._wait_for_inflight_request_kind(scope)
@@ -3152,6 +3277,7 @@ class SessionManager:
                     "condition": root.condition,
                     "semantic_mode": root.semantic_mode,
                     "effective_preset": root.effective_preset,
+                    "resolved_base_preset": root.resolved_base_preset,
                     "policy_digest": root.policy_digest,
                     "harness_version": root.harness_version,
                     "hook_event_name": info.hook_event_name,
@@ -3174,56 +3300,92 @@ class SessionManager:
             )
         except Exception:  # noqa: BLE001 - telemetry is best effort
             pass
+        if info.model:
+            root.host_model = info.model
+            root.observed_main_model = info.model
+        elif root.host_model is None and isinstance(root.baseline_usage, Mapping):
+            baseline_model = _non_blank_str(root.baseline_usage.get("model"))
+            if baseline_model:
+                root.host_model = baseline_model
+
         aux_total = aux_in + aux_out
-        if record_savings_event is not None and (
+        zero_savings_steering = (
+            primary_reason_code in _ZERO_SAVINGS_REASON_CODES
+            and est_saved_total == 0
+        )
+        active_intervention = (
+            scope.observe_adapter.condition == "active"
+            and root.condition != "observe"
+            and written_count > 0
+            and not zero_savings_steering
+        )
+        aux_flush = aux_total > 0 or aux_cost > 0
+        host_model = (
             (
-                scope.observe_adapter.condition == "active"
-                and root.condition != "observe"
-                and written_count > 0
-            )
-            or aux_total > 0
-            or aux_cost > 0
-        ):
-            root.summary_recorded = False
-            main_model = (
-                root.baseline_usage.get("model")
+                _non_blank_str(root.baseline_usage.get("model"))
                 if isinstance(root.baseline_usage, Mapping)
                 else None
-            ) or root.observed_main_model
-            savings_tool_name = tool_name or (
-                info.hook_event_name
-                if written_count == 0 and (aux_total > 0 or aux_cost > 0)
-                else ""
+            )
+            or root.host_model
+            or root.observed_main_model
+        )
+        if active_intervention and not host_model:
+            now_mono = time.monotonic()
+            if now_mono - root.host_model_probe_ts >= 10.0:
+                root.host_model_probe_ts = now_mono
+                try:
+                    snap = extract_session_usage(
+                        canonical,
+                        root_session_id,
+                        log_path=root.native_log_path,
+                    )
+                    if snap.model:
+                        root.host_model = snap.model
+                        host_model = snap.model
+                    if snap.source_path and not root.native_log_path:
+                        root.native_log_path = snap.source_path
+                except Exception:  # noqa: BLE001 - best effort model probe
+                    pass
+
+        if record_savings_event is not None and (
+            active_intervention or aux_flush
+        ):
+            root.summary_recorded = False
+            aux_only_flush = (not active_intervention) and aux_flush
+            savings_tool_name = (
+                (tool_name or info.hook_event_name)
+                if aux_only_flush
+                else tool_name
             )
             savings_lever_ids = (
-                tuple(lever_ids)
-                if lever_ids
-                else (
-                    ("aux_usage",)
-                    if written_count == 0 and (aux_total > 0 or aux_cost > 0)
-                    else ()
-                )
+                ("aux_usage",)
+                if aux_only_flush
+                else (tuple(lever_ids) if lever_ids else ())
             )
-            savings_reason_code = primary_reason_code or (
+            savings_reason_code = (
                 "aux_usage_flush"
-                if written_count == 0 and (aux_total > 0 or aux_cost > 0)
-                else None
+                if aux_only_flush
+                else (primary_reason_code or None)
             )
+            savings_decision = (
+                "neutral" if aux_only_flush else effective_decision
+            )
+            savings_subtype = None if aux_only_flush else primary_subtype
             try:
                 record_savings_event(
                     self._cfg.state_dir,
                     host=canonical,
                     session_id=info.session_id,
                     tool_name=savings_tool_name,
-                    decision=effective_decision,
+                    decision=savings_decision,
                     lever_ids=savings_lever_ids,
-                    subtype=primary_subtype,
+                    subtype=savings_subtype,
                     est_saved_input_tokens=est_saved_in,
                     est_saved_output_tokens=est_saved_out,
                     aux_input_tokens=aux_in,
                     aux_output_tokens=aux_out,
                     aux_cost_usd=round(aux_cost, 8),
-                    main_model=main_model,
+                    main_model=host_model,
                     aux_model=aux_model,
                     reason_code=savings_reason_code,
                 )
@@ -3311,6 +3473,7 @@ class SessionManager:
                     "condition": root.condition,
                     "semantic_mode": root.semantic_mode,
                     "effective_preset": root.effective_preset,
+                    "resolved_base_preset": root.resolved_base_preset,
                     "policy_digest": root.policy_digest,
                     "harness_version": root.harness_version,
                     "decision": decision,
@@ -3631,6 +3794,7 @@ class SessionManager:
                 scope
                 for scope in self._scopes.values()
                 if scope.root_key == (canonical, root_session_id)
+                and scope.scope_key[1] == info.run_id
                 and scope.scope_key[2] == info.session_id
                 and scope.scope_key[3] == info.actor_id
             ]
@@ -3639,6 +3803,7 @@ class SessionManager:
                     scope
                     for scope in self._scopes.values()
                     if scope.root_key == (canonical, root_session_id)
+                    and scope.scope_key[1] == info.run_id
                     and scope.scope_key[2] == info.session_id
                 ]
             bump_actor = info.actor_id
@@ -3646,8 +3811,8 @@ class SessionManager:
                 scope.scope_key[3] != bump_actor for scope in matched
             ):
                 bump_actor = matched[0].scope_key[3]
-            current_gen = root.next_generation.get(
-                (info.session_id, bump_actor), 0
+            current_gen = root.run_generations.get(
+                (info.run_id, info.session_id, bump_actor), 0
             )
             if matched:
                 current_gen = max(
@@ -3658,6 +3823,8 @@ class SessionManager:
 
         for scope in matched:
             with scope.lock:
+                if isinstance(scope.adapter, ClaudeOnlineHookBridge):
+                    scope.adapter.clear_dispatches(scope.session)
                 if self._facts_enricher is not None:
                     self._facts_enricher.reset_scope(scope)
                 staged = getattr(
@@ -3690,23 +3857,25 @@ class SessionManager:
 
         new_generation = current_gen + 1
         with self._registry_lock:
-            root.next_generation[
-                (info.session_id, bump_actor)
+            root.run_generations[
+                (info.run_id, info.session_id, bump_actor)
             ] = new_generation
             for key in [
                 k
                 for k in self._pending_subagent_prompts
                 if k[0] == canonical
+                and k[1] == info.run_id
                 and k[2] == root_session_id
                 and k[3] == info.session_id
                 and k[4] == bump_actor
                 and k[5] < new_generation
             ]:
-                self._pending_subagent_prompts.pop(key, None)
+                self._remove_dispatch_locked(key)
             for akey in [
                 k
                 for k, entry in self._confirmed_subagent_by_agent_id.items()
                 if k[0] == canonical
+                and k[1] == info.run_id
                 and k[2] == root_session_id
                 and entry.key[3] == info.session_id
                 and entry.key[4] == bump_actor

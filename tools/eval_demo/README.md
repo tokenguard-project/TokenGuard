@@ -25,7 +25,7 @@ python -B tools/eval_demo/run_ab_eval.py --host protocol
 python -B tools/eval_demo/run_demo.py --json
 
 # 3. Live paired A/B evaluation on Codex (isolated temp CODEX_HOME, never touches ~/.codex)
-python -B tools/eval_demo/run_ab_eval.py --host codex --model gpt-5.6-sol
+python -B tools/eval_demo/run_ab_eval.py --host codex
 
 # 4. Live paired A/B evaluation on Claude Code (isolated CLAUDE_CONFIG_DIR, never touches ~/.claude)
 python -B tools/eval_demo/run_ab_eval.py --host claude

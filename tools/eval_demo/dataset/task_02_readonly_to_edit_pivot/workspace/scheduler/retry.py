@@ -17,5 +17,4 @@ def compute_backoff_delay(
         raise ValueError("delays must be non-negative")
     raw = float(base_delay) * (2**attempt)
     capped = min(raw, float(max_delay))
-    # BUG: adding jitter after capping can exceed max_delay or go below 0
     return capped + float(jitter)

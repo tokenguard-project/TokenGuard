@@ -20,7 +20,6 @@ class SlidingWindowLimiter:
     def allow(self, now: float) -> bool:
         """Record request at timestamp *now* if within quota."""
         cutoff = now - self.window_seconds
-        # BUG: strict `<` retains timestamps at exact boundary `now - window_seconds`
         while self._events and self._events[0] < cutoff:
             self._events.popleft()
         if len(self._events) >= self.limit:

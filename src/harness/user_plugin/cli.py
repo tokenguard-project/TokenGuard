@@ -67,8 +67,9 @@ from src.harness.user_plugin.telemetry import (
 from src.harness.user_plugin.usage import (
     PRICE_VERSION,
     diff_usage,
-    estimate_cost_usd,
+    estimate_cost_dual,
     extract_session_usage,
+    get_usd_to_cny_rate,
 )
 
 DAEMON_LOG_FILENAME: str = "daemon.log"
@@ -676,9 +677,12 @@ def _cmd_status(state_dir: Path) -> tuple[int, dict[str, Any]]:
         "interventions": savings_summary["interventions"],
         "blocks": savings_summary["blocks"],
         "est_saved_tokens": savings_summary["est_saved_tokens"],
+        "est_saved_usd": savings_summary["est_saved_usd"],
+        "est_saved_cny": savings_summary["est_saved_cny"],
         "aux_tokens": savings_summary["aux_tokens"],
         "net_saved_tokens": savings_summary["net_saved_tokens"],
         "net_saved_usd": savings_summary["net_saved_usd"],
+        "net_saved_cny": savings_summary["net_saved_cny"],
         "log_path": savings_summary["log_path"],
     }
     payload = {
@@ -709,6 +713,12 @@ def _format_pill_usd(amount: float) -> str:
     if amount < 0:
         return f"-${abs(amount):.2f}"
     return f"${amount:.2f}"
+
+
+def _format_pill_cny(amount: float) -> str:
+    if amount < 0:
+        return f"-¥{abs(amount):.2f}"
+    return f"¥{amount:.2f}"
 
 
 def _format_status_pill(
@@ -752,10 +762,19 @@ def _format_status_pill(
     blocks = int(snap.get("blocks") or 0)
     net_tok = int(snap.get("net_saved_tokens") or 0)
     net_usd = float(snap.get("net_saved_usd") or 0.0)
+    raw_net_cny = snap.get("net_saved_cny")
+    if isinstance(raw_net_cny, (int, float)) and not isinstance(
+        raw_net_cny, bool
+    ):
+        cost_part = (
+            f"{_format_pill_usd(net_usd)}/{_format_pill_cny(float(raw_net_cny))}"
+        )
+    else:
+        cost_part = _format_pill_usd(net_usd)
     badge = (
         f"TG:{mode} | {blocks} blk"
         f" | {_format_compact_tokens(net_tok)} tok"
-        f" ({_format_pill_usd(net_usd)})"
+        f" ({cost_part})"
     )
     return badge, snap
 
@@ -900,18 +919,29 @@ def _build_session_report(
             else None
         )
         delta = diff_usage(current, baseline)
-        main_cost_usd, used_price_version = estimate_cost_usd(
+        main_cost_est = estimate_cost_dual(
             delta.model,
             input_tokens=delta.input_tokens,
             output_tokens=delta.output_tokens,
             cache_read_tokens=delta.cache_read_tokens,
             cache_write_tokens=delta.cache_write_tokens,
+            state_dir=state_dir,
             pricing_version=eff_price_version,
         )
+        main_cost_usd = main_cost_est.usd
+        main_cost_cny = main_cost_est.cny
+        used_price_version = main_cost_est.price_version
+        price_source = main_cost_est.price_source
+        matched_model = main_cost_est.matched_model
+        fx_rate = main_cost_est.usd_to_cny_rate
     else:
         delta = None
         main_cost_usd = None
+        main_cost_cny = None
         used_price_version = eff_price_version
+        price_source = "unknown"
+        matched_model = None
+        fx_rate = get_usd_to_cny_rate()
 
     proposed_count = sum(
         v
@@ -980,12 +1010,23 @@ def _build_session_report(
     gt_aux_in = sum(aux_in_vals) if aux_in_vals else None
     gt_aux_out = sum(aux_out_vals) if aux_out_vals else None
     gt_aux_cost = round(sum(aux_cost_vals), 8) if aux_cost_vals else None
+    gt_aux_cost_cny = (
+        round(gt_aux_cost * fx_rate, 8) if gt_aux_cost is not None else None
+    )
     if main_cost_usd is not None and gt_aux_cost is not None:
         total_cost_usd: float | None = round(main_cost_usd + gt_aux_cost, 8)
     elif main_cost_usd is not None:
         total_cost_usd = round(main_cost_usd, 8)
     else:
         total_cost_usd = None
+    total_cost_cny = (
+        round(total_cost_usd * fx_rate, 8)
+        if total_cost_usd is not None
+        else None
+    )
+    hs_fx = float(savings_summary.get("usd_to_cny_rate") or fx_rate)
+    hs_aux_cost_usd = float(savings_summary["aux_cost_usd"])
+    hs_aux_cost_cny = round(hs_aux_cost_usd * hs_fx, 8)
 
     return {
         "ok": True,
@@ -1000,16 +1041,23 @@ def _build_session_report(
             "est_saved_output_tokens": savings_summary["est_saved_output_tokens"],
             "est_saved_tokens": savings_summary["est_saved_tokens"],
             "est_saved_usd": savings_summary["est_saved_usd"],
+            "est_saved_cny": savings_summary["est_saved_cny"],
             "aux_input_tokens": savings_summary["aux_input_tokens"],
             "aux_output_tokens": savings_summary["aux_output_tokens"],
             "aux_tokens": savings_summary["aux_tokens"],
-            "aux_cost_usd": savings_summary["aux_cost_usd"],
+            "aux_cost_usd": hs_aux_cost_usd,
+            "aux_cost_cny": hs_aux_cost_cny,
             "net_saved_tokens": savings_summary["net_saved_tokens"],
             "net_saved_usd": savings_summary["net_saved_usd"],
+            "net_saved_cny": savings_summary["net_saved_cny"],
+            "usd_to_cny_rate": hs_fx,
         },
         "ground_truth": {
             "model": delta.model if delta is not None else None,
             "price_version": used_price_version,
+            "price_source": price_source,
+            "matched_model": matched_model,
+            "usd_to_cny_rate": fx_rate,
             "usage_coverage": (
                 delta.usage_coverage if delta is not None else "missing"
             ),
@@ -1028,10 +1076,13 @@ def _build_session_report(
             ),
             "total_tokens": delta.total_tokens if delta is not None else None,
             "main_cost_usd": main_cost_usd,
+            "main_cost_cny": main_cost_cny,
             "aux_input_tokens": gt_aux_in,
             "aux_output_tokens": gt_aux_out,
             "aux_cost_usd": gt_aux_cost,
+            "aux_cost_cny": gt_aux_cost_cny,
             "total_cost_usd": total_cost_usd,
+            "total_cost_cny": total_cost_cny,
             "event_count": len(sess_events),
             "proposed_count": proposed_count,
             "written_count": written_count,
@@ -1045,6 +1096,22 @@ def _fmt_opt_usd(val: Any) -> str:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return f"-${abs(val):.4f}" if val < 0 else f"${val:.4f}"
     return "n/a"
+
+
+def _fmt_opt_cny(val: Any) -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return f"-¥{abs(val):.4f}" if val < 0 else f"¥{val:.4f}"
+    return "n/a"
+
+
+def _fmt_opt_dual(usd: Any, cny: Any) -> str:
+    usd_str = _fmt_opt_usd(usd)
+    if usd_str == "n/a":
+        return "n/a"
+    cny_str = _fmt_opt_cny(cny)
+    if cny_str == "n/a":
+        return usd_str
+    return f"{usd_str} / {cny_str}"
 
 
 def _fmt_opt_int(val: Any) -> str:
@@ -1067,12 +1134,12 @@ def _format_session_report(report: Mapping[str, Any]) -> str:
         (
             f"   Tokens        : est_saved={int(hs.get('est_saved_tokens') or 0):,}"
             f" | aux={int(hs.get('aux_tokens') or 0):,}"
-            f" | net_saved={net_tok:+,} ({_fmt_opt_usd(hs.get('net_saved_usd'))})"
+            f" | net_saved={net_tok:+,} ({_fmt_opt_dual(hs.get('net_saved_usd'), hs.get('net_saved_cny'))})"
         ),
         (
             f"   Aux Overhead  : in={int(hs.get('aux_input_tokens') or 0):,}"
             f" out={int(hs.get('aux_output_tokens') or 0):,}"
-            f" cost={_fmt_opt_usd(hs.get('aux_cost_usd'))}"
+            f" cost={_fmt_opt_dual(hs.get('aux_cost_usd'), hs.get('aux_cost_cny'))}"
         ),
         "",
         "2. Native-Log Ground Truth",
@@ -1083,9 +1150,9 @@ def _format_session_report(report: Mapping[str, Any]) -> str:
             f" total={_fmt_opt_int(gt.get('total_tokens'))}"
         ),
         (
-            f"   Cost (USD)    : main={_fmt_opt_usd(gt.get('main_cost_usd'))}"
-            f" | aux={_fmt_opt_usd(gt.get('aux_cost_usd'))}"
-            f" | total={_fmt_opt_usd(gt.get('total_cost_usd'))}"
+            f"   Cost (USD/CNY): main={_fmt_opt_dual(gt.get('main_cost_usd'), gt.get('main_cost_cny'))}"
+            f" | aux={_fmt_opt_dual(gt.get('aux_cost_usd'), gt.get('aux_cost_cny'))}"
+            f" | total={_fmt_opt_dual(gt.get('total_cost_usd'), gt.get('total_cost_cny'))}"
         ),
         (
             f"   Deliveries    : proposed={int(gt.get('proposed_count') or 0)}"

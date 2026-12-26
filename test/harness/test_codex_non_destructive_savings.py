@@ -10,9 +10,9 @@ Verifies:
 3. Compound ``sed`` / ``cat`` read tracking blocks unmodified duplicate re-reads
    (``A.1``), preserves partial non-overlapping slice reads, rejects mutating
    compound commands, and allows re-reads immediately after ``apply_patch``.
-4. Empty-stdout ``rc=139`` crash-retry breaker allows attempts 1 & 2, blocks
-   blind 3rd retry (``B.1``), and immediately allows again after a file edit OR
-   flag change (e.g. ``-p no:capture``).
+4. Removed mislabeled ``B.1`` empty-stdout ``rc=139`` crash-retry bypass does
+   NOT fire on repeated ``pytest -q`` runs, while preserved Codex mega-dump
+   (#1) and Turn-1 steering (#2) guards remain active.
 5. 1-shot Codex mega-dump guard nudges ONCE on unbounded ``git diff`` and
    ``>= 3`` chained full-file dumps, records honest ``est_saved_tokens``, and
    ALWAYS allows a 2nd attempt (escape hatch) as well as scoped ``git diff
@@ -51,7 +51,6 @@ def _cfg(tmp_path: Path, **overrides: Any) -> PluginConfig:
         "api_key_env": "TOKENGUARD_TEST_MISSING_KEY",
         "semantic_mode_preference": "local_only",
         "mode": "active",
-        "preset": "W1-MATURE-V29",
     }
     base.update(overrides)
     return PluginConfig(**base)
@@ -515,7 +514,8 @@ def test_cat_multi_file_marks_all_files_read(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Empty-stdout rc=139 crash-retry breaker (B.1)
+# 4. Removed mislabeled B.1 crash-retry bypass does NOT fire (#3) while
+#    preserved #1/#2 Codex guards still work cleanly
 # ---------------------------------------------------------------------------
 
 
@@ -526,9 +526,25 @@ def test_empty_stdout_rc139_crash_retry_breaker_and_pivots(
     repo.mkdir()
     (repo / "test_mod.py").write_text("def test_ok(): pass\n", encoding="utf-8")
 
-    mgr = SessionManager(_cfg(tmp_path), environ={})
+    cfg = _cfg(tmp_path)
+    mgr = SessionManager(cfg, environ={})
     sid = "codex-rc139"
     cwd = str(repo)
+
+    # Preserved #2: Turn-1 concise steering still fires cleanly.
+    u1 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit",
+            sid,
+            cwd=cwd,
+            event_id="rc-u1",
+            prompt="Debug test_mod.py crash",
+        ),
+    )
+    u1_ctx = _codex_context(u1) or ""
+    assert "rg -n" in u1_ctx
+    assert "git diff --stat" in u1_ctx
 
     # Attempt 1: allowed, exits rc=139 with empty stdout/stderr.
     p1 = mgr.handle_wire_request(
@@ -558,7 +574,7 @@ def test_empty_stdout_rc139_crash_retry_breaker_and_pivots(
         ),
     )
 
-    # Attempt 2: allowed (only 1 prior failure), exits rc=139 again.
+    # Attempt 2: allowed, exits rc=139 again.
     p2 = mgr.handle_wire_request(
         "codex",
         _codex_hook(
@@ -586,7 +602,7 @@ def test_empty_stdout_rc139_crash_retry_breaker_and_pivots(
         ),
     )
 
-    # Attempt 3: blind identical retry with zero edits -> BLOCK_PRE (B.1)!
+    # Attempt 3: removed mislabeled B.1 blind_crash_retry bypass MUST NOT fire!
     p3 = mgr.handle_wire_request(
         "codex",
         _codex_hook(
@@ -599,14 +615,12 @@ def test_empty_stdout_rc139_crash_retry_breaker_and_pivots(
             tool_use_id="rc-3",
         ),
     )
-    assert _codex_permission(p3) == "deny"
+    assert _codex_permission(p3) != "deny"
     reason = _codex_specific(p3).get("permissionDecisionReason", "")
-    assert "B.1" in reason
-    assert "139" in reason
-    assert "-p no:capture" in reason or "faulthandler" in reason
-    validate_codex_0160_output(p3["body"], hook_event_name="PreToolUse")
+    assert "B.1" not in reason
+    assert "blind_crash_retry" not in reason
 
-    # Pivot A: changing flags (-p no:capture) -> IMMEDIATELY ALLOWED!
+    # Pivot A (flag change) and Pivot B (edit + re-run) remain allowed.
     p_pivot = mgr.handle_wire_request(
         "codex",
         _codex_hook(
@@ -621,7 +635,6 @@ def test_empty_stdout_rc139_crash_retry_breaker_and_pivots(
     )
     assert _codex_permission(p_pivot) != "deny"
 
-    # Pivot B: editing a file clears streak -> original `pytest -q` ALLOWED!
     patch_text = (
         "*** Begin Patch\n"
         "*** Update File: test_mod.py\n"
@@ -669,6 +682,45 @@ def test_empty_stdout_rc139_crash_retry_breaker_and_pivots(
         ),
     )
     assert _codex_permission(p_after_edit) != "deny"
+
+    # Preserved #1: 1-shot unbounded git diff mega-dump guard still fires once
+    # and allows the immediate retry escape hatch.
+    gd1 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PreToolUse",
+            sid,
+            cwd=cwd,
+            event_id="rc-gd-1",
+            tool_name="exec_command",
+            tool_input={"cmd": "git diff"},
+            tool_use_id="rc-7",
+        ),
+    )
+    assert _codex_permission(gd1) == "deny"
+    assert "git diff --stat" in _codex_specific(gd1)["permissionDecisionReason"]
+    validate_codex_0160_output(gd1["body"], hook_event_name="PreToolUse")
+
+    gd2 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PreToolUse",
+            sid,
+            cwd=cwd,
+            event_id="rc-gd-2",
+            tool_name="exec_command",
+            tool_input={"cmd": "git diff"},
+            tool_use_id="rc-8",
+        ),
+    )
+    assert _codex_permission(gd2) != "deny"
+
+    jsonl_lines = (
+        savings_jsonl_path(cfg.state_dir).read_text(encoding="utf-8").splitlines()
+    )
+    reasons = {json.loads(line).get("reason_code") for line in jsonl_lines}
+    assert "blind_crash_retry" not in reasons
+    assert "codex_unbounded_git_diff_guard" in reasons
 
 
 # ---------------------------------------------------------------------------

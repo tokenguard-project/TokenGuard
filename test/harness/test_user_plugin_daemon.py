@@ -30,7 +30,7 @@ from src.harness.user_plugin.daemon import (
 )
 from src.harness.user_plugin.policy import (
     FULL_PRESET,
-    LOCAL_ONLY_PRESET,
+    LOCAL_ONLY_V30_PRESET,
     V30_PRESET,
     resolve_policy,
 )
@@ -183,6 +183,135 @@ def _telemetry_text(state_dir: Path) -> str:
 def _telemetry_events(state_dir: Path) -> list[dict[str, Any]]:
     logger = TelemetryLogger(state_dir)
     return logger.read_events()
+
+
+@pytest.fixture
+def isolated_workspaces(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, Path]:
+    for name in (
+        "RQ4_ISOLATED_WORK_ROOT",
+        "RQ4_ISOLATED_WORK_PARENTS",
+        "RQ4_ISOLATED_SCRATCH_ROOT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    own = tmp_path / "live_work" / "A"
+    sibling = tmp_path / "live_work" / "B"
+    for workspace in (own, sibling):
+        workspace.mkdir(parents=True)
+        (workspace / "app.py").write_text("answer = 1\n", encoding="utf-8")
+    return own, sibling
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_changed_read_path_under_same_event_id_is_denied(
+    tmp_path: Path,
+    isolated_workspaces: tuple[Path, Path],
+    host: str,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    own, sibling = isolated_workspaces
+    event_factory = _claude_event if host == "claude" else _codex_event
+    tool, path_key = (
+        ("Read", "file_path") if host == "claude" else ("read_file", "path")
+    )
+
+    def read(workspace: Path) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            host,
+            event_factory(
+                "PreToolUse",
+                "workspace",
+                event_id=f"{host}:workspace:PreToolUse:read-1",
+                extra_payload={
+                    "turn_id": "turn-1",
+                    "cwd": str(own),
+                    "tool_name": tool,
+                    "tool_use_id": "read-1",
+                    "tool_input": {path_key: str(workspace / "app.py")},
+                },
+            ),
+        )
+
+    first = read(own)
+    first_output = first["body"]["output"] if host == "claude" else first["body"]
+    assert first_output == {}
+    assert read(own) == first
+
+    replay = read(sibling)
+    replay_output = replay["body"]["output"] if host == "claude" else replay["body"]
+    output = replay_output["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "outside your isolated workspace" in output["permissionDecisionReason"]
+
+
+@pytest.mark.parametrize("mode", ["active", "observe"])
+def test_observe_mode_preserves_workspace_deny_and_suppresses_ordinary_ban(
+    tmp_path: Path,
+    isolated_workspaces: tuple[Path, Path],
+    mode: str,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode=mode), environ={})
+    own, sibling = isolated_workspaces
+    mgr.handle_wire_request(
+        "claude",
+        _claude_event(
+            "UserPromptSubmit",
+            "workspace",
+            extra_payload={"cwd": str(own), "prompt": "Do not modify app.py."},
+        ),
+    )
+
+    def write(workspace: Path) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_event(
+                "PreToolUse",
+                "workspace",
+                extra_payload={
+                    "cwd": str(own),
+                    "tool_name": "Write",
+                    "tool_use_id": f"write-{workspace.name}",
+                    "tool_input": {
+                        "file_path": str(workspace / "app.py"),
+                        "content": "answer = 2\n",
+                    },
+                },
+            ),
+        )
+
+    ordinary = write(own)
+    isolation = write(sibling)
+    output = isolation["body"]["output"]["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "outside your isolated workspace" in output["permissionDecisionReason"]
+    if mode == "observe":
+        assert ordinary["body"]["output"] == {}
+        assert ordinary["delivery_ids"] == isolation["delivery_ids"] == []
+    else:
+        output = ordinary["body"]["output"]["hookSpecificOutput"]
+        assert output["permissionDecision"] == "deny"
+        assert "user constraint" in output["permissionDecisionReason"]
+
+
+def test_dsh_rechecks_same_attempt_when_cwd_changes(
+    tmp_path: Path,
+    isolated_workspaces: tuple[Path, Path],
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    own, sibling = isolated_workspaces
+    event = _dsh_event(
+        "tools/pre-execute", "workspace", "run-1", "main", str(own), "read-1"
+    )
+    event["tool_input"] = {"path": str(own / "app.py")}
+
+    first = mgr.handle_wire_request("dsh", event)
+    assert first["body"]["decision"] == "allow"
+
+    replay = mgr.handle_wire_request("dsh", {**event, "cwd": str(sibling)})
+    assert replay["body"]["decision"] == "deny"
+    assert "outside your isolated workspace" in replay["body"]["reason"]
 
 
 # ---------------------------------------------------------------------------
@@ -340,6 +469,69 @@ def test_subagent_start_correlates_across_claude_scopes(tmp_path: Path) -> None:
     assert staged.delegated_prompt == ""
 
 
+def test_subagent_dispatch_binds_one_child_and_enforces_parent_ban(
+    tmp_path: Path,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    target = tmp_path / "calc.py"
+    target.write_text("answer = 1\n", encoding="utf-8")
+
+    def send(session: str, event: str, **payload: Any) -> dict[str, Any]:
+        return mgr.handle_wire_request(
+            "claude",
+            _claude_event(
+                event, session, extra_payload={"cwd": str(tmp_path), **payload}
+            ),
+        )
+
+    send(
+        "parent",
+        "UserPromptSubmit",
+        prompt="Review the calculator. Don't edit calc.py.",
+    )
+    dispatch = {
+        "tool_name": "Agent",
+        "tool_use_id": "A",
+        "tool_input": {"prompt": "Review calc.py"},
+    }
+    send("parent", "PreToolUse", **dispatch)
+    dispatch_key = ("claude", DEFAULT_RUN_ID, "parent", "parent", "main", 0, "A")
+    for agent, expected in (("alice", "Review calc.py"), ("bob", "")):
+        send(
+            "child",
+            "SubagentStart",
+            agent_id=agent,
+            parent_session_id="parent",
+            parent_tool_use_id="A",
+        )
+        governor = mgr._scopes[
+            ("claude", DEFAULT_RUN_ID, "child", agent, 0)
+        ].session.governor
+        staged = governor._staged_levers
+        assert staged is not None
+        assert staged.delegated_prompt == expected
+        assert staged.is_subagent is bool(expected)
+    assert mgr.pending_subagent_prompts[dispatch_key].claimed_agent_id == "alice"
+
+    reply = send(
+        "child",
+        "PreToolUse",
+        agent_id="alice",
+        parent_session_id="parent",
+        tool_name="Write",
+        tool_use_id="child-write",
+        tool_input={"file_path": str(target), "content": "answer = 2\n"},
+    )
+    output = reply["body"]["output"]["hookSpecificOutput"]
+    assert output["permissionDecision"] == "deny"
+    assert "user constraint" in output["permissionDecisionReason"]
+    (delivery_id,) = reply["delivery_ids"]
+    alice = mgr._scopes[("claude", DEFAULT_RUN_ID, "child", "alice", 0)]
+    denial = alice.session.governor._deliveries[delivery_id]
+    assert denial.subtype == "E.2"
+    assert denial.action is InterventionAction.BLOCK_PRE
+
+
 def test_subagent_start_with_ambiguous_parent_tool_id_stays_unbound(
     tmp_path: Path,
 ) -> None:
@@ -480,6 +672,70 @@ def test_subagent_dispatch_cleanup_prevents_late_correlation(
     assert engine.delegated_prompt == ""
 
 
+@pytest.mark.parametrize("cleanup", ["PostToolUseFailure", "clear"])
+def test_consumed_dispatch_cleanup_is_scoped_to_affected_run(
+    tmp_path: Path,
+    cleanup: str,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    dispatch = {
+        "tool_name": "Agent",
+        "tool_use_id": "A",
+        "tool_input": {"prompt": "Review calc.py"},
+    }
+
+    for run in ("run-1", "run-2"):
+        pre = _claude_event("PreToolUse", "parent", extra_payload=dispatch)
+        mgr.handle_wire_request("claude", {**pre, "run_id": run})
+        start = _claude_event(
+            "SubagentStart",
+            "child",
+            parent_session_id="parent",
+            extra_payload={"agent_id": "alice", "parent_tool_use_id": "A"},
+        )
+        mgr.handle_wire_request("claude", {**start, "run_id": run})
+
+    first_scope_key = ("claude", "run-1", "parent", "main", 0)
+    sibling_scope_key = ("claude", "run-2", "parent", "main", 0)
+    first_key = ("claude", "run-1", "parent", "parent", "main", 0, "A")
+    sibling_key = ("claude", "run-2", "parent", "parent", "main", 0, "A")
+    first_agent = ("claude", "run-1", "parent", "alice")
+    sibling_agent = ("claude", "run-2", "parent", "alice")
+    first_scope = mgr._scopes[first_scope_key]
+    sibling_scope = mgr._scopes[sibling_scope_key]
+    assert first_scope.root_key == sibling_scope.root_key
+    pending = mgr.pending_subagent_prompts
+    confirmed = mgr._confirmed_subagent_by_agent_id
+    assert pending[first_key].consumed and pending[sibling_key].consumed
+    assert confirmed[first_agent] is pending[first_key]
+    sibling_entry = pending[sibling_key]
+    assert confirmed[sibling_agent] is sibling_entry
+
+    event = (
+        _claude_event("SessionStart", "parent", extra_payload={"source": "clear"})
+        if cleanup == "clear"
+        else _claude_event(
+            cleanup, "parent", extra_payload={**dispatch, "error": "Dispatch failed"}
+        )
+    )
+    mgr.handle_wire_request("claude", {**event, "run_id": "run-1"})
+
+    assert set(mgr.pending_subagent_prompts) == {sibling_key}
+    assert set(confirmed) == {sibling_agent}
+    assert confirmed[sibling_agent] is sibling_entry
+    assert mgr._scopes[sibling_scope_key] is sibling_scope
+    assert not sibling_scope.closed
+    if cleanup == "clear":
+        assert first_scope.closed
+        assert first_scope_key not in mgr._scopes
+        for run in ("run-1", "run-2"):
+            stop = _claude_event("Stop", "parent")
+            mgr.handle_wire_request("claude", {**stop, "run_id": run})
+        assert ("claude", "run-1", "parent", "main", 1) in mgr._scopes
+        assert mgr._scopes[sibling_scope_key] is sibling_scope
+        assert ("claude", "run-2", "parent", "main", 1) not in mgr._scopes
+
+
 @pytest.mark.parametrize("semantic_mode", ["local_only", "full"])
 def test_initial_policy_metadata_matches_default_v30_resolution(
     tmp_path: Path,
@@ -505,6 +761,30 @@ def test_initial_policy_metadata_matches_default_v30_resolution(
         resolved.policy_digest,
         resolved.resolved_base_preset,
     )
+
+
+def test_local_v30_preset_metadata_is_persisted_in_ledger_and_telemetry(
+    tmp_path: Path,
+) -> None:
+    cfg = _cfg(tmp_path, mode="active")
+    mgr = SessionManager(cfg, environ={})
+    session_id = "local-v30-policy"
+    mgr.handle_wire_request(
+        "claude", _claude_event("Stop", session_id, event_id="policy-stop")
+    )
+
+    state_dir = Path(cfg.state_dir)
+    ledger = json.loads((state_dir / "rq5_sessions.json").read_text(encoding="utf-8"))
+    hook_events = [
+        entry
+        for line in _telemetry_text(state_dir).splitlines()
+        if (entry := json.loads(line))["event_type"] == "hook_event"
+        and entry["session_id"] == session_id
+    ]
+    assert len(hook_events) == 1
+    for record in (ledger["sessions"][session_id], hook_events[0]):
+        assert record["effective_preset"] == "RQ5-V30-LOCAL"
+        assert record["resolved_base_preset"] == "W1-MATURE-V30"
 
 
 # ---------------------------------------------------------------------------
@@ -847,6 +1127,192 @@ def test_dsh_non_human_user_message_preserves_human_turn(
     )
 
 
+@pytest.mark.parametrize("host", ["claude", "dsh"])
+def test_non_human_permission_preserves_turn_and_host_write_deny(
+    tmp_path: Path,
+    host: str,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    session = "protected-config"
+    target = tmp_path / "config.yaml"
+    target.write_text("enabled: false\n", encoding="utf-8")
+
+    def prompt(text: str, message_id: str, **identity: Any) -> None:
+        payload = {
+            "cwd": str(tmp_path),
+            "turn_id": message_id,
+            "message_id": message_id,
+            **identity,
+        }
+        event = (
+            _claude_event(
+                "UserPromptSubmit", session, extra_payload={**payload, "prompt": text}
+            )
+            if host == "claude"
+            else {
+                **payload,
+                "event": "user/message",
+                "session_id": session,
+                "visible_text": text,
+            }
+        )
+        mgr.handle_wire_request(host, event)
+
+    prompt("Do not modify config.yaml.", "human")
+    scope = mgr._scopes[(host, DEFAULT_RUN_ID, session, "main", 0)]
+    root = mgr._roots[scope.root_key]
+    assert (scope.turn_index, scope.prompt_seq, root.turn_count) == (1, 1, 1)
+    identity = {"is_delegated": True} if host == "claude" else {"source": "system"}
+    prompt("You may edit config.yaml.", "non-human", **identity)
+    assert (scope.turn_index, scope.prompt_seq, root.turn_count) == (1, 1, 1)
+
+    content = "enabled: true\n"
+    if host == "claude":
+        response = mgr.handle_wire_request(
+            host,
+            _claude_event(
+                "PreToolUse",
+                session,
+                extra_payload={
+                    "cwd": str(tmp_path),
+                    "turn_id": "human",
+                    "tool_name": "Write",
+                    "tool_use_id": "write-config",
+                    "tool_input": {"file_path": str(target), "content": content},
+                },
+            ),
+        )
+        output = response["body"]["output"]["hookSpecificOutput"]
+        assert output["permissionDecision"] == "deny"
+        assert "user constraint" in output["permissionDecisionReason"]
+    else:
+        event = _dsh_event(
+            "tools/pre-execute",
+            session,
+            DEFAULT_RUN_ID,
+            "main",
+            str(tmp_path),
+            "write-config",
+        )
+        event.update(
+            turn_id="human",
+            tool_name="write",
+            tool_input={"path": str(target), "content": content},
+        )
+        response = mgr.handle_wire_request(host, event)
+        assert response["body"]["decision"] == "deny"
+        assert "user constraint" in response["body"]["reason"]
+
+
+@pytest.mark.parametrize("agent_id", ["alice", "main"])
+@pytest.mark.parametrize("event_name", ["user/message", "agent/pre-step"])
+def test_dsh_delegation_inherits_parent_ban_without_advancing_turns(
+    tmp_path: Path, agent_id: str, event_name: str
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    target = tmp_path / "calc.py"
+    target.write_text("answer = 1\n", encoding="utf-8")
+    cwd = str(tmp_path)
+    parent_event = {
+        "event": "user/message",
+        "session_id": "parent",
+        "agent_id": "main",
+        "cwd": cwd,
+        "turn_id": "parent-turn",
+        "message_id": "parent-prompt",
+        "visible_text": "Review the calculator. Don't edit calc.py.",
+    }
+    mgr.handle_wire_request("dsh", parent_event)
+    parent = mgr._scopes[("dsh", DEFAULT_RUN_ID, "parent", "main", 0)]
+    root = mgr._roots[parent.root_key]
+    assert (parent.turn_index, root.turn_count) == (1, 1)
+    parent_bans = parent.session.governor.active_standing_bans()
+    assert parent_bans
+
+    system_response = mgr.handle_wire_request(
+        "dsh",
+        {
+            **parent_event,
+            "message_id": "system-message",
+            "source": "system",
+            "visible_text": "You may edit calc.py.",
+        },
+    )
+    assert system_response["body"] == {}
+    assert parent.session.governor.active_standing_bans() == parent_bans
+
+    delegated_prompt = "Review the calculator API."
+    child_event = {
+        "event": event_name,
+        "session_id": "child",
+        "parent_session_id": "parent",
+        "agent_id": agent_id,
+        "cwd": cwd,
+        "turn_id": "child-turn",
+        "is_delegated": True,
+        "delegated_prompt": delegated_prompt,
+    }
+    if event_name == "user/message":
+        child_event.update(message_id="child-prompt", visible_text=delegated_prompt)
+    else:
+        child_event.update(step_id="child-step")
+    mgr.handle_wire_request("dsh", child_event)
+    child = mgr._scopes[("dsh", DEFAULT_RUN_ID, "child", agent_id, 0)]
+    child_governor = child.session.governor
+    staged = child_governor._staged_levers
+    assert staged is not None
+    assert staged.is_subagent
+    assert staged.delegated_prompt == delegated_prompt
+    assert child_governor.active_standing_bans() == parent_bans
+
+    # The child write relies on the ban already inherited at delegation.
+    for session, actor, turn in (
+        ("child", agent_id, "child-turn"),
+        ("parent", "main", "parent-turn"),
+    ):
+        write = _dsh_event(
+            "tools/pre-execute", session, DEFAULT_RUN_ID, actor, cwd, f"{session}-write"
+        )
+        write.update(
+            turn_id=turn,
+            tool_name="write",
+            tool_input={"path": str(target), "content": "answer = 2\n"},
+        )
+        response = mgr.handle_wire_request("dsh", write)
+        assert response["body"]["decision"] == "deny"
+        assert "user constraint" in response["body"]["reason"]
+
+    assert (parent.turn_index, root.turn_count, child.turn_index) == (1, 1, 0)
+
+
+def test_first_dsh_delegated_message_does_not_convert_main_to_subagent(
+    tmp_path: Path,
+) -> None:
+    mgr = SessionManager(_cfg(tmp_path, mode="active"), environ={})
+    response = mgr.handle_wire_request(
+        "dsh",
+        {
+            "event": "user/message",
+            "session_id": "unparented",
+            "agent_id": "main",
+            "cwd": str(tmp_path),
+            "message_id": "first",
+            "visible_text": "Review calc.py",
+            "is_delegated": True,
+        },
+    )
+
+    scope = mgr._scopes[("dsh", DEFAULT_RUN_ID, "unparented", "main", 0)]
+    governor = scope.session.governor
+    staged = governor._staged_levers
+    assert response["body"] == {}
+    assert scope.turn_index == 0
+    assert staged is not None
+    assert not staged.is_subagent
+    assert staged.delegated_prompt == ""
+    assert governor.active_standing_bans() == ()
+
+
 # ---------------------------------------------------------------------------
 # 6. /clear bumps generation
 # ---------------------------------------------------------------------------
@@ -1107,7 +1573,7 @@ def test_live_ipc_daemon_and_control_plane(tmp_path: Path) -> None:
         assert info["state_dir"] == str(state_dir)
         assert info["mode"] == "active"
         assert info["semantic_mode"] == "local_only"
-        assert info["effective_preset"] == LOCAL_ONLY_PRESET
+        assert info["effective_preset"] == LOCAL_ONLY_V30_PRESET
         assert daemon.is_running is True
 
         ping = send_control_request(state_dir, "ping")
