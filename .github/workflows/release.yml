@@ -1,23 +1,31 @@
-name: Release Third-Party Eval Packages (Win / macOS / Linux)
+name: Release Sourceless Binary Packages (Win / macOS arm64 & Intel / Linux)
 
 on:
   push:
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - "main"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to create/update (e.g. v0.3.1)"
+        description: "Release tag to build (e.g. v0.3.2 or v0.3.2-rc1)"
         required: true
-        default: "v0.3.1"
+        default: "v0.3.2"
         type: string
+      publish_release:
+        description: "Publish/update GitHub Release (leave false for branch dry-run testing)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-and-verify:
-    name: Build & Verify (${{ matrix.platform }})
+    name: Build & Verify Sourceless Binary (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -25,8 +33,10 @@ jobs:
         include:
           - platform: windows
             os: windows-latest
-          - platform: macos
+          - platform: macos-arm64
             os: macos-latest
+          - platform: macos-x64
+            os: macos-15-intel
           - platform: linux
             os: ubuntu-latest
 
@@ -46,12 +56,20 @@ jobs:
           cache: "pip"
           cache-dependency-path: requirements.txt
 
+      - name: Set up Node.js 20 (for minified DSH plugin bundle & runtime check)
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
       - name: Resolve release version
         id: ver
         shell: bash
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
+          elif [ "${{ github.event_name }}" = "pull_request" ]; then
+            BASE_VER="$(python -c 'import tomllib; print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')"
+            TAG="v${BASE_VER}-pr${{ github.event.pull_request.number }}"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
@@ -60,90 +78,36 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Resolved tag=${TAG}, version=${VERSION}"
 
-      - name: Install runtime and verification dependencies
+      - name: Install build, bundling, and verification dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt pytest ruff
+          pip install -r requirements.txt pyinstaller pytest ruff
+          npm install -g esbuild
 
       - name: Ruff lint check
         run: |
-          ruff check src/harness/user_plugin/ tools/eval_demo/ tools/build_eval_package.py
+          ruff check src/harness/user_plugin/ src/common/llm_client.py tools/eval_demo/ tools/build_eval_package.py tools/build_binary_release.py test/harness/test_binary_release.py
 
-      - name: Build and self-verify platform evaluation bundle
-        run: python -B tools/build_eval_package.py --version "${{ steps.ver.outputs.version }}" --platform "${{ matrix.platform }}" --verify --out-dir dist
-
-      - name: Run native Windows 3-host named-pipe E2E smoke test
-        if: matrix.platform == 'windows'
-        shell: pwsh
+      - name: Run release hygiene and binary-mode unit tests
         run: |
-          .\tools\eval_demo\win_e2e_smoke.ps1
+          python -m pytest -q test/harness/test_binary_release.py test/harness/test_eval_release_hygiene.py test/harness/test_install_scripts.py
 
-      - name: Verify clean Python 3.11 venv install & CLI from unpacked bundle (POSIX)
-        if: matrix.platform != 'windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          WORK_DIR="$(mktemp -d)"
-          tar -xzf "dist/tokenguard-eval-v${{ steps.ver.outputs.version }}-${{ matrix.platform }}.tar.gz" -C "$WORK_DIR"
-          BUNDLE_DIR="${WORK_DIR}/tokenguard-eval-v${{ steps.ver.outputs.version }}-${{ matrix.platform }}"
-          for req in README.md README_ZH.md assets/wechat-group-qr.jpg; do
-            test -s "${BUNDLE_DIR}/${req}" || { echo "Missing or empty required release asset: ${req}"; exit 1; }
-          done
-          python -m venv "${WORK_DIR}/venv"
-          "${WORK_DIR}/venv/bin/pip" install -q "$BUNDLE_DIR"
-          "${WORK_DIR}/venv/bin/tokenguard" --help > /dev/null
-          "${WORK_DIR}/venv/bin/tokenguard" status --state-dir "${WORK_DIR}/state" --json
-          "${WORK_DIR}/venv/bin/python" -B "${BUNDLE_DIR}/tools/eval_demo/run_demo.py" --json > /dev/null
-          "${WORK_DIR}/venv/bin/python" -B "${BUNDLE_DIR}/tools/eval_demo/run_ab_eval.py" --host protocol --json > /dev/null
-          rm -rf "$WORK_DIR"
+      - name: Build and end-to-end verify sourceless binary package
+        run: python -B tools/build_binary_release.py --version "${{ steps.ver.outputs.version }}" --platform "${{ matrix.platform }}" --verify --out-dir dist
 
-      - name: Verify clean Python 3.11 venv install & CLI from unpacked bundle (Windows)
-        if: matrix.platform == 'windows'
-        shell: pwsh
-        run: |
-          $workDir = Join-Path $env:TEMP ("tg_rel_verify_" + [guid]::NewGuid().ToString("N"))
-          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
-          try {
-            $zipPath = "dist\tokenguard-eval-v${{ steps.ver.outputs.version }}-windows.zip"
-            Expand-Archive -Path $zipPath -DestinationPath $workDir -Force
-            $bundleDir = Join-Path $workDir "tokenguard-eval-v${{ steps.ver.outputs.version }}-windows"
-            foreach ($req in @("README.md", "README_ZH.md", "assets\wechat-group-qr.jpg")) {
-              $reqPath = Join-Path $bundleDir $req
-              if (-not (Test-Path -LiteralPath $reqPath -PathType Leaf) -or ((Get-Item -LiteralPath $reqPath).Length -le 0)) {
-                throw "Missing or empty required release asset: $req"
-              }
-            }
-            $venvDir = Join-Path $workDir "venv"
-            python -m venv $venvDir
-            & "$venvDir\Scripts\pip.exe" install -q $bundleDir
-            & "$venvDir\Scripts\tokenguard.exe" --help | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "tokenguard --help failed" }
-            $stateDir = Join-Path $workDir "state"
-            & "$venvDir\Scripts\tokenguard.exe" status --state-dir $stateDir --json
-            if ($LASTEXITCODE -ne 0) { throw "tokenguard status failed" }
-            & "$venvDir\Scripts\python.exe" -B "$bundleDir\tools\eval_demo\run_demo.py" --json | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "run_demo.py failed" }
-            & "$venvDir\Scripts\python.exe" -B "$bundleDir\tools\eval_demo\run_ab_eval.py" --host protocol --json | Out-Null
-            if ($LASTEXITCODE -ne 0) { throw "run_ab_eval protocol failed" }
-          } finally {
-            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
-          }
-
-      - name: Build universal Python wheel (Linux runner)
-        if: matrix.platform == 'linux'
-        run: |
-          python -m pip wheel --no-deps -w dist .
-
-      - name: Upload platform release artifacts
+      - name: Upload sourceless platform release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-assets-${{ matrix.platform }}
-          path: dist/*
+          path: dist/tokenguard-v*
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     needs: build-and-verify
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
+    permissions:
+      contents: write
     runs-on: ubuntu-latest
 
     steps:
@@ -163,7 +127,7 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Download all platform release artifacts
+      - name: Download all platform sourceless artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: release-assets-*
@@ -185,45 +149,53 @@ jobs:
         shell: bash
         run: |
           cat <<EOF > release-notes.md
-          ## TokenGuard ${TAG} — Third-Party Evaluation Release (Windows / macOS / Linux)
+          ## TokenGuard ${TAG} — Standalone Binary Release (Win / macOS Apple Silicon & Intel / Linux, No Source Code)
 
-          Self-contained, deterministically packaged, CI-verified evaluation bundles for **Claude Code**, **Codex (CLI & Desktop)**, and **DSH**.
-          All 3 platform archives were built and verified natively on GitHub Actions (\`windows-latest\`, \`macos-latest\`, \`ubuntu-latest\`), including bilingual documentation (\`README.md\`, \`README_ZH.md\`, \`assets/wechat-group-qr.jpg\`), automated path-leak hygiene checks, clean Python 3.11 venv installation, dual-host protocol E2E, and Windows named-pipe E2E smoke tests.
+          Self-contained, compiled standalone binary bundles for **Claude Code**, **Codex (CLI & Desktop)**, and **DSH**.
+          **No Python installation required** and **zero source code files** (\`.py\` / \`.ts\`) are included in these archives.
+          All 4 platform bundles were built and verified natively on GitHub Actions (\`windows-latest\`, \`macos-latest\` Apple Silicon, \`macos-15-intel\` Intel Mac, \`ubuntu-latest\`) with full 3-host daemon, Claude + Codex multi-turn hook, live minified DSH plugin + bridge, upgrade-path, installer, path-leak, and lossless uninstall E2E checks.
 
           ### Highlights in ${TAG}
 
-          - **Bilingual READMEs & Community Asset**: Bundled English (\`README.md\`) and Simplified Chinese (\`README_ZH.md\`) guides plus \`assets/wechat-group-qr.jpg\`.
+          - **Sourceless Standalone Binaries (4 Native Builds)**: Ships precompiled \`bin/tokenguard\` + minified \`dsh-plugin/index.mjs\` for Windows x64, macOS Apple Silicon (\`arm64\`), macOS Intel (\`x86_64\`), and Linux x64 with zero \`.py\` / \`.ts\` source files and bundled TLS CA roots (\`certifi\`).
+          - **Bilingual Guides & Community Asset**: Includes English (\`README.md\`) and Simplified Chinese (\`README_ZH.md\`) guides plus \`assets/wechat-group-qr.jpg\`.
           - **Hardened V30 Non-Destructive Governance**: Deterministic \`B.1\`/\`C.1\`/\`C.2\`/\`E.2\` guards, scoped multi-turn ban lifting, Codex Desktop/CLI auto-trusted hooks, and dual-currency USD/CNY conservative savings reporting with live 3-host pricing sync.
-          - **Deterministic Packaging & Runner Hardening**: Cross-platform deterministic archive permissions, automated text-file path-leak scanning, UTF-8 safe evaluation subprocesses, and strict turn/aux-token accounting in \`run_ab_eval.py\`.
 
           ### Downloads
 
           | Platform | Asset | Quick Start |
           | :--- | :--- | :--- |
-          | **Windows** | \`tokenguard-eval-v${VERSION}-windows.zip\` | Extract ZIP → \`.\install.ps1\` |
-          | **macOS** | \`tokenguard-eval-v${VERSION}-macos.zip\` / \`.tar.gz\` | Extract → \`./install.sh\` |
-          | **Linux** | \`tokenguard-eval-v${VERSION}-linux.tar.gz\` | \`tar -xzf ...\` → \`./install.sh\` |
-          | **Universal Wheel** | \`tokenguard-${VERSION}-py3-none-any.whl\` | \`pip install tokenguard-${VERSION}-py3-none-any.whl\` |
+          | **Windows (x64)** | \`tokenguard-v${VERSION}-windows.zip\` | Extract ZIP → \`.\install.ps1\` |
+          | **macOS (Apple Silicon / M1–M4)** | \`tokenguard-v${VERSION}-macos-arm64.tar.gz\` / \`.zip\` | Extract → \`./install.sh\` |
+          | **macOS (Intel / x86_64)** | \`tokenguard-v${VERSION}-macos-x64.tar.gz\` / \`.zip\` | Extract → \`./install.sh\` |
+          | **Linux (x64)** | \`tokenguard-v${VERSION}-linux.tar.gz\` | \`tar -xzf ...\` → \`./install.sh\` |
           | **Checksums** | \`SHA256SUMS.txt\` | \`sha256sum -c SHA256SUMS.txt\` |
 
-          ### Built-in Evaluation Commands (Isolated, Never Touches User Configs)
+          > **macOS note**: \`./install.sh\` automatically clears the browser download quarantine attribute on \`bin/\` and \`dsh-plugin/\`. If you invoke \`./bin/tokenguard\` before running \`./install.sh\`, run \`xattr -dr com.apple.quarantine .\` once.
+
+          ### Everyday Commands (Silent Background Mode)
 
           \`\`\`bash
-          # Offline Claude Code + Codex real daemon/hook protocol E2E
-          python -B tools/eval_demo/run_ab_eval.py --host protocol
+          # Watch silent savings log
+          ./bin/tokenguard savings --watch
 
-          # Live paired multi-turn A/B on Codex or Claude Code
-          python -B tools/eval_demo/run_ab_eval.py --host codex
-          python -B tools/eval_demo/run_ab_eval.py --host claude
+          # Compact status pill
+          ./bin/tokenguard status --pill
+
+          # Run 3-host health check
+          ./bin/tokenguard doctor
+
+          # Cleanly stop and restore original host configs
+          ./install.sh --uninstall
           \`\`\`
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" release-assets/* --clobber
-            gh release edit "$TAG" --title "TokenGuard ${TAG} (Win / macOS / Linux)" --notes-file release-notes.md
+            gh release edit "$TAG" --title "TokenGuard ${TAG} (Win / macOS arm64 & Intel / Linux Binary)" --notes-file release-notes.md
           else
             gh release create "$TAG" release-assets/* \
-              --title "TokenGuard ${TAG} (Win / macOS / Linux)" \
+              --title "TokenGuard ${TAG} (Win / macOS arm64 & Intel / Linux Binary)" \
               --notes-file release-notes.md \
               --target "${GITHUB_SHA}"
           fi

@@ -253,7 +253,11 @@ function positiveInteger(value: string | undefined): number | null {
 
 function repoRoot(): string {
   try {
-    return fileURLToPath(new URL("../../../", import.meta.url));
+    const here = new URL(import.meta.url);
+    const rel = here.pathname.replace(/\\/g, "/").endsWith("/dsh-plugin/index.mjs")
+      ? "../"
+      : "../../../";
+    return fileURLToPath(new URL(rel, here));
   } catch {
     return process.cwd();
   }

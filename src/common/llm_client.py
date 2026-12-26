@@ -26,9 +26,11 @@ LLM 供应商，从 ``LLM_PROVIDERS`` 注册表读取 API key / base_url / model
 """
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import logging
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -60,19 +62,24 @@ def _load_repo_config() -> Any:
 
     try:
         # This file lives at src/common/llm_client.py → parents[2] = repo root.
-        repo_root = Path(__file__).resolve().parents[2]
-        cfg_path = repo_root / "config.py"
-        if not cfg_path.is_file():
-            _REPO_CONFIG_CACHE = None
-            return None
-        spec = importlib.util.spec_from_file_location("_repo_config_llm_client", cfg_path)
-        if spec is None or spec.loader is None:
-            _REPO_CONFIG_CACHE = None
-            return None
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)  # type: ignore[union-attr]
-        _REPO_CONFIG_CACHE = module
-        return module
+        resolved_parents = Path(__file__).resolve().parents
+        if len(resolved_parents) > 2:
+            cfg_path = resolved_parents[2] / "config.py"
+            if cfg_path.is_file():
+                spec = importlib.util.spec_from_file_location(
+                    "_repo_config_llm_client", cfg_path
+                )
+                if spec is not None and spec.loader is not None:
+                    module = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(module)  # type: ignore[union-attr]
+                    _REPO_CONFIG_CACHE = module
+                    return module
+        if getattr(sys, "frozen", False):
+            module = importlib.import_module("config")
+            _REPO_CONFIG_CACHE = module
+            return module
+        _REPO_CONFIG_CACHE = None
+        return None
     except Exception:  # noqa: BLE001 — config optional; env-only is valid
         _REPO_CONFIG_CACHE = None
         return None

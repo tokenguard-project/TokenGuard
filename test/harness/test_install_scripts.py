@@ -261,29 +261,29 @@ def test_install_ps1_structure_and_flag_parity() -> None:
 
 
 def test_readme_hygiene_and_required_sections() -> None:
-    assert README_MD.is_file()
-    text = README_MD.read_text(encoding="utf-8")
+    readme_zh = REPO_ROOT / "README_ZH.md"
+    per_doc_desktop = {
+        README_MD: "Codex Desktop",
+        readme_zh: "Codex 桌面端",
+    }
+    for doc_path, desktop_label in per_doc_desktop.items():
+        assert doc_path.is_file(), f"Missing {doc_path.name}"
+        text = doc_path.read_text(encoding="utf-8")
 
-    # Never echo raw API keys in README.
-    assert not re.search(r"sk-[A-Za-z0-9]{16,}", text)
+        # Never echo raw API keys in README files.
+        assert not re.search(r"sk-[A-Za-z0-9]{16,}", text)
 
-    for required in (
-        "内置默认 DeepSeek Key",
-        "DEEPSEEK_API_KEY",
-        "./install.sh",
-        ".\\install.ps1",
-        "--trust-codex-hooks",
-        "Codex Desktop",
-        "Settings -> Hooks",
-        "--dangerously-bypass-hook-trust",
-        "tokenguard savings --watch",
-        "tail -f ~/.tokenguard/savings.log",
-        "tokenguard status --pill",
-        "tokenguard report --session",
-        "tokenguard export-rq5 --out ./export",
-        "tokenguard set-mode off",
-        "./install.sh --uninstall",
-        "EVALUATION.md",
-        "python -B tools/eval_demo/run_demo.py --json",
-    ):
-        assert required in text, f"Missing {required!r} in README.md"
+        for required in (
+            "./install.sh",
+            ".\\install.ps1",
+            "--trust-codex-hooks",
+            desktop_label,
+            "tokenguard savings --watch",
+            "tail -f ~/.tokenguard/savings.log",
+            "tokenguard status --pill",
+            "tokenguard report --session",
+            "./install.sh --uninstall",
+            "EVALUATION.md",
+            "assets/wechat-group-qr.jpg",
+        ):
+            assert required in text, f"Missing {required!r} in {doc_path.name}"

@@ -635,7 +635,9 @@ class LightweightBalanceLoop:
                 reason="balance correction is disabled; the original block stands",
             )
         if gate_decision is not None:
-            if norm_decision_id is not None or norm_batch_id is not None:
+            if balance_enabled and (
+                norm_decision_id is not None or norm_batch_id is not None
+            ):
                 window = self._window_for(session_id, turn_id, policy_revision)
                 window.record_decision(norm_decision_id, norm_batch_id)
             return gate_decision

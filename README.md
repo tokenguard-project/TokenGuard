@@ -12,8 +12,8 @@ Stop wasted tool loops, redundant operations, instruction drift, and unnecessary
 
 <p>
   <img alt="Supported Agents" src="https://img.shields.io/badge/Agents-Claude%20Code%20%7C%20Codex%20%7C%20DSH-0f766e?style=flat-square" />
-  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-2563eb?style=flat-square" />
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square" />
+  <img alt="Platforms" src="https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20(arm64%20%26%20Intel)%20%7C%20Linux-2563eb?style=flat-square" />
+  <img alt="Standalone Binary" src="https://img.shields.io/badge/Install-Standalone%20Binary%20(No%20Python)-3776ab?style=flat-square" />
   <img alt="Non-Intrusive" src="https://img.shields.io/badge/Design-Zero%20Output%20Truncation-16a34a?style=flat-square" />
 </p>
 
@@ -57,18 +57,21 @@ TokenGuard runs silently behind your agent's native hooks, intervening only when
 
 ## Quick Start
 
-**Prerequisite:** Python **3.11+**
+**No Python installation required.** Official releases ship precompiled standalone binaries with zero source files and a built-in DeepSeek evaluation key (override anytime via `DEEPSEEK_API_KEY`).
 
 ### 1. Download & Extract
 
-Download the `v0.3.1` release package for your platform from [GitHub Releases](../../releases):
+Download the `v0.3.2` standalone binary archive for your OS and CPU architecture from [GitHub Releases](../../releases):
 
-- **Windows**: `tokenguard-eval-v0.3.1-windows.zip`
-- **macOS**: `tokenguard-eval-v0.3.1-macos.zip` or `tokenguard-eval-v0.3.1-macos.tar.gz`
-- **Linux**: `tokenguard-eval-v0.3.1-linux.tar.gz`
-- **Python Wheel (optional)**: `tokenguard-0.3.1-py3-none-any.whl`
+| Platform | Architecture | Release Asset |
+| :--- | :--- | :--- |
+| **Windows** | x64 | `tokenguard-v0.3.2-windows.zip` |
+| **macOS (Apple Silicon)** | arm64 (M1–M4) | `tokenguard-v0.3.2-macos-arm64.tar.gz` or `.zip` |
+| **macOS (Intel)** | x86_64 | `tokenguard-v0.3.2-macos-x64.tar.gz` or `.zip` |
+| **Linux** | x64 | `tokenguard-v0.3.2-linux.tar.gz` |
+| **Checksums** | All | `SHA256SUMS.txt` |
 
-Extract the archive and open a terminal in the extracted folder.
+Extract the archive and open a terminal inside the extracted folder.
 
 ### 2. One-Command Install
 
@@ -88,22 +91,42 @@ Extract the archive and open a terminal in the extracted folder.
 .\install.ps1 --hosts claude,codex,dsh
 ```
 
-The installer sets up TokenGuard, registers hooks for your detected agents (with Codex hooks trusted automatically), starts the background service, and runs `tokenguard doctor`. If you use **Codex Desktop**, restart the app or open a new session so it loads the newly registered hooks.
+The installer wires up the bundled binary (`bin/tokenguard` / `bin\tokenguard.exe`), registers hooks for your detected agents (enabling `--trust-codex-hooks` automatically; pass `--no-trust-codex-hooks` to opt out), starts the background daemon, and runs a 3-host `doctor` check.
 
-*(Optional — installing directly from the wheel:)*
+Common installer flags (supported by both `install.sh` and `install.ps1`):
 
-```bash
-pip install tokenguard-0.3.1-py3-none-any.whl
-tokenguard install --hosts claude,codex,dsh --trust-codex-hooks --start
-```
+| Flag | Purpose |
+| :--- | :--- |
+| `--hosts claude,codex,dsh` | Select target agents (auto-detected by default; falls back to all 3) |
+| `--no-trust-codex-hooks` | Skip auto-writing Codex hook trust entries (enabled by default) |
+| `--state-dir <dir>` | Custom state and log directory (default: `~/.tokenguard`) |
+| `--dry-run` | Print planned commands without modifying any files |
+| `--uninstall` | Stop the background daemon and losslessly remove TokenGuard hooks |
+
+- **Codex Desktop**: Restart Codex Desktop or open a new session after installation so the newly registered hooks take effect.
+- **macOS Gatekeeper**: `./install.sh` clears the browser download quarantine flag on `bin/` and `dsh-plugin/` automatically. If you run `./bin/tokenguard` before `./install.sh`, run `xattr -dr com.apple.quarantine .` once.
+- **CLI on `PATH` (optional)**: Add the extracted `bin/` folder to your `PATH` to invoke `tokenguard` directly from any directory; otherwise prefix commands below with `./bin/tokenguard` (macOS/Linux) or `.\bin\tokenguard.exe` (Windows).
 
 ### 3. Verify
 
 ```bash
+./bin/tokenguard doctor
+# Or, if bin/ is on PATH:
 tokenguard doctor
 ```
 
-That's it. Open Claude Code, Codex (CLI or Desktop), or DSH and work as usual.
+Open Claude Code, Codex (CLI or Desktop), or DSH and work as usual. TokenGuard runs silently in the background with no UI.
+
+<details>
+<summary><strong>Installing from source (developers &amp; evaluators, requires Python 3.11+)</strong></summary>
+
+```bash
+pip install -e .
+tokenguard install --hosts claude,codex,dsh --trust-codex-hooks --start
+tokenguard doctor
+```
+
+</details>
 
 ---
 
@@ -195,7 +218,8 @@ tokenguard report --session <session-id>
 | `tokenguard savings` | View activity breakdown and conservative estimated token savings. |
 | `tokenguard savings --watch` | Stream live intervention and savings logs in real time. |
 | `tokenguard report --session <id>` | Inspect a single session's estimated savings alongside host session usage. |
-| `tokenguard start` / `tokenguard stop` | Manually start or pause the background service. |
+| `tokenguard set-mode <active\|observe\|off>` | Switch between active governance, passive observe mode, or instant off mode. |
+| `tokenguard start` / `tokenguard stop` | Manually start or stop the background service. |
 | `tokenguard uninstall` | Cleanly remove TokenGuard hooks while preserving all other user settings. |
 
 To uninstall cleanly at any time:
@@ -218,7 +242,8 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.tokenguard"   # optional: remove 
 
 - **Zero Telemetry** — No usage analytics or source repositories are collected or uploaded.
 - **Redacted Local Logs** — All local logs under `~/.tokenguard/` are redacted and restricted to the current user.
-- **Safe Config Changes** — Existing agent hooks, comments, and unrelated settings are never overwritten or deleted.
+- **Local-Only IPC** — Hook-to-daemon communication uses local Unix domain sockets (`0600`) on macOS/Linux and local Windows named pipes.
+- **Safe Config Changes & Backups** — Automatic backups are created before updating `~/.claude/settings.json`, `~/.codex/hooks.json`, `~/.codex/config.toml`, or `~/.dsh/cordis.patch.yml`; existing hooks, comments, and unrelated settings are never overwritten or deleted.
 - **Fail-Open by Default** — If the background service is stopped or busy, your coding agent continues normally without interruption.
 
 ---
@@ -252,6 +277,6 @@ Scan the QR code with WeChat to join the **TokenGuard Technical Community Group*
 
 ## Distribution & Support
 
-- **Downloads & Updates**: [GitHub Releases](../../releases) (Windows, macOS, and Linux release packages, Python wheel, and `SHA256SUMS.txt`).
-- **Reproducible Evaluation**: See [`EVALUATION.md`](./EVALUATION.md) for the bundled multi-turn evaluation guide.
-- **Bug Reports & Feedback**: Open an issue with your OS, agent version, and the redacted output of `tokenguard doctor --json`.
+- **Downloads & Updates**: [GitHub Releases](../../releases) — standalone binary archives for Windows (x64), macOS (Apple Silicon `arm64` & Intel `x86_64`), and Linux (x64), plus `SHA256SUMS.txt`.
+- **Reproducible Evaluation**: See [`EVALUATION.md`](./EVALUATION.md) for the multi-turn evaluation guide and binary-release build/verification steps.
+- **Bug Reports & Feedback**: Open an issue with your OS, CPU architecture, agent version, and the redacted output of `tokenguard doctor --json`.

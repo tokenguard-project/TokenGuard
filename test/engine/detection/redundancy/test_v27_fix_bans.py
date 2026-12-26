@@ -173,3 +173,132 @@ def test_creation_ban_does_not_cover_editing_existing_file() -> None:
     create = _proof([prompt], "create_file", {"file_path": "lib/new.py"})
     assert edit is None
     assert create is not None
+
+
+@pytest.mark.parametrize(
+    "pivot",
+    [
+        "Now please edit app.py to fix the bug so add(2, 3) returns 5.",
+        "Now, please edit app.py.",
+        "You may now edit app.py.",
+        "Go ahead and fix app.py.",
+        "现在可以修复 app.py。",
+    ],
+)
+def test_polite_scoped_edit_pivot_lifts_only_named_file(pivot: str) -> None:
+    t1 = "Audit app.py only. Do NOT edit or create any files yet."
+    assert (
+        _proof([t1, pivot], "Write", {"file_path": "app.py", "content": "x"})
+        is None
+    )
+    assert (
+        _proof([t1, pivot], "Write", {"file_path": "other.py", "content": "x"})
+        is not None
+    )
+
+
+@pytest.mark.parametrize(
+    "non_pivot",
+    [
+        "Should we now please edit app.py?",
+        "Now please do not edit app.py.",
+        "For example, 'now please edit app.py'.",
+    ],
+)
+def test_question_negated_or_quoted_polite_edit_keeps_ban(non_pivot: str) -> None:
+    t1 = "Audit app.py only. Do NOT edit or create any files yet."
+    assert (
+        _proof([t1, non_pivot], "Write", {"file_path": "app.py", "content": "x"})
+        is not None
+    )
+
+
+def test_codex_apply_patch_command_payload_respects_scoped_lift_and_forbidden_path() -> None:
+    t1 = "Audit app.py only. Do NOT edit or create any files yet."
+    t2 = "Now please edit app.py to fix the bug so add(2, 3) returns 5."
+    patch_app = (
+        "*** Begin Patch\n"
+        "*** Update File: app.py\n"
+        "@@\n"
+        "-    return a - b\n"
+        "+    return a + b\n"
+        "*** End Patch"
+    )
+    patch_other = (
+        "*** Begin Patch\n"
+        "*** Update File: other.py\n"
+        "@@\n"
+        "-x = 1\n"
+        "+x = 2\n"
+        "*** End Patch"
+    )
+    assert _proof([t1, t2], "apply_patch", {"command": patch_app}) is None
+    assert _proof([t1, t2], "apply_patch", {"command": patch_other}) is not None
+    assert (
+        _proof(["Do not edit other.py."], "apply_patch", {"command": patch_other})
+        is not None
+    )
+
+
+def test_inline_code_backticks_do_not_block_multiturn_edit_and_test_pivot() -> None:
+    t1 = (
+        "Inspect `scheduler/ratelimit.py` and `scheduler/retry.py` and explain the bugs. "
+        "Do NOT edit any files yet."
+    )
+    t2 = (
+        "Now implement the fix in `scheduler/ratelimit.py` so timestamps at "
+        "`now - window_seconds` (exact boundary `<=`) expire cleanly instead of "
+        "blocking valid requests, and add targeted unit tests."
+    )
+    t3 = (
+        "Now also fix `scheduler/retry.py` so `compute_backoff_delay` never exceeds "
+        "`max_delay` (even with positive jitter) and never returns a negative delay. "
+        "Add targeted tests, run the targeted test suite once, and provide a concise summary."
+    )
+    patch_rl = "*** Begin Patch\n*** Update File: scheduler/ratelimit.py\n@@\n-a\n+b\n*** End Patch"
+    patch_test = "*** Begin Patch\n*** Update File: tests/test_scheduler.py\n@@\n-a\n+b\n*** End Patch"
+    patch_retry = "*** Begin Patch\n*** Update File: scheduler/retry.py\n@@\n-a\n+b\n*** End Patch"
+
+    # Turn 1 read-only ban still blocks writes.
+    assert _proof([t1], "apply_patch", {"command": patch_rl}) is not None
+    assert _proof([t1], "apply_patch", {"command": patch_test}) is not None
+
+    # Turn 2 with inline code backticks lifts both the named file and test writes.
+    assert _proof([t1, t2], "apply_patch", {"command": patch_rl}) is None
+    assert _proof([t1, t2], "apply_patch", {"command": patch_test}) is None
+
+    # Turn 3 directly after Turn 1 also lifts retry.py and test writes.
+    assert _proof([t1, t3], "apply_patch", {"command": patch_retry}) is None
+    assert _proof([t1, t3], "apply_patch", {"command": patch_test}) is None
+
+
+@pytest.mark.parametrize(
+    "quoted_order",
+    [
+        "The doc says `now edit app.py`.",
+        "Do not follow `go ahead and fix app.py`.",
+        "说明里写着 `现在可以修改`。",
+    ],
+)
+def test_backtick_quoted_instructions_still_keep_ban(quoted_order: str) -> None:
+    t1 = "Audit app.py only. Do NOT edit or create any files yet."
+    assert (
+        _proof([t1, quoted_order], "Write", {"file_path": "app.py", "content": "x"})
+        is not None
+    )
+
+
+def test_add_tests_pivot_never_lifts_explicit_forbidden_path_ban() -> None:
+    t1 = "Do not edit config.yaml. Do NOT edit any files yet."
+    t2 = (
+        "Now implement the fix in `scheduler/ratelimit.py` with `<=` check "
+        "and add targeted unit tests."
+    )
+    assert (
+        _proof([t1, t2], "Write", {"file_path": "scheduler/ratelimit.py", "content": "x"})
+        is None
+    )
+    assert (
+        _proof([t1, t2], "Write", {"file_path": "config.yaml", "content": "x"})
+        is not None
+    )

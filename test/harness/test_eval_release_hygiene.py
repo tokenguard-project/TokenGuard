@@ -313,7 +313,8 @@ def test_build_eval_package_supports_windows_macos_linux_platforms(
     assert mac["tar_gz"] is not None and Path(mac["tar_gz"]).is_file()
     assert mac["zip"] is not None and Path(mac["zip"]).is_file()
 
-    # If in full repo, validate GitHub Release workflow YAML and 3-OS matrix.
+    # If in full repo, validate GitHub Release workflow YAML and 4-target matrix
+    # (Windows, macOS arm64, macOS Intel x64, Linux).
     wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
     if wf_path.is_file():
         import yaml
@@ -323,7 +324,7 @@ def test_build_eval_package_supports_windows_macos_linux_platforms(
             "include"
         ]
         platforms = {entry["platform"] for entry in matrix_entries}
-        assert platforms == {"windows", "macos", "linux"}
+        assert platforms == {"windows", "macos-arm64", "macos-x64", "linux"}
 
 
 def test_build_eval_package_path_leak_scanner_catches_all_patterns(

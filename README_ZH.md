@@ -2,7 +2,7 @@
 
 # TokenGuard
 
-**面向 AI 编程智能体的静默运行时省 Token 插件。**
+**面向 AI 编程 agent 的静默运行时省 Token 插件。**
 
 在不截断工具输出、不打断日常开发流程的前提下，自动拦下无效重试、空操作编辑、指令偏离与冗余子代理派发。
 
@@ -12,8 +12,8 @@
 
 <p>
   <img alt="支持工具" src="https://img.shields.io/badge/支持工具-Claude%20Code%20%7C%20Codex%20%7C%20DSH-0f766e?style=flat-square" />
-  <img alt="支持平台" src="https://img.shields.io/badge/支持平台-Windows%20%7C%20macOS%20%7C%20Linux-2563eb?style=flat-square" />
-  <img alt="Python" src="https://img.shields.io/badge/Python-3.11%2B-3776ab?style=flat-square" />
+  <img alt="支持平台" src="https://img.shields.io/badge/支持平台-Windows%20%7C%20macOS%20(arm64%20%26%20Intel)%20%7C%20Linux-2563eb?style=flat-square" />
+  <img alt="独立二进制" src="https://img.shields.io/badge/部署方式-独立二进制%20(免%20Python)-3776ab?style=flat-square" />
   <img alt="无感设计" src="https://img.shields.io/badge/设计原则-零输出截断-16a34a?style=flat-square" />
 </p>
 
@@ -37,7 +37,7 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 ## 核心亮点
 
 - **开箱即用** — 一次安装即可静默生效，无需额外账号或繁琐配置，不改变你现有的编程习惯。
-- **零输出截断** — 绝不折叠、改写或隐藏终端日志与文件内容，智能体始终看到完整原始输出。
+- **零输出截断** — 绝不折叠、改写或隐藏终端日志与文件内容，编程 agent 始终看到完整原始输出。
 - **多轮上下文感知** — 持续追踪当前任务目标与约束条件；当你后续说“行，开始修吧”时自动顺滑放开对应限制。
 - **原生覆盖 Subagent 与 Agent Team** — 让派发出的子代理同样保持任务对齐，并将子代理活动纳入统一统计。
 - **无感与故障自动放行（Fail-Open）** — 极轻量后台运行；任何超时或异常均自动放行，绝不卡死你的编程助手。
@@ -57,16 +57,19 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 
 ## 快速开始
 
-**环境要求：** Python **3.11+**
+**无需安装 Python。** 正式发行版提供预编译独立可执行文件，不包含源码文件，且内置可用的 DeepSeek 评估密钥（可随时通过 `DEEPSEEK_API_KEY` 覆盖）。
 
 ### 1. 下载并解压
 
-前往 [GitHub Releases](../../releases) 下载对应平台的 `v0.3.1` 发布包：
+前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.3.2` 独立二进制压缩包：
 
-- **Windows**：`tokenguard-eval-v0.3.1-windows.zip`
-- **macOS**：`tokenguard-eval-v0.3.1-macos.zip` 或 `tokenguard-eval-v0.3.1-macos.tar.gz`
-- **Linux**：`tokenguard-eval-v0.3.1-linux.tar.gz`
-- **Python Wheel（可选）**：`tokenguard-0.3.1-py3-none-any.whl`
+| 平台 | 架构 | 发布包文件名 |
+| :--- | :--- | :--- |
+| **Windows** | x64 | `tokenguard-v0.3.2-windows.zip` |
+| **macOS（Apple Silicon）** | arm64（M1–M4） | `tokenguard-v0.3.2-macos-arm64.tar.gz` 或 `.zip` |
+| **macOS（Intel）** | x86_64 | `tokenguard-v0.3.2-macos-x64.tar.gz` 或 `.zip` |
+| **Linux** | x64 | `tokenguard-v0.3.2-linux.tar.gz` |
+| **校验文件** | 全部平台 | `SHA256SUMS.txt` |
 
 解压压缩包，并在解压后的目录中打开终端。
 
@@ -88,22 +91,42 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 .\install.ps1 --hosts claude,codex,dsh
 ```
 
-安装脚本会自动完成包安装、为已检测到的编程工具注册 Hook（默认自动信任 Codex Hook）、启动后台服务并运行 `tokenguard doctor`。如果使用 **Codex 桌面端**，安装完成后重启应用或开启一个新会话即可生效。
+安装脚本会自动调用包内独立二进制文件（`bin/tokenguard` / `bin\tokenguard.exe`），为已检测到的编程工具注册 Hook（默认开启 `--trust-codex-hooks`，如需跳过可传 `--no-trust-codex-hooks`），启动后台服务并运行 `doctor` 连通性检查。
 
-*（可选：直接使用 Wheel 安装）*
+常用可选参数（`install.sh` 与 `install.ps1` 均支持）：
 
-```bash
-pip install tokenguard-0.3.1-py3-none-any.whl
-tokenguard install --hosts claude,codex,dsh --trust-codex-hooks --start
-```
+| 参数 | 说明 |
+| :--- | :--- |
+| `--hosts claude,codex,dsh` | 指定目标工具（默认自动检测，未检测到时回退安装全部 3 个工具） |
+| `--no-trust-codex-hooks` | 跳过自动写入 Codex Hook 信任项（默认自动开启） |
+| `--state-dir <dir>` | 自定义状态与日志目录（默认 `~/.tokenguard`） |
+| `--dry-run` | 仅打印将执行的命令，不修改任何文件 |
+| `--uninstall` | 停止后台守护进程并无损移除所有工具 Hook |
+
+- **Codex 桌面端**：安装完成后重启 Codex 桌面端或开启新会话，新注册的 Hook 即刻生效。
+- **macOS 隔离属性提示**：`./install.sh` 会自动清理浏览器下载附加在 `bin/` 与 `dsh-plugin/` 上的隔离标记；如果在运行 `./install.sh` 前直接执行 `./bin/tokenguard` 被系统拦截，先执行一次 `xattr -dr com.apple.quarantine .`。
+- **将命令加入 `PATH`（可选）**：把解压目录下的 `bin/` 加入系统 `PATH` 后，即可在任意目录直接运行 `tokenguard`；未加入 `PATH` 时，将下文命令中的 `tokenguard` 替换为 `./bin/tokenguard`（macOS/Linux）或 `.\bin\tokenguard.exe`（Windows）。
 
 ### 3. 检查安装状态
 
 ```bash
+./bin/tokenguard doctor
+# 若已将 bin/ 加入 PATH，也可直接运行：
 tokenguard doctor
 ```
 
-完成后即可照常打开 Claude Code、Codex（CLI 或桌面端）或 DSH 工作。
+完成后即可照常打开 Claude Code、Codex（CLI 或桌面端）或 DSH 工作，TokenGuard 全程在后台静默运行、不弹界面。
+
+<details>
+<summary><strong>从源码安装（开发者与评测人员，需 Python 3.11+）</strong></summary>
+
+```bash
+pip install -e .
+tokenguard install --hosts claude,codex,dsh --trust-codex-hooks --start
+tokenguard doctor
+```
+
+</details>
 
 ---
 
@@ -195,7 +218,8 @@ tokenguard report --session <session-id>
 | `tokenguard savings` | 查看按场景与工具汇总的干预记录和保守节省估算。 |
 | `tokenguard savings --watch` | 实时滚动查看最新干预与节省日志。 |
 | `tokenguard report --session <id>` | 查看单次会话的估算节省与宿主会话用量报告。 |
-| `tokenguard start` / `tokenguard stop` | 手动启动或暂停后台服务。 |
+| `tokenguard set-mode <active\|observe\|off>` | 在主动治理、只观测（`observe`）或即时停用（`off`）模式间切换。 |
+| `tokenguard start` / `tokenguard stop` | 手动启动或停止后台服务。 |
 | `tokenguard uninstall` | 安全移除 TokenGuard Hook，完整保留你原有的所有配置。 |
 
 随时一键无损卸载并清理本地日志：
@@ -218,7 +242,8 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.tokenguard"   # 可选：删除�
 
 - **零遥测** — 不采集使用分析数据，不上传代码仓库。
 - **本地脱敏日志** — `~/.tokenguard/` 下的日志默认脱敏并仅限当前用户可读。
-- **无损配置保护** — 绝不覆盖或删除你原有的自定义 Hook、注释及其他配置项。
+- **纯本地 IPC 通信** — Hook 与后台守护进程仅通过本地 Unix 域套接字（`0600` 权限，macOS/Linux）或本地 Windows 命名管道通信。
+- **无损配置保护与自动备份** — 修改 `~/.claude/settings.json`、`~/.codex/hooks.json`、`~/.codex/config.toml` 或 `~/.dsh/cordis.patch.yml` 前均自动备份，绝不覆盖或删除你原有的自定义 Hook、注释及其他配置项。
 - **故障自动放行** — 即使后台服务暂停或繁忙，你的编程助手也能照常运行，不受影响。
 
 ---
@@ -252,6 +277,6 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.tokenguard"   # 可选：删除�
 
 ## 分发与支持
 
-- **下载与更新**：[GitHub Releases](../../releases)（提供 Windows、macOS、Linux 发布包、Python Wheel 与 `SHA256SUMS.txt`）。
-- **可复现评测**：随包附带的多轮评测说明见 [`EVALUATION.md`](./EVALUATION.md)。
-- **问题反馈**：欢迎在 Issues 中附上操作系统、工具版本以及 `tokenguard doctor --json` 的脱敏输出。
+- **下载与更新**：[GitHub Releases](../../releases) — 提供 Windows（x64）、macOS（Apple Silicon `arm64` 与 Intel `x86_64`）、Linux（x64）独立无源码二进制包与 `SHA256SUMS.txt`。
+- **可复现评测**：多轮评测方法与二进制构建验证说明见 [`EVALUATION.md`](./EVALUATION.md)。
+- **问题反馈**：欢迎在 Issues 中附上操作系统、CPU 架构、工具版本以及 `tokenguard doctor --json` 的脱敏输出。

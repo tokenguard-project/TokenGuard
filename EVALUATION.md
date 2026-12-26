@@ -8,7 +8,8 @@ All evaluation runners execute inside isolated temporary directories and **never
 
 ## 1. Prerequisites & Quick Installation
 
-- **Python 3.11+**
+- **End-user standalone binary releases**: No Python installation required (Windows x64, macOS Apple Silicon `arm64`, macOS Intel `x86_64`, and Linux x64 archives ship precompiled `bin/tokenguard` + minified `dsh-plugin/index.mjs` with zero source files).
+- **Source-based evaluation & test suite**: Python **3.11+**.
 - Built-in DeepSeek evaluation key is pre-configured out of the box (override anytime via `DEEPSEEK_API_KEY`).
 - Optional: `claude` CLI and/or `codex` CLI for live paired A/B evaluation.
 
@@ -46,9 +47,27 @@ Stop and cleanly restore host configs at any time:
 
 ---
 
-## 2. Standard Deliverable Package (`tools/build_eval_package.py`)
+## 2. Release Packaging & Verification
 
-To build and verify a clean, self-contained third-party release bundle (`.tar.gz` and `.zip` under `dist/`, excluding `.git`, caches, and internal drafts):
+### 2.1 Sourceless Standalone Binary Packages (`tools/build_binary_release.py`)
+
+Official GitHub Releases ship sourceless standalone binaries built natively on GitHub Actions across four targets: `windows` (`windows-latest`), `macos-arm64` (`macos-latest`), `macos-x64` (`macos-15-intel`), and `linux` (`ubuntu-latest`).
+
+To build and verify a native standalone binary archive locally (requires `pyinstaller` and `esbuild` or `npx` / `bun`):
+
+```bash
+python -B tools/build_binary_release.py --verify --out-dir dist
+```
+
+The `--verify` flag unpacks the generated archive into an isolated temp directory with `PYTHONPATH` unset and verifies:
+
+1. Zero `.py`, `.pyi`, `.pyx`, `.ts`, `.tsx`, or `src/` files exist anywhere in the bundle, `RELEASE_MANIFEST.json` matches the target architecture (`arm64` / `x86_64`), bundled `certifi` CA certificates are present, and zero developer paths leak;
+2. Every regular file matches `SHA256SUMS.txt` (and on macOS both `.tar.gz` and `.zip` unpack working binaries);
+3. Built-in DeepSeek key activates `full` semantic mode, stale-config upgrade paths refresh `repo_root` / `python_exe`, 3-host `doctor` probes pass, multi-turn Claude Code and Codex hooks enforce `E.2`/`B.1`, minified `dsh-plugin/index.mjs` completes a live Node + bridge round-trip, and `./install.sh` / `.\install.ps1` install and losslessly uninstall end to end.
+
+### 2.2 Source Evaluation Package (`tools/build_eval_package.py`)
+
+To build and verify a clean source-based third-party evaluation archive (`.tar.gz` and `.zip` under `dist/`, excluding `.git`, caches, and internal drafts):
 
 ```bash
 python -B tools/build_eval_package.py --verify
@@ -125,10 +144,10 @@ All commands below pass out of the box in both the full repository and an unpack
 
 ```bash
 # 1. Code style & lint (configured in pyproject.toml)
-ruff check src/harness/user_plugin/ tools/eval_demo/ tools/build_eval_package.py
+ruff check src/harness/user_plugin/ src/common/llm_client.py tools/eval_demo/ tools/build_eval_package.py tools/build_binary_release.py test/harness/test_binary_release.py
 
-# 2. Release hygiene, key safety, dataset integrity & eval-runner suite
-python -m pytest test/harness/test_eval_release_hygiene.py -q
+# 2. Release hygiene, binary-release, installer & eval-runner suites
+python -m pytest test/harness/test_binary_release.py test/harness/test_eval_release_hygiene.py test/harness/test_install_scripts.py -q
 
 # 3. Core V30 policy, balance, multi-turn correctness, and host adapter suites (Python 3.11+)
 python -m pytest -q \

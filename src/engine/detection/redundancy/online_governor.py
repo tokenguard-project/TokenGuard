@@ -2742,7 +2742,7 @@ class OnlineGovernor:
             # An E.2 check must see the window before this call's batch is
             # recorded. Allowed siblings and replays also contribute to it.
             observe_fn = getattr(self._balance, "observe_turn_decision", None)
-            if callable(observe_fn):
+            if callable(observe_fn) and self._policy.is_balance_enabled():
                 model_decision_id, decision_batch_id = self._decision_ids(call, event)
                 observe_fn(
                     self.session_id,
@@ -4703,7 +4703,7 @@ class OnlineGovernor:
         ):
             return "edit"
         if low_tool == "apply_patch":
-            patch = args.get("patch") or args.get("input")
+            patch = args.get("patch") or args.get("input") or args.get("command")
             if isinstance(patch, str):
                 added = "*** Add File:" in patch
                 removed = "*** Delete File:" in patch
@@ -4944,7 +4944,7 @@ class OnlineGovernor:
                 if isinstance(val, str) and val.strip():
                     candidate_targets.append(val.strip())
             if low_tool == "apply_patch":
-                for key in ("patch", "input"):
+                for key in ("patch", "input", "command"):
                     patch = args.get(key)
                     if isinstance(patch, str):
                         candidate_targets.extend(_patch_targets(patch))
@@ -5623,7 +5623,7 @@ class OnlineGovernor:
             return (), True
         if tool == "apply_patch":
             patches: list[str] = []
-            for key in ("patch", "input"):
+            for key in ("patch", "input", "command"):
                 value = args.get(key)
                 if isinstance(value, str) and value.strip():
                     if value not in patches:
@@ -14505,7 +14505,7 @@ class OnlineGovernor:
             if isinstance(value, str) and value.strip():
                 candidates.append(value.strip())
         if tool == "apply_patch":
-            for key in ("patch", "input"):
+            for key in ("patch", "input", "command"):
                 patch = args.get(key)
                 if isinstance(patch, str):
                     candidates.extend(_patch_targets(patch))

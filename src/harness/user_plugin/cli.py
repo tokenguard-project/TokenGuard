@@ -27,12 +27,16 @@ from src.harness.user_plugin.config import (
     VALID_SEMANTIC_MODES,
     ConfigError,
     PluginConfig,
+    _default_python_exe,
+    _default_repo_root,
     apply_restrictive_permissions,
     compute_pipe_address,
     config_path,
     daemon_info_path,
     effective_pipe_address,
     effective_semantic_mode,
+    infer_bundle_root_for_exe,
+    is_frozen_binary_exe,
     is_key_missing_for_full,
     load_config,
     resolve_api_key,
@@ -101,7 +105,11 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     parser = argparse.ArgumentParser(
-        prog="python -m src.harness.user_plugin.cli",
+        prog=(
+            "tokenguard"
+            if getattr(sys, "frozen", False)
+            else "python -m src.harness.user_plugin.cli"
+        ),
         parents=[common],
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -395,6 +403,12 @@ def _cmd_install(
         changes["semantic_model"] = args.semantic_model
     if args.python_exe is not None:
         changes["python_exe"] = args.python_exe
+        inferred_root = infer_bundle_root_for_exe(args.python_exe)
+        if inferred_root is not None:
+            changes["repo_root"] = inferred_root
+    elif getattr(sys, "frozen", False):
+        changes["python_exe"] = _default_python_exe()
+        changes["repo_root"] = _default_repo_root()
     if args.pipe_name is not None:
         changes["pipe_name"] = args.pipe_name
     try:
@@ -548,19 +562,28 @@ def _cmd_start(
         }
     cfg = load_config(state_dir)
     env = dict(os.environ)
-    existing_pythonpath = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = (
-        f"{cfg.repo_root}{os.pathsep}{existing_pythonpath}"
-        if existing_pythonpath
-        else cfg.repo_root
-    )
-    cmd = [
-        cfg.python_exe,
-        "-m",
-        "src.harness.user_plugin.daemon",
-        "--state-dir",
-        str(state_dir),
-    ]
+    frozen_exe = is_frozen_binary_exe(cfg.python_exe)
+    if frozen_exe:
+        cmd = [
+            cfg.python_exe,
+            "_daemon",
+            "--state-dir",
+            str(state_dir),
+        ]
+    else:
+        existing_pythonpath = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = (
+            f"{cfg.repo_root}{os.pathsep}{existing_pythonpath}"
+            if existing_pythonpath
+            else cfg.repo_root
+        )
+        cmd = [
+            cfg.python_exe,
+            "-m",
+            "src.harness.user_plugin.daemon",
+            "--state-dir",
+            str(state_dir),
+        ]
     _ensure_state_dir(state_dir)
     log_path = state_dir / DAEMON_LOG_FILENAME
     rotate_file_if_oversized(
@@ -576,8 +599,11 @@ def _cmd_start(
             "state_dir": str(state_dir),
             "log_path": str(log_path),
         }
+    daemon_cwd = (
+        cfg.repo_root if Path(cfg.repo_root).is_dir() else str(state_dir)
+    )
     popen_kwargs: dict[str, Any] = {
-        "cwd": cfg.repo_root,
+        "cwd": daemon_cwd,
         "env": env,
         "stdin": subprocess.DEVNULL,
         "stdout": log_handle,
@@ -602,7 +628,10 @@ def _cmd_start(
             log_handle.close()
         except OSError:
             pass
-    deadline = time.monotonic() + 5.0
+    # Cold-starting a freshly unpacked frozen binary on Intel macOS or under
+    # Windows Defender can take >5s; poll immediately so warm starts stay fast.
+    startup_timeout_s = 20.0 if frozen_exe else 10.0
+    deadline = time.monotonic() + startup_timeout_s
     while True:
         body = _ping_body(state_dir, timeout_ms=500)
         if body is not None:
@@ -1239,22 +1268,32 @@ def _invoke_hook(
     host: str,
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
-    client_path = hook_client_path_for(cfg.repo_root)
     env = dict(os.environ)
     env.pop("RQ4_RUN_ID", None)
     env.pop("PYTHONIOENCODING", None)
-    cmd = [
-        cfg.python_exe,
-        "-S",
-        "-I",
-        "-X",
-        "utf8",
-        str(client_path),
-        "--host",
-        host,
-        "--state-dir",
-        str(state_dir),
-    ]
+    if is_frozen_binary_exe(cfg.python_exe):
+        cmd = [
+            cfg.python_exe,
+            "_hook",
+            "--host",
+            host,
+            "--state-dir",
+            str(state_dir),
+        ]
+    else:
+        client_path = hook_client_path_for(cfg.repo_root)
+        cmd = [
+            cfg.python_exe,
+            "-S",
+            "-I",
+            "-X",
+            "utf8",
+            str(client_path),
+            "--host",
+            host,
+            "--state-dir",
+            str(state_dir),
+        ]
     try:
         proc = subprocess.run(
             cmd,

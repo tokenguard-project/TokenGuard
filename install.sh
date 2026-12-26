@@ -245,8 +245,34 @@ resolve_python_path() {
     return 1
 }
 
+BUNDLED_BIN=""
+if [ -f "$REPO_ROOT/bin/tokenguard" ] && [ -d "$REPO_ROOT/bin/_internal" ]; then
+    BUNDLED_BIN="$REPO_ROOT/bin/tokenguard"
+    if [ ! -x "$BUNDLED_BIN" ]; then
+        if [ "$DRY_RUN" -eq 0 ]; then
+            chmod +x "$BUNDLED_BIN" || {
+                log_err "Bundled binary is not executable and chmod +x failed: $BUNDLED_BIN"
+                exit 1
+            }
+        else
+            log_warn "Bundled binary is not yet marked executable: $BUNDLED_BIN (real install will run chmod +x)."
+        fi
+    fi
+    if [ "$DRY_RUN" -eq 0 ] && [ "$(uname -s 2>/dev/null || true)" = "Darwin" ] && command -v xattr >/dev/null 2>&1; then
+        xattr -dr com.apple.quarantine "$REPO_ROOT/bin" 2>/dev/null || true
+        if [ -d "$REPO_ROOT/dsh-plugin" ]; then
+            xattr -dr com.apple.quarantine "$REPO_ROOT/dsh-plugin" 2>/dev/null || true
+        fi
+    fi
+fi
+
 PYTHON_EXE=""
-if [ -n "$PYTHON_ARG" ]; then
+if [ -n "$BUNDLED_BIN" ]; then
+    PYTHON_EXE="$BUNDLED_BIN"
+    if [ -n "$PYTHON_ARG" ]; then
+        log_warn "Standalone binary package detected; ignoring --python '$PYTHON_ARG'."
+    fi
+elif [ -n "$PYTHON_ARG" ]; then
     if resolved=$(resolve_python_path "$PYTHON_ARG"); then
         PYTHON_EXE="$resolved"
     elif [ "$DRY_RUN" -eq 1 ]; then
@@ -288,9 +314,13 @@ else
     fi
 fi
 
-# Run the TokenGuard CLI via installed console script when available next to
-# PYTHON_EXE, otherwise fall back to `python -m src.harness.user_plugin.cli`.
+# Run the TokenGuard CLI via bundled standalone binary when present, or via
+# installed console script / `python -m src.harness.user_plugin.cli`.
 run_tg_cli() {
+    if [ -n "$BUNDLED_BIN" ]; then
+        run_cmd "$BUNDLED_BIN" "$@"
+        return $?
+    fi
     py_dir=$(dirname -- "$PYTHON_EXE")
     if [ "$DRY_RUN" -eq 0 ] && [ -x "$py_dir/tokenguard" ]; then
         "$py_dir/tokenguard" "$@"
@@ -305,6 +335,10 @@ run_tg_cli() {
 }
 
 install_package() {
+    if [ -n "$BUNDLED_BIN" ]; then
+        log_info "Using bundled standalone TokenGuard binary: $BUNDLED_BIN"
+        return 0
+    fi
     if [ "$DRY_RUN" -eq 1 ]; then
         run_cmd "$PYTHON_EXE" -m pip install -e "$REPO_ROOT" --no-build-isolation
         return 0
@@ -339,9 +373,24 @@ install_package() {
 
 DISPLAY_STATE_DIR="${STATE_DIR:-~/.tokenguard}"
 LOG_PATH_HINT="${DISPLAY_STATE_DIR%/}/savings.log"
+CLI_HINT="tokenguard"
+if [ -n "$BUNDLED_BIN" ]; then
+    case "$BUNDLED_BIN" in
+        *[!A-Za-z0-9_./:=+,-]*)
+            CLI_HINT=$(printf '"%s"' "$BUNDLED_BIN")
+            ;;
+        *)
+            CLI_HINT="$BUNDLED_BIN"
+            ;;
+    esac
+fi
 
 if [ "$UNINSTALL" -eq 1 ]; then
-    log_info "Uninstalling TokenGuard (hosts: $HOSTS, python: $PYTHON_EXE)"
+    if [ -n "$BUNDLED_BIN" ]; then
+        log_info "Uninstalling TokenGuard (hosts: $HOSTS, binary: $BUNDLED_BIN)"
+    else
+        log_info "Uninstalling TokenGuard (hosts: $HOSTS, python: $PYTHON_EXE)"
+    fi
     if [ -n "$STATE_DIR" ]; then
         run_tg_cli stop --state-dir "$STATE_DIR" || true
         run_tg_cli uninstall --hosts "$HOSTS" --state-dir "$STATE_DIR"
@@ -353,7 +402,11 @@ if [ "$UNINSTALL" -eq 1 ]; then
     exit 0
 fi
 
-log_info "Installing TokenGuard (hosts: $HOSTS, python: $PYTHON_EXE)"
+if [ -n "$BUNDLED_BIN" ]; then
+    log_info "Installing TokenGuard (hosts: $HOSTS, binary: $BUNDLED_BIN)"
+else
+    log_info "Installing TokenGuard (hosts: $HOSTS, python: $PYTHON_EXE)"
+fi
 
 # 1. Install package / dependencies.
 install_package
@@ -381,15 +434,18 @@ log_info "TokenGuard is installed and running silently in the background."
 if has_host codex; then
     log_info "Codex Desktop: restart Codex Desktop or start a new session to activate hooks."
 fi
+if [ -n "$BUNDLED_BIN" ]; then
+    log_info "Optional: add \"$REPO_ROOT/bin\" to PATH to run 'tokenguard' directly."
+fi
 printf '\nNext steps:\n'
 if [ -n "$STATE_DIR" ]; then
-    printf '  1) Watch silent savings log : tokenguard savings --watch --state-dir "%s"  (or: tail -f "%s")\n' "$STATE_DIR" "$LOG_PATH_HINT"
-    printf '  2) Check compact status pill: tokenguard status --pill --state-dir "%s"\n' "$STATE_DIR"
-    printf '  3) Pause anytime (off mode) : tokenguard set-mode off --state-dir "%s"\n' "$STATE_DIR"
+    printf '  1) Watch silent savings log : %s savings --watch --state-dir "%s"  (or: tail -f "%s")\n' "$CLI_HINT" "$STATE_DIR" "$LOG_PATH_HINT"
+    printf '  2) Check compact status pill: %s status --pill --state-dir "%s"\n' "$CLI_HINT" "$STATE_DIR"
+    printf '  3) Pause anytime (off mode) : %s set-mode off --state-dir "%s"\n' "$CLI_HINT" "$STATE_DIR"
     printf '\nTo uninstall cleanly anytime: ./install.sh --uninstall --state-dir "%s"\n' "$STATE_DIR"
 else
-    printf '  1) Watch silent savings log : tokenguard savings --watch  (or: tail -f %s)\n' "$LOG_PATH_HINT"
-    printf '  2) Check compact status pill: tokenguard status --pill\n'
-    printf '  3) Pause anytime (off mode) : tokenguard set-mode off\n'
+    printf '  1) Watch silent savings log : %s savings --watch  (or: tail -f %s)\n' "$CLI_HINT" "$LOG_PATH_HINT"
+    printf '  2) Check compact status pill: %s status --pill\n' "$CLI_HINT"
+    printf '  3) Pause anytime (off mode) : %s set-mode off\n' "$CLI_HINT"
     printf '\nTo uninstall cleanly anytime: ./install.sh --uninstall\n'
 fi

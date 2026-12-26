@@ -271,9 +271,27 @@ function Resolve-Python {
     throw "TokenGuard requires Python 3.11+. Install Python 3.11+ or pass --python <path-to-python.exe>."
 }
 
-$PythonExe = Resolve-Python
+$BundledBin = ""
+$CandidateBundledBin = Join-Path (Join-Path $RepoRoot "bin") "tokenguard.exe"
+$CandidateBundledInternal = Join-Path (Join-Path $RepoRoot "bin") "_internal"
+if ((Test-Path $CandidateBundledBin) -and (Test-Path $CandidateBundledInternal)) {
+    $BundledBin = $CandidateBundledBin
+}
+
+if ($BundledBin) {
+    $PythonExe = $BundledBin
+    if ($PythonArg) {
+        Write-Warn "Standalone binary package detected; ignoring --python '$PythonArg'."
+    }
+} else {
+    $PythonExe = Resolve-Python
+}
 
 function Invoke-TokenGuardCli([string[]]$CliArgs, [switch]$IgnoreExitCode) {
+    if ($BundledBin) {
+        return Invoke-Step $BundledBin $CliArgs -IgnoreExitCode:$IgnoreExitCode
+    }
+
     $pyDir = Split-Path -Parent $PythonExe
     $scriptsExe = if ($pyDir) { Join-Path (Join-Path $pyDir "Scripts") "tokenguard.exe" } else { "" }
     $siblingExe = if ($pyDir) { Join-Path $pyDir "tokenguard.exe" } else { "" }
@@ -301,6 +319,10 @@ function Invoke-TokenGuardCli([string[]]$CliArgs, [switch]$IgnoreExitCode) {
 }
 
 function Install-Package {
+    if ($BundledBin) {
+        Write-Info "Using bundled standalone TokenGuard binary: $BundledBin"
+        return
+    }
     if ($DryRun) {
         Invoke-Step $PythonExe @("-m", "pip", "install", "-e", $RepoRoot, "--no-build-isolation") | Out-Null
         return
@@ -328,11 +350,16 @@ function Install-Package {
     throw "Failed to install TokenGuard dependencies."
 }
 
-$DisplayStateDir = if ($StateDir) { $StateDir } else { Join-Path $env:USERPROFILE ".tokenguard" }
+$DefaultHomeDir = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
+$DisplayStateDir = if ($StateDir) { $StateDir } else { Join-Path $DefaultHomeDir ".tokenguard" }
 $LogPathHint = Join-Path $DisplayStateDir "savings.log"
 
 if ($Uninstall) {
-    Write-Info "Uninstalling TokenGuard (hosts: $HostsCsv, python: $PythonExe)"
+    if ($BundledBin) {
+        Write-Info "Uninstalling TokenGuard (hosts: $HostsCsv, binary: $BundledBin)"
+    } else {
+        Write-Info "Uninstalling TokenGuard (hosts: $HostsCsv, python: $PythonExe)"
+    }
     $stopArgs = @("stop")
     $uninstArgs = @("uninstall", "--hosts", $HostsCsv)
     if ($StateDir) {
@@ -345,7 +372,11 @@ if ($Uninstall) {
     exit 0
 }
 
-Write-Info "Installing TokenGuard (hosts: $HostsCsv, python: $PythonExe)"
+if ($BundledBin) {
+    Write-Info "Installing TokenGuard (hosts: $HostsCsv, binary: $BundledBin)"
+} else {
+    Write-Info "Installing TokenGuard (hosts: $HostsCsv, python: $PythonExe)"
+}
 
 # 1. Install package / dependencies.
 Install-Package
@@ -373,9 +404,26 @@ Write-Info "TokenGuard is installed and running silently in the background."
 if ($HostList -contains "codex") {
     Write-Info "Codex Desktop: restart Codex Desktop or start a new session to activate hooks."
 }
+if ($BundledBin) {
+    Write-Info "Optional: add `"$(Join-Path $RepoRoot 'bin')`" to PATH to run 'tokenguard' directly."
+}
 Write-Host ""
 Write-Host "Next steps:"
-if ($StateDir) {
+if ($BundledBin) {
+    if ($StateDir) {
+        Write-Host "  1) Watch silent savings log : `"$BundledBin`" savings --watch --state-dir `"$StateDir`"  (or: Get-Content -Wait `"$LogPathHint`")"
+        Write-Host "  2) Check compact status pill: `"$BundledBin`" status --pill --state-dir `"$StateDir`""
+        Write-Host "  3) Pause anytime (off mode) : `"$BundledBin`" set-mode off --state-dir `"$StateDir`""
+        Write-Host ""
+        Write-Host "To uninstall cleanly anytime: .\install.ps1 --uninstall --state-dir `"$StateDir`""
+    } else {
+        Write-Host "  1) Watch silent savings log : `"$BundledBin`" savings --watch  (or: Get-Content -Wait `"$LogPathHint`")"
+        Write-Host "  2) Check compact status pill: `"$BundledBin`" status --pill"
+        Write-Host "  3) Pause anytime (off mode) : `"$BundledBin`" set-mode off"
+        Write-Host ""
+        Write-Host "To uninstall cleanly anytime: .\install.ps1 --uninstall"
+    }
+} elseif ($StateDir) {
     Write-Host "  1) Watch silent savings log : tokenguard savings --watch --state-dir `"$StateDir`"  (or: Get-Content -Wait `"$LogPathHint`")"
     Write-Host "  2) Check compact status pill: tokenguard status --pill --state-dir `"$StateDir`""
     Write-Host "  3) Pause anytime (off mode) : tokenguard set-mode off --state-dir `"$StateDir`""

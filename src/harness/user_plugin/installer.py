@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import tomllib
@@ -28,14 +29,21 @@ from src.harness.user_plugin.config import (
     HostInstallRecord,
     InstallManifest,
     PluginConfig,
+    is_frozen_binary_exe,
     load_manifest,
     resolve_state_dir,
     save_manifest,
 )
 
 try:
-    from .win_compat import format_windows_hook_command
+    from .win_compat import (
+        _quote_cmd_arg,
+        _quote_ps_arg,
+        format_windows_hook_command,
+    )
 except ImportError:  # pragma: no cover - optional Windows compatibility helper
+    _quote_cmd_arg = None
+    _quote_ps_arg = None
     format_windows_hook_command = None
 
 SUPPORTED_HOSTS: tuple[str, ...] = ("claude", "codex", "dsh")
@@ -117,7 +125,14 @@ def hook_client_path_for(repo_root: str | Path) -> Path:
 
 
 def dsh_plugin_entry_path(repo_root: str | Path) -> Path:
-    return Path(repo_root) / "src" / "harness" / "dsh_plugin" / "index.ts"
+    root = Path(repo_root)
+    ts_entry = root / "src" / "harness" / "dsh_plugin" / "index.ts"
+    if ts_entry.is_file():
+        return ts_entry
+    bundled_entry = root / "dsh-plugin" / "index.mjs"
+    if bundled_entry.is_file() or getattr(sys, "frozen", False):
+        return bundled_entry
+    return ts_entry
 
 
 def _is_windows() -> bool:
@@ -133,6 +148,27 @@ def _format_hook_command(
     shell: str = "cmd",
 ) -> str:
     is_win = _is_windows()
+    if is_frozen_binary_exe(python_exe):
+        if is_win:
+            exe_win = str(Path(python_exe)).replace("/", "\\")
+            state_win = str(Path(state_dir)).replace("/", "\\")
+            norm_shell = str(shell).strip().lower()
+            tokens = [exe_win, "_hook", "--host", host, "--state-dir", state_win]
+            if norm_shell in {"powershell", "pwsh"}:
+                if callable(_quote_ps_arg):
+                    return "& " + " ".join(_quote_ps_arg(tok) for tok in tokens)
+                return f'& "{exe_win}" _hook --host {host} --state-dir "{state_win}"'
+            if callable(_quote_cmd_arg):
+                return " ".join(_quote_cmd_arg(tok) for tok in tokens)
+            return f'"{exe_win}" _hook --host {host} --state-dir "{state_win}"'
+        exe_str = Path(python_exe).as_posix()
+        state_str = Path(state_dir).as_posix()
+        args = f'_hook --host {host} --state-dir "{state_str}"'
+        if host == "claude":
+            return f'"{exe_str}" {args}'
+        if " " not in exe_str:
+            return f"{exe_str} {args}"
+        return f'"{exe_str}" {args}'
     if is_win and callable(format_windows_hook_command):
         try:
             return str(

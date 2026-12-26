@@ -45,11 +45,57 @@ class ConfigError(ValueError):
 
 
 def _default_repo_root() -> str:
+    if getattr(sys, "frozen", False):
+        exe_dir = Path(sys.executable).resolve(strict=False).parent
+        if exe_dir.name.lower() == "bin":
+            return str(exe_dir.parent)
+        return str(exe_dir)
     return str(Path(__file__).resolve().parents[3])
 
 
 def _default_python_exe() -> str:
+    if getattr(sys, "frozen", False):
+        return str(Path(sys.executable).resolve(strict=False))
     return os.path.abspath(os.path.expanduser(sys.executable))
+
+
+def is_frozen_binary_exe(exe_path: str | Path | None) -> bool:
+    """Return True when *exe_path* points to a frozen TokenGuard binary."""
+    if exe_path is None:
+        return False
+    raw = str(exe_path).strip()
+    if not raw:
+        return False
+    candidate = Path(raw).expanduser()
+    try:
+        resolved = candidate.resolve(strict=False)
+    except OSError:
+        resolved = candidate
+    if getattr(sys, "frozen", False):
+        try:
+            if resolved == Path(sys.executable).resolve(strict=False):
+                return True
+        except OSError:
+            pass
+    if resolved.stem.lower() in {"tokenguard", "tokenguard-cli"}:
+        try:
+            if (resolved.parent / "_internal").is_dir():
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def infer_bundle_root_for_exe(exe_path: str | Path | None) -> str | None:
+    """Return the sourceless bundle root for a frozen binary, or None."""
+    if not is_frozen_binary_exe(exe_path):
+        return None
+    assert exe_path is not None
+    resolved = Path(str(exe_path).strip()).expanduser().resolve(strict=False)
+    exe_dir = resolved.parent
+    if exe_dir.name.lower() == "bin":
+        return str(exe_dir.parent)
+    return str(exe_dir)
 
 
 def _default_rq5() -> dict[str, Any]:
@@ -737,6 +783,8 @@ __all__ = [
     "effective_pipe_address",
     "effective_semantic_mode",
     "fail_open_log_path",
+    "infer_bundle_root_for_exe",
+    "is_frozen_binary_exe",
     "is_key_missing_for_full",
     "is_rq4_managed_env",
     "load_config",

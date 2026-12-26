@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VERSION = "0.3.1"
+DEFAULT_VERSION = "0.3.2"
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("all", "windows", "macos", "linux")
 FIXED_MTIME = 1798156800  # 2026-12-25T00:00:00Z
 FIXED_ZIP_TIME = (2026, 12, 25, 0, 0, 0)
@@ -70,6 +70,7 @@ EXTRA_FILES: tuple[str, ...] = (
     "src/__init__.py",
     "test/__init__.py",
     "test/engine/__init__.py",
+    "tools/build_binary_release.py",
     "tools/build_eval_package.py",
 )
 
@@ -98,6 +99,7 @@ _REQUIRED_RELEASE_ASSETS: tuple[str, ...] = (
 _LEAK_SCAN_SKIP_REL_PATHS: frozenset[str] = frozenset(
     {
         "SHA256SUMS.txt",
+        "tools/build_binary_release.py",
         "tools/build_eval_package.py",
         "tools/eval_demo/verify_canary5_bundle.py",
         "tools/eval_demo/CANARY5_BUNDLE.md",
@@ -555,6 +557,7 @@ def verify_package(
                     "-m",
                     "pytest",
                     "-q",
+                    "test/harness/test_binary_release.py",
                     "test/harness/test_eval_release_hygiene.py",
                     "test/harness/test_default_key_and_installer.py",
                     "test/harness/test_user_plugin_hooks.py",

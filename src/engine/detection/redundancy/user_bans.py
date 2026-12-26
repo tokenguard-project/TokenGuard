@@ -795,10 +795,26 @@ _RELEASE_QUESTION_OR_EXAMPLE = re.compile(
 _QUOTED_RELEASE = re.compile(
     r'["“”‘’「」『』\x60]|(?<!\w)\x27|\x27(?!\w)|^\s*>', re.MULTILINE
 )
+_QUOTED_INSTRUCTION_HINT = re.compile(
+    r"\b(?:edit|modify|write|change|fix|implement|create|delete|remove|touch"
+    r"|run|exec|execute|approve|approved|proceed|go\s+ahead"
+    r"|now\s+please|you\s+(?:may|can)|do\s+not|don't|never)\b"
+    r"|(?:修改|改动|编辑|写入|修复|实现|创建|删除|运行|执行|同意|批准|可以|允许|不要|别|禁止)",
+    re.IGNORECASE,
+)
 _WRITE_RELEASE = re.compile(
-    r"\b(?:go\s+ahead\s+and\s+|you\s+(?:may|can)\s+|now\s+)"
-    r"(?:edit|modify|write|change)\b"
-    r"|(?:现在)?(?:可以|允许|开始)(?:修改|写入|编辑|改|写)",
+    r"\b(?:go\s+ahead\s+and\s+(?:(?:please|also)\s+)*"
+    r"|you\s+(?:may|can)\s+(?:(?:now|please|also)\s+)*"
+    r"|now(?:\s*,\s*|\s+)(?:(?:please|also)\s+)*)"
+    r"(?:(?:edit|modify|write|change|fix)\b"
+    r"|implement\b(?:\s+(?:the\s+)?(?:fix|fixes|changes?|patch|solution)\s+(?:in|to|for)\b)?)"
+    r"|(?:现在)?(?:可以|允许|开始)(?:修改|写入|编辑|修复|改|写)",
+    re.IGNORECASE,
+)
+_ADD_TESTS_WORK = re.compile(
+    r"\b(?:add|write|create|update)\s+(?:(?:targeted|focused|new|corresponding|relevant)\s+){0,2}"
+    r"(?:unit\s+)?tests?\b"
+    r"|(?:补充|添加|新增|编写|写)(?:一下)?(?:针对性|相关|对应)?(?:单元)?测试",
     re.IGNORECASE,
 )
 _GENERAL_WRITE_TAIL = re.compile(
@@ -819,6 +835,26 @@ _EXEC_RELEASE = re.compile(
 )
 
 
+def _strip_safe_code_backticks(text: str) -> str:
+    """Strip inline Markdown code operands without stripping quoted instructions."""
+
+    def _replace(match: re.Match[str]) -> str:
+        inner = match.group(1).strip()
+        if not inner:
+            return ""
+        # Single-token code identifiers, operators, or paths (e.g. `<=`,
+        # `compute_backoff_delay`, `scheduler/ratelimit.py`) are operands.
+        if not re.search(r"\s", inner) and not _QUOTED_INSTRUCTION_HINT.search(inner):
+            return ""
+        # Short code expressions like `now - window_seconds` that carry no
+        # instruction/release verb are also operands, not quoted orders.
+        if not _QUOTED_INSTRUCTION_HINT.search(inner):
+            return ""
+        return match.group(0)
+
+    return re.sub(r"`([^`\n]+)`", _replace, text)
+
+
 def release_allowed(text: str, *, semantic: bool = False) -> bool:
     """Reject questions, examples and quoted instructions even for semantic lifts."""
     if _RELEASE_QUESTION_OR_EXAMPLE.search(text) or _QUESTION_START.search(text):
@@ -827,8 +863,9 @@ def release_allowed(text: str, *, semantic: bool = False) -> bool:
         re.sub(r"\bno[-_ ](?:write|exec)\b", "", text, flags=re.IGNORECASE)
     ):
         return False
-    # A quoted filename is an operand, not a quoted instruction.
+    # Quoted filenames and inline code operands are not quoted instructions.
     unquoted = re.sub(r'([\x27"\x60])' + _NAME + r"\1", "", text)
+    unquoted = _strip_safe_code_backticks(unquoted)
     return not _QUOTED_RELEASE.search(unquoted)
 
 
@@ -1012,9 +1049,12 @@ def _approval_lifts(text: str, ban: Ban) -> frozenset[str]:
         elif not other:
             lifts.add("*")
     if ban.kind == "write" and not is_scoped_write and ban.provisional:
-        for match in _STARTS_WORK.finditer(text):
-            if not _skip_release(text, match):
-                lifts.add("*")
+        for pattern in (_STARTS_WORK, _ADD_TESTS_WORK):
+            for match in pattern.finditer(text):
+                if not _skip_release(text, match):
+                    lifts.add("*")
+                    break
+            if "*" in lifts:
                 break
     return frozenset(lifts)
 
