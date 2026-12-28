@@ -1,0 +1,5 @@
+# Deployment units are consumed by systemd and logrotate on Linux, which treat a
+# trailing carriage return as part of the value. This repository is worked on
+# with core.autocrlf=true, so without this rule a checkout on Windows would hand
+# the deployment script CRLF files that the target host then misparses.
+src/app/deploy/** text eol=lf

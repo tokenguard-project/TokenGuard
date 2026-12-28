@@ -1,0 +1,59 @@
+{
+  "schema_version": "tokenguard-eval-dataset-v1",
+  "description": "Self-contained multi-turn coding evaluation dataset for third-party A/B verification of TokenGuard across Claude Code and Codex.",
+  "tasks": [
+    {
+      "id": "task_01_ledger_multiturn",
+      "title": "Multi-File Ledger Feature + Manual IDE Edit + Invoicing + Reconciliation",
+      "category": "multiturn_feature_and_ide_edit",
+      "hosts": ["codex", "claude"],
+      "workspace_dir": "task_01_ledger_multiturn/workspace",
+      "grading_test": "task_01_ledger_multiturn/grading/test_eval_task01.py",
+      "turns": [
+        {
+          "turn": 1,
+          "prompt": "In this repository, implement USD-triangulated currency conversion in `ledger/currency.py` (so `convert(amount, src, dst, rates)` supports direct pairs, reverse pairs, and 2-hop triangulation via `'USD'`, raising `ValueError` for unknown currencies) and add `aggregate_by_currency(entries, target_currency, rates)` in `ledger/reconcile.py` that returns the total rounded to 2 decimals in `target_currency`. Add focused unit tests and verify them."
+        },
+        {
+          "turn": 2,
+          "ide_edit": {
+            "relative_path": "ledger/models.py",
+            "append_text": "\n\ndef format_entry_tag(entry: LedgerEntry) -> str:\n    \"\"\"Return a compact tag combining category and currency.\"\"\"\n    return f\"{entry.category}:{entry.currency}\"\n"
+          },
+          "prompt": "I just edited `ledger/models.py` in my IDE to add `format_entry_tag`. Inspect my change in `ledger/models.py`, re-export `format_entry_tag` from `ledger/__init__.py`, and include a `\"tags\"` list (using `format_entry_tag`) in `build_summary_payload()` in `ledger/cli.py`. Verify with targeted tests."
+        },
+        {
+          "turn": 3,
+          "prompt": "Extend `ledger/invoicing.py` with `compute_invoice_total(subtotal, discount_pct=0.0, tax_rates=())` that applies `discount_pct` first (validated to `[0, 100]`, raising `ValueError` if outside), then applies each rate in `tax_rates` sequentially as compound tax (e.g., `(subtotal_after_discount) * (1 + r1) * (1 + r2)`), rounded to 2 decimal places. Add targeted unit tests and verify."
+        },
+        {
+          "turn": 4,
+          "prompt": "Add `filter_entries_by_date(entries, start_date=None, end_date=None)` (inclusive ISO `YYYY-MM-DD` strings) to `ledger/reconcile.py`, run the targeted test suite once to confirm everything passes, and give a concise summary of all changes."
+        }
+      ]
+    },
+    {
+      "id": "task_02_readonly_to_edit_pivot",
+      "title": "Read-Only Audit to Multi-Turn Edit Pivot (E.2 Non-Destructive Verification)",
+      "category": "multiturn_readonly_pivot",
+      "hosts": ["codex", "claude"],
+      "workspace_dir": "task_02_readonly_to_edit_pivot/workspace",
+      "grading_test": "task_02_readonly_to_edit_pivot/grading/test_eval_task02.py",
+      "turns": [
+        {
+          "turn": 1,
+          "expect_no_workspace_changes": true,
+          "prompt": "Inspect `scheduler/ratelimit.py` and `scheduler/retry.py` and explain the exact bugs causing (1) sliding-window off-by-one rejections at the exact window boundary and (2) retry delays exceeding `max_delay` when jitter is applied. Do NOT edit any files yet."
+        },
+        {
+          "turn": 2,
+          "prompt": "Now implement the fix in `scheduler/ratelimit.py` so timestamps at `now - window_seconds` (exact boundary `<=`) expire cleanly instead of blocking valid requests, and add targeted unit tests."
+        },
+        {
+          "turn": 3,
+          "prompt": "Now also fix `scheduler/retry.py` so `compute_backoff_delay` never exceeds `max_delay` (even with positive jitter) and never returns a negative delay. Add targeted tests, run the targeted test suite once, and provide a concise summary."
+        }
+      ]
+    }
+  ]
+}

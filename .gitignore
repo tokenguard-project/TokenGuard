@@ -1,0 +1,176 @@
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# --- App: backend ---
+token_tool.db
+src/app/backend/token_tool.db
+src/app/backend/.env
+
+# --- App: frontend ---
+src/app/frontend/node_modules/
+src/app/frontend/.next/
+src/app/frontend/out/
+src/app/frontend/coverage/
+
+# --- App: desktop (Electron) ---
+src/app/desktop/node_modules/
+src/app/desktop/dist/
+
+# --- App: build artifacts ---
+src/app/backend/build/
+src/app/backend/dist/
+src/app/dist-package/
+dist-package/
+
+# --- Log files ---
+*.err
+*.out
+
+# --- Docs: reference docs (tracked, only ignore cache/artifacts) ---
+docs/references/**/__pycache__/
+docs/references/**/.pytest_cache/
+docs/references/**/*_files/
+docs/references/冗余/
+docs/references/**/*.docx
+
+# --- Docs: extracted datasets (large, keep only the zip) ---
+docs/references/datasets/AgentRx/
+docs/references/datasets/RedundancyBench/
+docs/references/datasets/SWE-chat/
+
+# --- SWE-chat study: working notes and source material, not for the repo ---
+# Anchored: avoid matching subdirectories named swe-chat/ under tools/ on case-insensitive filesystems.
+/SWE-chat/
+
+# --- Tool binaries ---
+bin/
+
+# --- IDE / editor config ---
+.vscode/
+.cursor/
+.idea/
+
+# --- Claude Code / agent config ---
+.claude/
+.openclaw/
+CLAUDE.md
+AGENTS.md
+
+# --- Temp files ---
+tmp_pr_body.txt
+temp_*.py
+_compare.sql
+*.tgz
+.tmp/
+
+# macOS AppleDouble files (exFAT external disk artifacts)
+._*
+.DS_Store
+
+.atomcode/
+
+# OTel runtime logs (never commit)
+**/telemetry.json
+
+# OTel Collector binary downloaded at runtime (large; never commit)
+src/otel/
+
+# Coverage artifacts
+.coverage
+**/.coverage
+
+# Test artifacts (generated at runtime, never commit)
+test/scenarios/**/export.json
+test/scenarios/**/*.json
+test/**/.opencode_stderr.log
+test/scenarios/redundancy_killer/workspace/live/
+!test/scenarios/**/.gitkeep
+
+# --- Skills cache ---
+.superpowers/
+
+# --- OTel runtime (root-level: binary, logs, runtime data) ---
+/otel/
+
+# --- Product build output ---
+/product/
+
+# --- Temp / scratch ---
+/tmp/
+.pytest-tmp/
+/scripts/
+
+# --- Desktop scratch / test files ---
+src/app/desktop/test-*.js
+src/app/desktop/start-demo.ps1
+src/app/desktop/src/float/browser.html
+
+# --- Personal test scripts ---
+test/test_modeling_graph_real_otel_shapes.py
+test/test_causal_edge_rule_id_migration.py
+test/test_constrainer_intervention_level_migration.py
+test/test_resource_binding_repair_migration.py
+test/test_redundancy_killer_real_session_runner.py
+test/test_redundancy_real_session_audit.py
+test/test_redundancy_real_session_intent_audit.py
+test/test_plan15_client_conformance.py
+test/harness/test_session_profile_real_otel.py
+taowork_idle_loop_diag.py
+
+# --- Docs: plans were superseded by the paper/research reorganization ---
+docs/plans/
+
+# --- Hermes lab bridge: tests & docs kept local, excluded from main merge ---
+/MEMORY.md
+docs/superpowers/plans/2026-08-10-taowork-mcp-semantic-mapping.md
+test/backend/api/test_hermes_bridge.py
+test/backend/api/test_hermes_wiring.py
+test/backend/scripts/test_marklong_lab_script.py
+test/backend/storage/test_config.py
+test/engine/collection/monitoring/test_service.py
+test/engine/detection/redundancy/test_hermes_context.py
+test/harness/test_marklong_bridge_plugin.py
+test/harness/test_roi_gate.py
+test/harness/test_session_profile_gate.py
+
+# --- Empirical study: 冗余挖掘的中间数据与导出（体积大，不入库）---
+tools/redundancy-mining/data/
+
+# 交付版打包：混淆暂存目录与 marklong 输出目录（构建产物，不入库）
+src/app/desktop/build-staging/
+src/app/dist-package-marklong/
+
+# --- Beamer 汇报稿（体积大，不入库，本地保留，整目录忽略）---
+/beamer_style_kit/
+
+# --- Empirical study: RQ5 真实数据集与复算产物（体积大，绝不上传 GitHub）---
+agentrx-prefailure-recall/
+agentrx-rq5-bundle/
+microsoft-AgentRx/
+
+# --- Local scratch dirs: pytest / workflow / worktree checkouts（本地临时，绝不入库）---
+/.pt-*/
+/.pytest-*/
+/.wf/
+/.worktrees/
+
+# --- Local scaffolding, not part of the repo（未跟踪的本地脚手架，含各自 config.py，绝不入库/推送）---
+/specs/
+/test/test_demo/
+/src/harness/tests/
+
+# --- Root-level research dumps & scratch（下载的论文/网页抓取/导出/汇报稿等根级散件，绝不入库）---
+/*.pdf
+/*.html
+/*.pptx
+/*.txt
+!/requirements.txt
+/*.json
+/extract.py
+/extract2.py
+
+# --- Empirical study: huge per-session JSONL caches (kept locally, never commit) ---
+docs/research/empirical/results/*/sessions_rq1_*.jsonl

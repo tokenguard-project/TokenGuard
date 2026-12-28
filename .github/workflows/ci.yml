@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  python-tests-and-lint:
+    runs-on: ubuntu-latest
+    env:
+      ANALYSIS_API_KEY: ""
+      DEEPSEEK_API_KEY: ""
+      PYTHONDONTWRITEBYTECODE: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pytest ruff
+
+      - name: Ruff critical checks (syntax + F821, F822)
+        run: |
+          ruff check --select F821,F822 \
+            config.py \
+            src/common/ \
+            src/harness/user_plugin/ \
+            src/engine/platform/ \
+            src/engine/balance/ \
+            src/engine/detection/redundancy/ineff_semantic_verifier.py \
+            tools/build_binary_release.py \
+            tools/build_eval_package.py \
+            tools/eval_demo/
+
+      - name: Run release and core runtime tests
+        run: |
+          python -m pytest test/ \
+            --ignore=test/harness/test_dsh_plugin.py \
+            --ignore=test/harness/test_native_session.py \
+            -q --tb=short

@@ -1,0 +1,145 @@
+{
+  "schema_version": "tokenguard-eval-demo-v1",
+  "trace_id": "demo-ratelimit-session-001",
+  "description": "Synthetic anonymized multi-turn coding session demonstrating offline redundancy detection, online repeat-read blocking, and write invalidation after Edit and sed -i.",
+  "workspace_root": "/demo/repo",
+  "pricing_ds_peak_usd_per_1m": {
+    "input_per_1m": 0.30,
+    "cache_read_per_1m": 0.006,
+    "output_per_1m": 1.20
+  },
+  "turns": [
+    {
+      "turn_id": "turn-1",
+      "user_prompt": "Fix the off-by-one bug in src/ratelimit.py where requests equal to the limit are rejected, update the default limit to 20, and run pytest."
+    }
+  ],
+  "steps": [
+    {
+      "step_index": 1,
+      "turn_id": "turn-1",
+      "call_id": "c1",
+      "tool_name": "Read",
+      "arguments": {
+        "file_path": "/demo/repo/src/ratelimit.py"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 620,
+      "output": "class TokenBucket:\n    \"\"\"Simple sliding-window rate limiter.\"\"\"\n\n    def __init__(self, limit: int = 10, window_s: float = 60.0) -> None:\n        self.limit = limit\n        self.window_s = window_s\n        self._events: list[float] = []\n\n    def allow(self, now: float) -> bool:\n        cutoff = now - self.window_s\n        self._events = [ts for ts in self._events if ts > cutoff]\n        # Bug: rejects when len(self._events) + 1 >= self.limit\n        if len(self._events) + 1 >= self.limit:\n            return False\n        self._events.append(now)\n        return True\n"
+    },
+    {
+      "step_index": 2,
+      "turn_id": "turn-1",
+      "call_id": "c2",
+      "tool_name": "Read",
+      "arguments": {
+        "file_path": "/demo/repo/src/ratelimit.py"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 620,
+      "output": "class TokenBucket:\n    \"\"\"Simple sliding-window rate limiter.\"\"\"\n\n    def __init__(self, limit: int = 10, window_s: float = 60.0) -> None:\n        self.limit = limit\n        self.window_s = window_s\n        self._events: list[float] = []\n\n    def allow(self, now: float) -> bool:\n        cutoff = now - self.window_s\n        self._events = [ts for ts in self._events if ts > cutoff]\n        # Bug: rejects when len(self._events) + 1 >= self.limit\n        if len(self._events) + 1 >= self.limit:\n            return False\n        self._events.append(now)\n        return True\n"
+    },
+    {
+      "step_index": 3,
+      "turn_id": "turn-1",
+      "call_id": "c3",
+      "tool_name": "Edit",
+      "arguments": {
+        "file_path": "/demo/repo/src/ratelimit.py",
+        "old_string": "if len(self._events) + 1 >= self.limit:",
+        "new_string": "if len(self._events) + 1 > self.limit:"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [
+        "/demo/repo/src/ratelimit.py"
+      ],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 110,
+      "output": "Edited /demo/repo/src/ratelimit.py (1 replacement)."
+    },
+    {
+      "step_index": 4,
+      "turn_id": "turn-1",
+      "call_id": "c4",
+      "tool_name": "Read",
+      "arguments": {
+        "file_path": "/demo/repo/src/ratelimit.py"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 620,
+      "output": "class TokenBucket:\n    \"\"\"Simple sliding-window rate limiter.\"\"\"\n\n    def __init__(self, limit: int = 10, window_s: float = 60.0) -> None:\n        self.limit = limit\n        self.window_s = window_s\n        self._events: list[float] = []\n\n    def allow(self, now: float) -> bool:\n        cutoff = now - self.window_s\n        self._events = [ts for ts in self._events if ts > cutoff]\n        if len(self._events) + 1 > self.limit:\n            return False\n        self._events.append(now)\n        return True\n"
+    },
+    {
+      "step_index": 5,
+      "turn_id": "turn-1",
+      "call_id": "c5",
+      "tool_name": "Bash",
+      "arguments": {
+        "command": "sed -i 's/limit: int = 10/limit: int = 20/' /demo/repo/src/ratelimit.py"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [
+        "/demo/repo/src/ratelimit.py"
+      ],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 85,
+      "output": ""
+    },
+    {
+      "step_index": 6,
+      "turn_id": "turn-1",
+      "call_id": "c6",
+      "tool_name": "Read",
+      "arguments": {
+        "file_path": "/demo/repo/src/ratelimit.py"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 620,
+      "output": "class TokenBucket:\n    \"\"\"Simple sliding-window rate limiter.\"\"\"\n\n    def __init__(self, limit: int = 20, window_s: float = 60.0) -> None:\n        self.limit = limit\n        self.window_s = window_s\n        self._events: list[float] = []\n\n    def allow(self, now: float) -> bool:\n        cutoff = now - self.window_s\n        self._events = [ts for ts in self._events if ts > cutoff]\n        if len(self._events) + 1 > self.limit:\n            return False\n        self._events.append(now)\n        return True\n"
+    },
+    {
+      "step_index": 7,
+      "turn_id": "turn-1",
+      "call_id": "c7",
+      "tool_name": "Read",
+      "arguments": {
+        "file_path": "/demo/repo/src/ratelimit.py"
+      },
+      "target_path": "/demo/repo/src/ratelimit.py",
+      "mutated_paths": [],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 620,
+      "output": "class TokenBucket:\n    \"\"\"Simple sliding-window rate limiter.\"\"\"\n\n    def __init__(self, limit: int = 20, window_s: float = 60.0) -> None:\n        self.limit = limit\n        self.window_s = window_s\n        self._events: list[float] = []\n\n    def allow(self, now: float) -> bool:\n        cutoff = now - self.window_s\n        self._events = [ts for ts in self._events if ts > cutoff]\n        if len(self._events) + 1 > self.limit:\n            return False\n        self._events.append(now)\n        return True\n"
+    },
+    {
+      "step_index": 8,
+      "turn_id": "turn-1",
+      "call_id": "c8",
+      "tool_name": "Bash",
+      "arguments": {
+        "command": "pytest tests/test_ratelimit.py"
+      },
+      "target_path": null,
+      "mutated_paths": [],
+      "status": "success",
+      "result_status": "complete",
+      "estimated_tokens": 145,
+      "output": "4 passed in 0.12s\n"
+    }
+  ]
+}
