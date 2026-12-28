@@ -7,6 +7,7 @@ import time
 from dataclasses import replace
 from pathlib import Path
 from threading import Timer
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -549,9 +550,8 @@ def test_antigravity_windows_truncates_oversized_prompt_arg(monkeypatch):
         messages=({"role": "user", "content": long_text},),
         budget=JudgeBudget(max_input_tokens=20000),
     )
-    with monkeypatch.context() as mp:
-        mp.setattr(os, "name", "nt")
-        result = _infer(backend, request)
+    monkeypatch.setattr(judge_native, "os", SimpleNamespace(name="nt", environ=os.environ))
+    result = _infer(backend, request)
     assert result.status == "ok"
     arg = observed["argv"][-1]
     assert arg.startswith("-p=")
