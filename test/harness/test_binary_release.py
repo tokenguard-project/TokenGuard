@@ -1003,7 +1003,7 @@ def test_audit_sourceless_tree_and_release_workflow_contract(
         }
         assert matrix_map == {
             "windows": "windows-latest",
-            "macos-arm64": "macos-latest",
+            "macos-arm64": "macos-15",
             "macos-x64": "macos-15-intel",
             "linux": "ubuntu-latest",
         }
