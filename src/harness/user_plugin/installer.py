@@ -1,4 +1,4 @@
-"""Lossless, idempotent, reversible three-host installer for TokenGuard.
+"""Lossless, idempotent, reversible host installer for TokenGuard.
 
 Host files are edited in place while preserving every pre-existing user hook,
 setting, comment, and unrelated section.  No marker keys of any kind are ever
@@ -10,6 +10,7 @@ install added.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import os
 import re
@@ -28,6 +29,7 @@ from typing import Any
 import yaml
 
 from src.harness.user_plugin.config import (
+    DEFAULT_HOSTS_ENABLED,
     ConfigError,
     HostInstallRecord,
     InstallManifest,
@@ -37,8 +39,15 @@ from src.harness.user_plugin.config import (
     resolve_state_dir,
     save_manifest,
 )
+from src.harness.user_plugin.host_contracts import HostInstallation
+from src.harness.user_plugin.host_metadata import HOST_METADATA_TABLE, PRODUCT_HOSTS
+from src.harness.user_plugin.host_registry import DEFAULT_HOST_REGISTRY
+from src.harness.user_plugin.installer_antigravity import AntigravityInstallation
+from src.harness.user_plugin.installer_cursor import CURSOR_POWERSHELL_STDIN, CursorInstallation
 
-SUPPORTED_HOSTS: tuple[str, ...] = ("claude", "codex", "dsh")
+DEFAULT_HOSTS = DEFAULT_HOSTS_ENABLED
+# Existing clients iterate this export to check the default installation.
+SUPPORTED_HOSTS = DEFAULT_HOSTS
 COMMON_HOOK_EVENTS: tuple[str, ...] = (
     "PreToolUse",
     "PostToolUse",
@@ -144,6 +153,11 @@ def _quote_powershell_single(text: str) -> str:
     return "'" + re.sub(f"[{_POWERSHELL_SINGLE_QUOTES}]", r"\g<0>\g<0>", text) + "'"
 
 
+def _encoded_powershell_path(path: str) -> str:
+    encoded = base64.b64encode(path.encode("utf-16-le")).decode("ascii")
+    return f"([Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{encoded}')))"
+
+
 def _format_hook_command(
     python_exe: str | Path,
     hook_client_path: str | Path,
@@ -153,14 +167,28 @@ def _format_hook_command(
     shell: str = "cmd",
 ) -> str:
     frozen = is_frozen_binary_exe(python_exe)
+    if host == "cursor":
+        exe = Path(python_exe).expanduser().resolve().as_posix()
+        state = Path(state_dir).expanduser().resolve().as_posix()
+        client = "" if frozen else Path(hook_client_path).expanduser().resolve().as_posix()
+        if _is_windows():
+            entry = "_hook" if frozen else f"-S -I -X utf8 {_quote_powershell_single(client)}"
+            return (
+                f"{CURSOR_POWERSHELL_STDIN}& {_quote_powershell_single(exe)} {entry} "
+                f"--host cursor --state-dir {_quote_powershell_single(state)}"
+            )
+        args = ["_hook"] if frozen else ["-S", "-I", "-X", "utf8", client]
+        return shlex.join([exe, *args, "--host", "cursor", "--state-dir", state])
+
+    hook_entry = frozen
     exe_str = Path(python_exe).as_posix()
     state_str = Path(state_dir).as_posix()
-    client_str = "" if frozen else Path(hook_client_path).as_posix()
-    entry = "_hook" if frozen else f'-S -I -X utf8 "{client_str}"'
+    client_str = "" if hook_entry else Path(hook_client_path).as_posix()
+    entry = "_hook" if hook_entry else f'-S -I -X utf8 "{client_str}"'
 
     if _is_windows():
         ps_entry = (
-            "_hook" if frozen else f"-S -I -X utf8 {_quote_powershell_single(client_str)}"
+            "_hook" if hook_entry else f"-S -I -X utf8 {_quote_powershell_single(client_str)}"
         )
         ps_cmd = (
             f"& {_quote_powershell_single(exe_str)} {ps_entry} --host {host} "
@@ -179,14 +207,38 @@ def _format_hook_command(
         if any(char in path for path in (exe_str, client_str, state_str) for char in "%!$`"):
             # CMD expands %variables% inside double quotes and Bash expands
             # dollars and backticks. Keep literal paths out of both parsers.
+            if host in ("antigravity", "cursor"):
+                # The adapters identify their handlers by the visible hook arguments.
+                exe = _encoded_powershell_path(exe_str)
+                state = _encoded_powershell_path(state_str)
+                if hook_entry:
+                    return (
+                        'powershell.exe -NoProfile -NonInteractive -Command '
+                        f'"& {exe} _hook --host {host} --state-dir {state}"'
+                    )
+                client = _encoded_powershell_path(client_str)
+                return (
+                    'powershell.exe -NoProfile -NonInteractive -Command '
+                    f'"& {exe} -S -I -X utf8 {client} --host {host} --state-dir {state}"'
+                )
             script = (ps_cmd + _POWERSHELL_HOOK_EXIT).encode("utf-16-le")
             return _ENCODED_POWERSHELL_PREFIX + base64.b64encode(script).decode("ascii")
         # A group keeps CMD from treating the executable's opening quote
         # as the opening quote for the entire /c command. Bash accepts it too.
-        if frozen:
+        if frozen and host == "codex":
             return f'("{exe_str}" {entry} --state-dir "{state_str}" --host {host})'
         return f'("{exe_str}" {entry} --host {host} --state-dir "{state_str}")'
 
+    if frozen and host == "antigravity":
+        return shlex.join([exe_str, "_hook", "--host", host, "--state-dir", state_str])
+    if host == "antigravity" and any(
+        ch in path for path in (exe_str, client_str, state_str) for ch in '$`"\\'
+    ):
+        return (
+            f"{_quote_posix_single(exe_str)} -S -I -X utf8 "
+            f"{_quote_posix_single(client_str)} --host antigravity "
+            f"--state-dir {_quote_posix_single(state_str)}"
+        )
     args = f'{entry} --host {host} --state-dir "{state_str}"'
     if host == "claude" or " " in exe_str:
         return f'"{exe_str}" {args}'
@@ -230,15 +282,21 @@ def build_codex_hook_command(
 # ---------------------------------------------------------------------------
 
 
-def _normalize_hosts(hosts: Sequence[str]) -> tuple[str, ...]:
-    if isinstance(hosts, (str, bytes)) or not isinstance(hosts, Sequence):
+def normalize_hosts(hosts: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(hosts, str):
+        hosts = (hosts,)
+    if isinstance(hosts, bytes) or not isinstance(hosts, Sequence):
         raise ValueError("hosts must be a sequence of host names")
     normalized: list[str] = []
     for raw in hosts:
         if not isinstance(raw, str) or not raw.strip():
             raise ValueError(f"unsupported host: {raw!r}")
         name = raw.strip().lower()
-        if name not in SUPPORTED_HOSTS:
+        if len(hosts) == 1 and name == "all":
+            return PRODUCT_HOSTS
+        if len(hosts) == 1 and name == "auto":
+            return DEFAULT_HOST_REGISTRY.detected()
+        if name not in PRODUCT_HOSTS:
             raise ValueError(f"unsupported host: {raw!r}")
         if name not in normalized:
             normalized.append(name)
@@ -2111,6 +2169,207 @@ def _uninstall_dsh(
 
 
 # ---------------------------------------------------------------------------
+# Antigravity and Cursor
+# ---------------------------------------------------------------------------
+
+
+def _adapter_path(
+    adapter: HostInstallation, path: Path | None, previous: HostInstallRecord | None
+) -> Path:
+    if path is not None:
+        return Path(path).expanduser().absolute()
+    if previous and previous.config_paths:
+        return Path(previous.config_paths[0])
+    return adapter.default_config_path()
+
+
+def _install_adapter(
+    cfg: PluginConfig,
+    adapter: HostInstallation,
+    path: Path | None,
+    manifest: InstallManifest | None,
+) -> dict[str, Any]:
+    host = adapter.host_id
+    state = resolve_state_dir(cfg.state_dir)
+    standalone = manifest is None
+    if manifest is None:
+        manifest = load_manifest(state)
+    previous = manifest.get_host(host)
+    target = _adapter_path(adapter, path, previous)
+    if previous and not _record_matches_target(previous, target, host):
+        raise ValueError(f"{host} already has a registered config at {previous.config_paths}")
+
+    command = _format_hook_command(
+        cfg.python_exe, hook_client_path_for(cfg.repo_root), state, host=host
+    )
+    prior = previous.installed_entries[0] if previous and previous.installed_entries else {}
+    if not isinstance(prior, Mapping) or not target.is_file():
+        prior = {}
+    unchanged = bool(prior) and (
+        hashlib.sha256(target.read_bytes()).hexdigest() == prior.get("post_install_digest")
+    )
+    same_command = prior.get("command") == command
+    if unchanged and same_command and not isinstance(adapter, CursorInstallation):
+        record = prior
+        changed = False
+    else:
+        backup_dir = None if prior else state / "backups" / host
+        if isinstance(adapter, CursorInstallation):
+            timeout_ms = int(getattr(cfg, "hook_timeout_ms", 7000))
+            record = adapter.install(
+                hook_command=command,
+                config_path=target,
+                backup_dir=backup_dir,
+                record=prior or None,
+                timeout_s=max(10, (timeout_ms + 3000 + 999) // 1000),
+            )
+        else:
+            record = adapter.install(
+                hook_command=command, config_path=target, backup_dir=backup_dir
+            )
+        changed = record["pre_install_digest"] != record["post_install_digest"]
+        if changed or not unchanged or not same_command:
+            if prior:
+                # Only an uninterrupted chain of installs can restore the first backup.
+                record["existed_before"] = prior["existed_before"] if unchanged else True
+                record["pre_install_digest"] = prior["pre_install_digest"] if unchanged else None
+                record["backup_path"] = prior["backup_path"] if unchanged else None
+            manifest.set_host(
+                HostInstallRecord(
+                    host=host,
+                    config_paths=(record["config_path"],),
+                    backup_paths=(record["backup_path"],) if record["backup_path"] else (),
+                    installed_entries=[record],
+                    version="2",
+                )
+            )
+            if standalone:
+                save_manifest(manifest, state)
+    return {
+        "host": host,
+        "ok": True,
+        "installed": True,
+        "changed": changed,
+        "config_path": record["config_path"],
+        "backup_paths": list(manifest.hosts[host].backup_paths),
+        "command": command,
+        "events": list(HOST_METADATA_TABLE[host].hook_events),
+        "warnings": [],
+    }
+
+
+def _uninstall_adapter(
+    state_dir: Path | str,
+    adapter: HostInstallation,
+    path: Path | None,
+    manifest: InstallManifest | None,
+) -> dict[str, Any]:
+    host = adapter.host_id
+    standalone = manifest is None
+    if manifest is None:
+        manifest = load_manifest(state_dir)
+    previous = manifest.get_host(host)
+    target = _adapter_path(adapter, path, previous)
+    if previous and not _record_matches_target(previous, target, host):
+        result = {"removed": False, "status": "manual_review_required"}
+    else:
+        record = previous.installed_entries[0] if previous and previous.installed_entries else None
+        if not isinstance(record, Mapping):
+            record = None
+        result = adapter.uninstall(config_path=target, record=record)
+    review = result["status"] == "manual_review_required"
+    if not review:
+        manifest.remove_host(host)
+        if standalone:
+            save_manifest(manifest, state_dir)
+    return {
+        **result,
+        "host": host,
+        "ok": not review,
+        "changed": result["removed"],
+        "config_path": str(target),
+        "warnings": [result["status"]] if review else [],
+    }
+
+
+def _verify_adapter(
+    cfg: PluginConfig, adapter: HostInstallation, path: Path | None
+) -> dict[str, Any]:
+    previous = load_manifest(cfg.state_dir).get_host(adapter.host_id)
+    target = _adapter_path(adapter, path, previous)
+    if isinstance(adapter, CursorInstallation):
+        record = previous.installed_entries[0] if previous and previous.installed_entries else None
+        status = adapter.verify(
+            config_path=target, record=record if isinstance(record, Mapping) else None
+        )
+    else:
+        status = adapter.verify(config_path=target)
+    return {
+        "host": status.host,
+        "installed": status.installed,
+        "detected": status.detected,
+        "healthy": status.healthy,
+        "config_path": status.config_path,
+        "registration_kind": status.registration_kind,
+        "exists": target.is_file(),
+        "errors": list(status.errors),
+        "warnings": list(status.details.get("warnings", ())),
+    }
+
+
+def install_antigravity(
+    cfg: PluginConfig,
+    antigravity_hooks_path: Path | None = None,
+    *,
+    manifest: InstallManifest | None = None,
+) -> dict[str, Any]:
+    return _install_adapter(
+        cfg, AntigravityInstallation(), antigravity_hooks_path, manifest
+    )
+
+
+def uninstall_antigravity(
+    state_dir: Path | str,
+    antigravity_hooks_path: Path | None = None,
+    *,
+    manifest: InstallManifest | None = None,
+) -> dict[str, Any]:
+    return _uninstall_adapter(
+        state_dir, AntigravityInstallation(), antigravity_hooks_path, manifest
+    )
+
+
+def verify_antigravity(
+    cfg: PluginConfig, antigravity_hooks_path: Path | None = None
+) -> dict[str, Any]:
+    return _verify_adapter(cfg, AntigravityInstallation(), antigravity_hooks_path)
+
+
+def install_cursor(
+    cfg: PluginConfig,
+    cursor_hooks_path: Path | None = None,
+    *,
+    manifest: InstallManifest | None = None,
+) -> dict[str, Any]:
+    return _install_adapter(cfg, CursorInstallation(), cursor_hooks_path, manifest)
+
+
+def uninstall_cursor(
+    state_dir: Path | str,
+    cursor_hooks_path: Path | None = None,
+    *,
+    manifest: InstallManifest | None = None,
+) -> dict[str, Any]:
+    return _uninstall_adapter(state_dir, CursorInstallation(), cursor_hooks_path, manifest)
+
+
+def verify_cursor(
+    cfg: PluginConfig, cursor_hooks_path: Path | None = None
+) -> dict[str, Any]:
+    return _verify_adapter(cfg, CursorInstallation(), cursor_hooks_path)
+
+
+# ---------------------------------------------------------------------------
 # Public install / uninstall / verify API
 # ---------------------------------------------------------------------------
 
@@ -2118,14 +2377,16 @@ def _uninstall_dsh(
 def install_hosts(
     cfg: PluginConfig,
     *,
-    hosts: Sequence[str] = ("claude", "codex", "dsh"),
+    hosts: Sequence[str] = DEFAULT_HOSTS,
     claude_settings_path: Path | str | None = None,
     codex_home: Path | str | None = None,
     dsh_home: Path | str | None = None,
+    antigravity_hooks_path: Path | None = None,
+    cursor_hooks_path: Path | None = None,
     force: bool = False,
     trust_codex_hooks: bool = False,
 ) -> dict[str, Any]:
-    normalized = _normalize_hosts(hosts)
+    normalized = normalize_hosts(hosts)
     state_dir = resolve_state_dir(cfg.state_dir)
     manifest = load_manifest(state_dir)
     reports: dict[str, dict[str, Any]] = {}
@@ -2144,12 +2405,16 @@ def install_hosts(
                 force=force,
                 trust_codex_hooks=trust_codex_hooks,
             )
-        else:
+        elif host == "dsh":
             report = _install_dsh(
                 cfg, previous, dsh_home, manifest
             )
+        elif host == "antigravity":
+            report = install_antigravity(cfg, antigravity_hooks_path, manifest=manifest)
+        else:
+            report = install_cursor(cfg, cursor_hooks_path, manifest=manifest)
         reports[host] = report
-    save_manifest(manifest, state_dir)
+        save_manifest(manifest, state_dir)
     result: dict[str, Any] = {
         "ok": all(bool(r.get("ok")) for r in reports.values()),
         "hosts": reports,
@@ -2162,12 +2427,14 @@ def install_hosts(
 def uninstall_hosts(
     state_dir: Path | str,
     *,
-    hosts: Sequence[str] = ("claude", "codex", "dsh"),
+    hosts: Sequence[str] = DEFAULT_HOSTS,
     claude_settings_path: Path | str | None = None,
     codex_home: Path | str | None = None,
     dsh_home: Path | str | None = None,
+    antigravity_hooks_path: Path | None = None,
+    cursor_hooks_path: Path | None = None,
 ) -> dict[str, Any]:
-    normalized = _normalize_hosts(hosts)
+    normalized = normalize_hosts(hosts)
     state = resolve_state_dir(state_dir)
     manifest = load_manifest(state)
     reports: dict[str, dict[str, Any]] = {}
@@ -2181,12 +2448,16 @@ def uninstall_hosts(
             report = _uninstall_codex(
                 previous, codex_home, manifest
             )
-        else:
+        elif host == "dsh":
             report = _uninstall_dsh(
                 state, previous, dsh_home, manifest
             )
+        elif host == "antigravity":
+            report = uninstall_antigravity(state, antigravity_hooks_path, manifest=manifest)
+        else:
+            report = uninstall_cursor(state, cursor_hooks_path, manifest=manifest)
         reports[host] = report
-    save_manifest(manifest, state)
+        save_manifest(manifest, state)
     result: dict[str, Any] = {
         "ok": all(bool(r.get("ok")) for r in reports.values()),
         "hosts": reports,
@@ -2220,16 +2491,10 @@ def _verify_json_hooks(
     return True, missing, []
 
 
-def verify_host_installations(
-    cfg: PluginConfig,
-    *,
-    claude_settings_path: Path | str | None = None,
-    codex_home: Path | str | None = None,
-    dsh_home: Path | str | None = None,
+def _verify_claude(
+    cfg: PluginConfig, claude_settings_path: Path | str | None
 ) -> dict[str, Any]:
     client = hook_client_path_for(cfg.repo_root)
-
-    # Claude
     claude_target = _resolve_claude_settings_path(claude_settings_path)
     claude_cmd = build_claude_hook_command(
         cfg.python_exe, client, cfg.state_dir
@@ -2240,7 +2505,7 @@ def verify_host_installations(
         "claude_settings_invalid",
         events=CLAUDE_HOOK_EVENTS,
     )
-    claude_report = {
+    return {
         "host": "claude",
         "installed": bool(claude_exists and not claude_missing),
         "config_path": str(claude_target),
@@ -2250,7 +2515,11 @@ def verify_host_installations(
         "warnings": claude_warnings,
     }
 
-    # Codex
+
+def _verify_codex(
+    cfg: PluginConfig, codex_home: Path | str | None, *, static: bool
+) -> dict[str, Any]:
+    client = hook_client_path_for(cfg.repo_root)
     codex_root = _resolve_codex_home(codex_home)
     codex_hooks = codex_root / "hooks.json"
     codex_config = codex_root / "config.toml"
@@ -2278,16 +2547,21 @@ def verify_host_installations(
     if features_hooks_enabled is False:
         codex_warnings.append("codex_hooks_explicitly_disabled")
     codex_clients = _detect_codex_clients()
-    codex_trust = _inspect_codex_hook_trust(
-        codex_root, codex_cmd, clients=codex_clients, state_dir=cfg.state_dir
-    )
+    if static:
+        codex_trust = _inspect_codex_hook_trust_fallback(
+            codex_root, codex_cmd, state_dir=cfg.state_dir
+        )
+    else:
+        codex_trust = _inspect_codex_hook_trust(
+            codex_root, codex_cmd, clients=codex_clients, state_dir=cfg.state_dir
+        )
     hook_trust_status = str(codex_trust.get("status") or "unknown")
     untrusted_hook_keys = list(codex_trust.get("untrusted_hook_keys") or [])
     if hook_trust_status in {"untrusted", "modified"}:
         codex_warnings.append("codex_hooks_untrusted")
     if codex_clients.get("desktop_installed"):
         codex_warnings.append("codex_desktop_restart_recommended")
-    codex_report = {
+    return {
         "host": "codex",
         "installed": bool(codex_exists and not codex_missing),
         "config_path": str(codex_hooks),
@@ -2303,7 +2577,8 @@ def verify_host_installations(
         "warnings": codex_warnings,
     }
 
-    # DSH
+
+def _verify_dsh(cfg: PluginConfig, dsh_home: Path | str | None) -> dict[str, Any]:
     dsh_root = _resolve_dsh_home(dsh_home)
     dsh_target = dsh_root / "cordis.patch.yml"
     plugin_path = dsh_plugin_entry_path(cfg.repo_root)
@@ -2326,7 +2601,7 @@ def verify_host_installations(
     )
     if not plugin_entry_exists:
         dsh_warnings.append("dsh_plugin_entry_missing")
-    dsh_report = {
+    return {
         "host": "dsh",
         "installed": bool(dsh_installed),
         "config_path": str(dsh_target),
@@ -2338,16 +2613,44 @@ def verify_host_installations(
         "warnings": dsh_warnings,
     }
 
-    hosts = {
-        "claude": claude_report,
-        "codex": codex_report,
-        "dsh": dsh_report,
-    }
+
+def verify_host_installations(
+    cfg: PluginConfig,
+    *,
+    hosts: Sequence[str] | None = None,
+    claude_settings_path: Path | str | None = None,
+    codex_home: Path | str | None = None,
+    dsh_home: Path | str | None = None,
+    antigravity_hooks_path: Path | None = None,
+    cursor_hooks_path: Path | None = None,
+    static: bool = False,
+) -> dict[str, Any]:
+    if hosts is None:
+        hosts = cfg.hosts_enabled
+        if hosts == DEFAULT_HOSTS:
+            # Direct installer calls can register a subset without saving a config.
+            registered = tuple(load_manifest(cfg.state_dir).hosts)
+            if any(host not in DEFAULT_HOSTS for host in registered):
+                hosts = registered
+        if antigravity_hooks_path is not None:
+            hosts = (*hosts, "antigravity")
+        if cursor_hooks_path is not None:
+            hosts = (*hosts, "cursor")
+    reports = {}
+    for host in normalize_hosts(hosts):
+        if host == "claude":
+            reports[host] = _verify_claude(cfg, claude_settings_path)
+        elif host == "codex":
+            reports[host] = _verify_codex(cfg, codex_home, static=static)
+        elif host == "dsh":
+            reports[host] = _verify_dsh(cfg, dsh_home)
+        elif host == "antigravity":
+            reports[host] = verify_antigravity(cfg, antigravity_hooks_path)
+        else:
+            reports[host] = verify_cursor(cfg, cursor_hooks_path)
     return {
-        "all_installed": all(
-            bool(hosts[host]["installed"]) for host in SUPPORTED_HOSTS
-        ),
-        "hosts": hosts,
+        "all_installed": all(report["installed"] for report in reports.values()),
+        "hosts": reports,
     }
 
 
@@ -2357,6 +2660,7 @@ __all__ = [
     "CODEX_HOOK_EVENTS",
     "CODEX_TRUST_NOTICE",
     "COMMON_HOOK_EVENTS",
+    "DEFAULT_HOSTS",
     "DSH_PLUGIN_ID",
     "HOOK_EVENTS",
     "INSTALLER_VERSION",
@@ -2366,7 +2670,14 @@ __all__ = [
     "build_codex_hook_command",
     "dsh_plugin_entry_path",
     "hook_client_path_for",
+    "install_antigravity",
+    "install_cursor",
     "install_hosts",
+    "normalize_hosts",
+    "uninstall_antigravity",
+    "uninstall_cursor",
     "uninstall_hosts",
+    "verify_antigravity",
+    "verify_cursor",
     "verify_host_installations",
 ]

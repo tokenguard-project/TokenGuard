@@ -28,9 +28,11 @@ import hashlib
 import inspect
 import io
 import json
+import marshal
 import os
 import platform as py_platform
 import re
+import runpy
 import shlex
 import shutil
 import stat
@@ -39,6 +41,7 @@ import sys
 import tarfile
 import tempfile
 import tomllib
+import types
 import zipfile
 from pathlib import Path, PurePath
 from typing import Any
@@ -85,6 +88,7 @@ _FORBIDDEN_EXP_ROOT_RE = re.compile(r"(?i)E:[\\/]+rq4-" + "experiments")
 _POSIX_USERS_RE = re.compile(r"(?<![A-Za-z0-9_.:-])/Users/([A-Za-z0-9._-]+)")
 _POSIX_HOME_RE = re.compile(r"(?<![A-Za-z0-9_.:-])/home/([A-Za-z0-9._-]+)")
 _WIN_USERS_RE = re.compile(r"(?i)C:[\\/]+Users[\\/]+([A-Za-z0-9._-]+(?: Test)?)")
+_SECRET_RE = re.compile(rb"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{16,}")
 
 FORBIDDEN_SOURCE_SUFFIXES: frozenset[str] = frozenset(
     {".py", ".pyi", ".pyx", ".ts", ".tsx"}
@@ -114,6 +118,8 @@ PYINSTALLER_HIDDEN_IMPORTS: tuple[str, ...] = (
     "src.engine.agent_adapters.codex",
     "src.engine.agent_adapters.dsh",
     "src.engine.agent_adapters.native_session",
+    "src.engine.agent_adapters.normalized_bridge",
+    "src.engine.agent_adapters.normalized_event",
     "src.engine.balance.lightweight_loop",
     "src.engine.detection.redundancy.ineff_semantic_verifier",
     "src.engine.detection.redundancy.online_governor",
@@ -135,7 +141,27 @@ PYINSTALLER_HIDDEN_IMPORTS: tuple[str, ...] = (
     "src.harness.user_plugin.export",
     "src.harness.user_plugin.facts",
     "src.harness.user_plugin.hook_client",
+    "src.harness.user_plugin.hook_protocol",
+    "src.harness.user_plugin.host_contracts",
+    "src.harness.user_plugin.host_metadata",
+    "src.harness.user_plugin.host_registry",
+    "src.harness.user_plugin.hosts",
+    "src.harness.user_plugin.hosts.antigravity",
+    "src.harness.user_plugin.hosts.claude",
+    "src.harness.user_plugin.hosts.codex",
+    "src.harness.user_plugin.hosts.cursor",
+    "src.harness.user_plugin.hosts.dsh",
     "src.harness.user_plugin.installer",
+    "src.harness.user_plugin.installer_antigravity",
+    "src.harness.user_plugin.installer_cursor",
+    "src.harness.user_plugin.judge_api",
+    "src.harness.user_plugin.judge_contracts",
+    "src.harness.user_plugin.judge_metering",
+    "src.harness.user_plugin.judge_native",
+    "src.harness.user_plugin.judge_process",
+    "src.harness.user_plugin.judge_router",
+    "src.harness.user_plugin.judge_runtime",
+    "src.harness.user_plugin.judge_scheduler",
     "src.harness.user_plugin.observation",
     "src.harness.user_plugin.policy",
     "src.harness.user_plugin.receipts",
@@ -143,6 +169,8 @@ PYINSTALLER_HIDDEN_IMPORTS: tuple[str, ...] = (
     "src.harness.user_plugin.sessions",
     "src.harness.user_plugin.telemetry",
     "src.harness.user_plugin.usage",
+    "src.harness.user_plugin.usage_antigravity",
+    "src.harness.user_plugin.usage_cursor",
     "src.harness.user_plugin.win_compat",
     "pydantic",
     "pydantic_core",
@@ -522,6 +550,65 @@ def _run_pyinstaller(
     return out_dir
 
 
+def _check_secret_bytes(data: bytes, location: str) -> None:
+    if _SECRET_RE.search(data):
+        raise AssertionError(f"Embedded API key detected in {location}")
+
+
+def _check_secret_code_consts(obj: Any, location: str) -> None:
+    stack: list[Any] = [obj]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            _check_secret_bytes(current.encode("utf-8", errors="ignore"), location)
+        elif isinstance(current, (bytes, bytearray)):
+            _check_secret_bytes(bytes(current), location)
+        elif isinstance(current, types.CodeType):
+            stack.extend(current.co_consts)
+        elif isinstance(current, (tuple, list, frozenset, set)):
+            stack.extend(current)
+
+
+def _check_secret_pyc(data: bytes, location: str) -> None:
+    try:
+        code = marshal.loads(data)
+    except (ValueError, EOFError, TypeError):
+        _check_secret_bytes(data, location)
+        return
+    if isinstance(code, types.CodeType):
+        _check_secret_code_consts(code, location)
+    else:
+        _check_secret_bytes(data, location)
+
+
+def _audit_bundle_secrets(bundle_root: Path) -> None:
+    """Inspect staged files and compressed bytecode without executing bundle code."""
+    for path in bundle_root.rglob("*"):
+        if path.is_symlink() or not path.is_file():
+            continue
+        rel = path.relative_to(bundle_root).as_posix()
+        _check_secret_bytes(path.read_bytes(), rel)
+        if path.suffix.lower() == ".zip":
+            with zipfile.ZipFile(path) as archive:
+                for member in archive.infolist():
+                    _check_secret_bytes(archive.read(member), f"{rel}/{member.filename}")
+
+    # PyInstaller compresses modules individually inside the executable's PYZ.
+    from PyInstaller.archive.readers import CArchiveReader
+
+    exe = bundle_root / "bin" / ("tokenguard.exe" if os.name == "nt" else "tokenguard")
+    archive = CArchiveReader(str(exe))
+    for name, entry in archive.toc.items():
+        if entry[-1] == "z":
+            pyz = archive.open_embedded_archive(name)
+            for module in pyz.toc:
+                data = pyz.extract(module, raw=True)
+                if data is not None:
+                    _check_secret_pyc(data, module)
+        else:
+            _check_secret_bytes(archive.extract(name), name)
+
+
 def audit_sourceless_tree(bundle_root: Path) -> dict[str, Any]:
     """Assert *bundle_root* contains zero Python/TypeScript source files."""
     leaked_sources: list[str] = []
@@ -723,6 +810,10 @@ def build_binary_package(
             "build natively on the target OS."
         )
 
+    config_path = repo_root / "src" / "harness" / "user_plugin" / "config.py"
+    if runpy.run_path(str(config_path))["DEFAULT_BUILTIN_API_KEY"] != "":
+        raise AssertionError("DEFAULT_BUILTIN_API_KEY must be empty")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     bundle_name = f"tokenguard-v{version}-{plat}"
     work_dir = Path(tempfile.mkdtemp(prefix="tg_bin_build_"))
@@ -779,6 +870,7 @@ def build_binary_package(
         # 5. Audit staged tree strictly for zero source files, required assets,
         #    and zero leaked developer paths.
         audit = audit_sourceless_tree(staging)
+        _audit_bundle_secrets(staging)
         for req_rel in _REQUIRED_RELEASE_ASSETS:
             req_file = staging / req_rel
             if not req_file.is_file() or req_file.stat().st_size == 0:
@@ -1053,6 +1145,7 @@ def verify_binary_package(
         # 1. Strict sourceless audit (ZERO .py / .ts / src / tools / test / docs),
         #    required bilingual assets, bundled certifi CA roots, and zero path leaks.
         audit = audit_sourceless_tree(bundle_root)
+        _audit_bundle_secrets(bundle_root)
         for req_rel in _REQUIRED_RELEASE_ASSETS:
             req_path = bundle_root / req_rel
             assert req_path.is_file() and req_path.stat().st_size > 0, (
@@ -1136,6 +1229,7 @@ def verify_binary_package(
             zip_dir.mkdir(parents=True, exist_ok=True)
             zip_root = _extract_archive(zip_dir, tar_path=None, zip_path=zip_path)
             audit_sourceless_tree(zip_root)
+            _audit_bundle_secrets(zip_root)
             zip_sums = zip_root / "SHA256SUMS.txt"
             assert zip_sums.is_file(), "Missing SHA256SUMS.txt in zip archive"
             for zline in zip_sums.read_text(encoding="utf-8").splitlines():
@@ -1230,16 +1324,20 @@ def verify_binary_package(
             workspace,
         ):
             d.mkdir(parents=True, exist_ok=True)
-        daemon_state_dir = state_dir
-
-        clean_env = dict(os.environ)
+        clean_env = {
+            name: value
+            for name, value in os.environ.items()
+            if not name.upper().endswith(("_API_KEY", "_API_TOKEN", "_ACCESS_TOKEN"))
+        }
         for drop_key in (
             "PYTHONPATH",
             "RQ4_RUN_ID",
             "PYTEST_CURRENT_TEST",
             "TOKENGUARD_DISABLE_BUILTIN_KEY",
-            "DEEPSEEK_API_KEY",
-            "ANALYSIS_API_KEY",
+            "TOKENGUARD_BYPASS",
+            "TOKENGUARD_ROLE",
+            "TOKENGUARD_JUDGE_DEPTH",
+            "TOKENGUARD_JUDGE_RUN_ID",
             "TOKENGUARD_CONFIG_PATH",
             "TOKENGUARD_STATE_DIR",
             "TOKENGUARD_PIPE_NAME",
@@ -1305,32 +1403,43 @@ def verify_binary_package(
                     or "bin\\tokenguard.exe" in dry.stdout.lower()
                 ), f"Expected bundled binary in install.ps1 dry-run output:\n{dry.stdout}"
 
-        # 6. Verify built-in DeepSeek key is active out of the box in the binary.
+        # 6. Start the default auto configuration with no credentials or host CLI.
+        fresh_env = {**clean_env, "PATH": str(fresh_state_dir)}
         fresh_status_proc = _run_bin(
             binary_exe,
             ["status", "--state-dir", str(fresh_state_dir), "--json"],
-            env=clean_env,
+            env=fresh_env,
             cwd=tmp_dir,
         )
         assert fresh_status_proc.returncode == 0, (
             f"fresh status failed: {fresh_status_proc.stderr}"
         )
         fresh_status = json.loads(fresh_status_proc.stdout)
-        cfg_src = (
-            REPO_ROOT / "src" / "harness" / "user_plugin" / "config.py"
-        ).read_text(encoding="utf-8")
-        key_match = re.search(
-            r"""^DEFAULT_BUILTIN_API_KEY(?:\s*:\s*str)?\s*=\s*["']([^"']*)["']""",
-            cfg_src,
-            re.MULTILINE,
+        if (
+            fresh_status["config"]["semantic_mode_preference"] != "auto"
+            or fresh_status["config"]["api_key"] is not None
+            or fresh_status["key_configured"] is not False
+            or fresh_status["effective_semantic_mode"] not in ("auto", "local_only")
+        ):
+            raise AssertionError("Fresh binary must default to keyless auto mode")
+        daemon_state_dir = fresh_state_dir
+        fresh_start = _run_bin(
+            binary_exe,
+            ["start", "--state-dir", str(fresh_state_dir), "--json"],
+            env=fresh_env,
+            cwd=tmp_dir,
         )
-        expected_key_configured = bool(
-            key_match and key_match.group(1).strip()
+        if fresh_start.returncode != 0 or not json.loads(fresh_start.stdout)["ok"]:
+            raise AssertionError("Keyless auto startup failed")
+        fresh_stop = _run_bin(
+            binary_exe,
+            ["stop", "--state-dir", str(fresh_state_dir), "--json"],
+            env=fresh_env,
+            cwd=tmp_dir,
         )
-        assert fresh_status["key_configured"] is expected_key_configured
-        assert fresh_status["effective_semantic_mode"] == (
-            "full" if expected_key_configured else "local_only"
-        )
+        if fresh_stop.returncode != 0 or not json.loads(fresh_stop.stdout)["ok"]:
+            raise AssertionError("Keyless auto daemon shutdown failed")
+        daemon_state_dir = state_dir
 
         # 7. Pre-seed user host configs to verify lossless backup & uninstall.
         claude_settings = claude_dir / "settings.json"
@@ -1427,6 +1536,13 @@ def verify_binary_package(
         inst_out = json.loads(inst_proc.stdout)
         assert inst_out["ok"] is True
         assert inst_out["daemon"]["ok"] is True
+        if (
+            inst_out["config"]["semantic_mode_preference"] != "local_only"
+            or inst_out["key_configured"] is not False
+            or inst_out["effective_semantic_mode"] != "local_only"
+            or inst_out["daemon"].get("semantic_mode") != "local_only"
+        ):
+            raise AssertionError("Expected keyless local_only startup")
         assert Path(inst_out["config"]["repo_root"]).resolve() == bundle_root.resolve(), (
             f"Stale repo_root was not updated on upgrade: {inst_out['config']['repo_root']}"
         )
@@ -1979,6 +2095,7 @@ def verify_binary_package(
                         "--hosts",
                         "claude,codex,dsh",
                         "--no-trust-codex-hooks",
+                        "--local-only",
                         "--state-dir",
                         str(inst_state),
                     ],
@@ -2027,6 +2144,7 @@ def verify_binary_package(
                             "--hosts",
                             "claude,codex,dsh",
                             "--no-trust-codex-hooks",
+                            "--local-only",
                             "--state-dir",
                             str(inst_state),
                         ],
@@ -2089,7 +2207,7 @@ def verify_binary_package(
             "sha256_files_verified": len(listed),
             "node_dsh_syntax_checked": node_syntax_ok,
             "node_dsh_runtime_ok": node_dsh_runtime_ok,
-            "builtin_key_full_mode": True,
+            "zero_secret_default": True,
             "stale_config_upgrade_ok": True,
             "doctor_all_ok": True,
             "git_bash_claude_pre_tool_use_verified": git_bash is not None,

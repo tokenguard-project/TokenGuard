@@ -252,6 +252,8 @@ class UserPluginDaemon:
         self._prev_spill_root: str | None = None
         self._set_spill_root: str | None = None
         self._lifecycle_lock = threading.RLock()
+        self._shutdown_lock = threading.Lock()
+        self._sessions_closed = False
 
     # -- lifecycle ---------------------------------------------------------
 
@@ -304,6 +306,7 @@ class UserPluginDaemon:
             )
             self._started_at = time.monotonic()
             self._started_at_iso = _utc_now_iso()
+            self._sessions_closed = False
             self._stop_event.clear()
             self._ready_event.clear()
             self._prev_spill_root = os.environ.get("TOKENGUARD_SPILL_ROOT")
@@ -449,24 +452,7 @@ class UserPluginDaemon:
             and evict_thread is not threading.current_thread()
         ):
             evict_thread.join(timeout=min(2.0, max(0.0, float(timeout_s))))
-        self._shutdown_executor()
-        record_summaries = getattr(
-            self.session_manager, "record_active_session_summaries", None
-        )
-        if callable(record_summaries):
-            try:
-                record_summaries(reason="daemon_stop")
-            except Exception:  # noqa: BLE001 - shutdown is best effort
-                pass
-        try:
-            self.session_manager.close_all()
-        except Exception:  # noqa: BLE001 - shutdown is best effort
-            pass
-        with self._lifecycle_lock:
-            self._listener = None
-            self._accept_thread = None
-            self._evict_thread = None
-        self._remove_runtime_files()
+        self._finish_shutdown()
 
     def _shutdown_executor(self) -> None:
         with self._lifecycle_lock:
@@ -496,6 +482,17 @@ class UserPluginDaemon:
             and evict_thread is not threading.current_thread()
         ):
             evict_thread.join(timeout=2.0)
+        self._finish_shutdown()
+
+    def _finish_shutdown(self) -> None:
+        # A control-plane stop can overlap serve_forever's finally block.
+        with self._shutdown_lock:
+            if self._sessions_closed:
+                return
+            self._close_sessions()
+            self._sessions_closed = True
+
+    def _close_sessions(self) -> None:
         self._shutdown_executor()
         record_summaries = getattr(
             self.session_manager, "record_active_session_summaries", None
@@ -509,6 +506,12 @@ class UserPluginDaemon:
             self.session_manager.close_all()
         except Exception:  # noqa: BLE001 - shutdown is best effort
             pass
+        close = getattr(self.session_manager, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - shutdown is best effort
+                pass
         with self._lifecycle_lock:
             self._listener = None
             self._accept_thread = None

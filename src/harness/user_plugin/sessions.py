@@ -36,10 +36,12 @@ from src.engine.agent_adapters.dsh import (
     is_dsh_synthetic_message,
 )
 from src.engine.agent_adapters.harness_identity import (
-    canonical_harness_name,
+    canonical_user_plugin_host,
     supports_user_plugin_version,
 )
 from src.engine.agent_adapters.native_session import NativeSession, open_session
+from src.engine.agent_adapters.normalized_bridge import NormalizedBridge
+from src.engine.agent_adapters.normalized_event import NormalizedEvent
 from src.engine.balance.followup import generic_tool_identity
 from src.engine.detection.redundancy import online_runtime
 from src.engine.detection.redundancy.online_governor import (
@@ -75,6 +77,11 @@ from src.harness.user_plugin.facts import (
     _split_shell_pipeline,
     _unwrap_shell_launcher,
 )
+from src.harness.user_plugin.host_contracts import HookResponse
+from src.harness.user_plugin.host_metadata import PRODUCT_HOSTS
+from src.harness.user_plugin.host_registry import get_host_adapter
+from src.harness.user_plugin.judge_contracts import is_internal_judge_env
+from src.harness.user_plugin.judge_runtime import JudgeRuntimeBundle
 from src.harness.user_plugin.observation import (
     ObserveModeAdapter,
     neutral_wire_envelope,
@@ -119,17 +126,14 @@ PendingSubagentKey = tuple[str, str, str, str, str, int, str]
 ParentConstraints = tuple[tuple[Ban, ...], tuple[str, ...]]
 ConfirmedAgentKey = tuple[str, str, str, str]
 
-DEFAULT_HARNESS_VERSIONS: dict[str, str] = {
-    "claude": "user-plugin",
-    "codex": "user-plugin",
-    "dsh": "user-plugin",
-}
+DEFAULT_HARNESS_VERSIONS: dict[str, str] = dict.fromkeys(PRODUCT_HOSTS, "user-plugin")
 DEFAULT_RUN_ID = "user-plugin"
 DEFAULT_ACTOR_ID = "main"
 DEFAULT_DEDUP_MAX = 512
 DEFAULT_PENDING_SUBAGENT_MAX = 128
 DEFAULT_PENDING_SUBAGENT_TTL_S = 600.0
-SUPPORTED_HOSTS = frozenset({"claude", "codex", "dsh"})
+SUPPORTED_HOSTS = frozenset(PRODUCT_HOSTS)
+_NORMALIZED_HOSTS = frozenset({"antigravity", "cursor"})
 
 _VALID_MODES = frozenset({"active", "observe", "off"})
 _INTERRUPT_EXCLUDED_EVENTS = frozenset(
@@ -146,19 +150,24 @@ _DSH_GUIDANCE_MESSAGE_PREFIX = "rq4-guidance:"
 _CLAUDE_DISPATCH_TOOLS = frozenset({"agent", "task"})
 _CODEX_DISPATCH_TOOLS = frozenset({"agent", "task", "spawn_agent", "subagent"})
 _TURN1_CONCISE_STEERING_MESSAGE = (
-    "Work token-efficiently with minimal tool round-trips: combine small "
-    "targeted reads/searches (batch 1-2 needed `sed -n` slices or `rg -n` / "
-    "`git diff --stat`, avoiding 3+ full-file or unbounded `git diff` dumps); "
-    "when edits are requested, plan cleanly, apply patches in minimal steps, "
-    "and verify once with a targeted test command (e.g. `pytest <file> -q "
-    "--tb=short`); keep reasoning/replies concise, and never rerun an "
-    "identical failing command unchanged."
+    "Work token-efficiently with minimal tool round-trips (target 1 inspect "
+    "call, then 1 patch+verify call when edits are requested): for read-only "
+    "or explanation prompts, inspect only the named target files in 1 compact "
+    "call (`sed -n` slices or `rg -n`) and answer concisely without extra "
+    "repo-wide searches; when edits are requested, locate and inspect all "
+    "target source, imported model/type, and test files you will touch in 1 "
+    "combined call (compact `sed -n` / `rg -n`, avoiding 3+ large full-file "
+    "or unbounded `git diff` dumps; use `git diff --stat`), verify edge cases "
+    "before editing, batch all patches and a single targeted test run (e.g. "
+    "`python -m pytest <file> -q --tb=short`) in 1 step when supported (or "
+    "minimal steps), then stop immediately once tests pass (no post-pass diff "
+    "dumps or redundant re-runs); never rerun an identical failing command "
+    "unchanged, and keep thinking and replies brief."
 )
 _TURN_DELTA_STEERING_MESSAGE = (
-    "Prior unmodified files remain in context: reuse them without re-reading "
-    "or repo rescans; batch needed checks into minimal calls, apply edits "
-    "directly, verify once with targeted `pytest <file> -q --tb=short`, "
-    "keep replies concise."
+    "Prior unmodified files remain in context: skip re-reads/rescans; "
+    "locate+read unseen/changed files in 1 call, batch all patches+1 "
+    "`python -m pytest <file> -q --tb=short` in 1 call, stop green."
 )
 _ZERO_SAVINGS_REASON_CODES = frozenset(
     {
@@ -244,6 +253,7 @@ _GIT_DIFF_BOUNDING_PIPES = frozenset(
 )
 _MEGA_DUMP_LARGE_SLICE_LINES = 200
 _MEGA_DUMP_MIN_FILES = 3
+_MEGA_DUMP_MIN_BYTES = 3_000
 
 _TOTALS_KEYS = (
     "requests",
@@ -404,8 +414,15 @@ class RootSessionRecord:
         }
     )
     summary_recorded: bool = False
+    ended_sessions: set[str] = field(default_factory=set)
     observed_main_model: str | None = None
+    has_judge_runtime: bool = False
 
+    def session_ended(self, session_id: str) -> bool:
+        return (
+            self.root_session_id in self.ended_sessions
+            or session_id in self.ended_sessions
+        )
 
     @property
     def next_generation(self) -> dict[tuple[str, str], int]:
@@ -422,8 +439,10 @@ class ScopeRuntime:
     root_key: tuple[str, str]
     lock: threading.Lock
     session: NativeSession
-    adapter: ClaudeOnlineHookBridge | CodexOnlineHookBridge | DshOnlineBridge
+    adapter: ClaudeOnlineHookBridge | CodexOnlineHookBridge | DshOnlineBridge | NormalizedBridge
     observe_adapter: ObserveModeAdapter
+    judge_runtime: JudgeRuntimeBundle | None = None
+    judge_usage: dict[str, Any] = field(default_factory=dict)
     seq: int = 0
     last_active_ts: float = field(default_factory=time.monotonic)
     delivery_ids_owned: set[str] = field(default_factory=set)
@@ -451,6 +470,8 @@ class ScopeRuntime:
     repo_scanned_turn: int = 0
     repo_scanned_in_earlier_turn: bool = False
     seen_prompt_turn_ids: set[str] = field(default_factory=set)
+    cursor_transcript_prompt_count: int = 0
+    cursor_last_prompt_text: str | None = None
     resolved_base_preset: str = ""
     parent_dispatch: _PendingSubagentPrompt | None = None
     closed: bool = False
@@ -473,6 +494,24 @@ class _EventInfo:
     explicit_prompt_identity: bool
     transcript_path: str | None = None
     model: str | None = None
+    normalized: NormalizedEvent | None = None
+
+
+def _hook_envelope(response: HookResponse, seq: int = 0) -> dict[str, Any]:
+    payload = dict(response.payload)
+    return {
+        "ok": True,
+        "response": payload,
+        "body": payload,
+        "delivery_ids": list(response.delivery_ids),
+        "seq": seq,
+    }
+
+
+def _neutral_envelope(host: str, event: Mapping[str, Any], seq: int = 0) -> dict[str, Any]:
+    if host in _NORMALIZED_HOSTS:
+        return _hook_envelope(HookResponse(), seq)
+    return neutral_wire_envelope(host, event, seq=seq)
 
 
 def _extract_event_info(host: str, event: Mapping[str, Any]) -> _EventInfo:
@@ -697,6 +736,13 @@ def _extract_human_user_prompt(
     origins so only genuine human submissions advance turns or prefetch.
     """
 
+    if info.normalized is not None:
+        if info.normalized.is_trusted_human_input and info.normalized.user_prompt:
+            cleaned = info.normalized.user_prompt.strip()
+            if cleaned:
+                return True, cleaned
+        return False, ""
+
     if not _is_user_prompt_event(info.hook_event_name):
         return False, ""
 
@@ -854,9 +900,7 @@ class SessionManager:
     def handle_wire_request(
         self, host: str, event: Mapping[str, Any]
     ) -> dict[str, Any]:
-        canonical = (
-            canonical_harness_name(host) if isinstance(host, str) else None
-        )
+        canonical = canonical_user_plugin_host(host)
         if canonical not in SUPPORTED_HOSTS or not isinstance(event, Mapping):
             with self._stats_lock:
                 self._totals["fail_opens"] += 1
@@ -879,14 +923,16 @@ class SessionManager:
 
         info = _extract_event_info(canonical, event)
 
+        if self._closed or (canonical in _NORMALIZED_HOSTS and is_internal_judge_env(self._environ)):
+            return _neutral_envelope(canonical, event)
         if _is_ack_event(info.kind, info.hook_event_name, event):
             return self._handle_ack_request(canonical, event, info)
 
         if not info.session_id:
-            return neutral_wire_envelope(canonical, event, seq=0)
+            return _neutral_envelope(canonical, event)
 
         if _is_probe_request(event, info):
-            return neutral_wire_envelope(canonical, event, seq=0)
+            return _neutral_envelope(canonical, event)
 
         if _is_clear_event(
             info.kind, info.hook_event_name, event, info.payload
@@ -896,7 +942,22 @@ class SessionManager:
         # Even a future/unseen non-empty version is accepted by the user
         # plugin contract, but an empty/unsupported host cannot bind.
         if not supports_user_plugin_version(canonical, info.harness_version):
-            return neutral_wire_envelope(canonical, event, seq=0)
+            return _neutral_envelope(canonical, event)
+
+        if canonical in _NORMALIZED_HOSTS:
+            if self._mode == "off":
+                return _neutral_envelope(canonical, event)
+            normalized = get_host_adapter(canonical).normalize(info.payload)
+            if normalized is None or normalized.conversation_id != info.session_id:
+                return _neutral_envelope(canonical, event)
+            info = dataclasses.replace(
+                info,
+                normalized=normalized,
+                event_id=info.event_id or normalized.event_id or "",
+                actor_id=normalized.actor_id,
+                explicit_generation=normalized.generation,
+                model=normalized.model_id or info.model,
+            )
 
         root_session_id = self._resolve_root_session_id(
             canonical,
@@ -914,7 +975,7 @@ class SessionManager:
                 transcript_path=info.transcript_path,
             )
             if root is None:
-                return neutral_wire_envelope(canonical, event, seq=0)
+                return _neutral_envelope(canonical, event)
         elif info.transcript_path:
             self._maybe_attach_transcript_path(
                 canonical, root_session_id, root, info.transcript_path
@@ -939,6 +1000,18 @@ class SessionManager:
             generation,
         )
 
+        if (
+            canonical in _NORMALIZED_HOSTS
+            and info.normalized is not None
+            and info.normalized.event_type in {"session_start", "user_prompt", "tool_pre"}
+        ):
+            with self._registry_lock:
+                if root.session_ended(info.session_id):
+                    root.ended_sessions.discard(info.session_id)
+                    if info.session_id == root_session_id:
+                        root.ended_sessions.discard(root_session_id)
+                    root.summary_recorded = False
+
         scope: ScopeRuntime | None = None
         for _attempt in range(4):
             candidate = self._get_or_create_scope(
@@ -948,22 +1021,31 @@ class SessionManager:
                 info,
                 scope_key,
             )
+            if candidate is None:
+                return _neutral_envelope(canonical, event)
             candidate.lock.acquire()
             with self._registry_lock:
                 current = self._scopes.get(scope_key)
-            if not candidate.closed and current is candidate:
+                ended = root.session_ended(info.session_id)
+            if not ended and not candidate.closed and current is candidate:
                 scope = candidate
                 break
             candidate.lock.release()
         if scope is None:
-            return neutral_wire_envelope(canonical, event, seq=0)
+            return _neutral_envelope(canonical, event)
 
         try:
-            return self._process_scope_event(
+            envelope = self._process_scope_event(
                 canonical, event, info, root, root_session_id, scope
             )
         finally:
             scope.lock.release()
+        if (
+            canonical in _NORMALIZED_HOSTS
+            and info.hook_event_name.casefold() == "sessionend"
+        ):
+            self._finish_hook_session(root, info.session_id)
+        return envelope
 
     def set_mode(self, new_mode: Literal["active", "observe", "off"]) -> dict[str, Any]:
         if not isinstance(new_mode, str) or new_mode not in _VALID_MODES:
@@ -998,11 +1080,17 @@ class SessionManager:
         with self._registry_lock:
             with self._stats_lock:
                 totals = dict(self._totals)
+            active_semantic_full = any(
+                root.semantic_mode == "full" for root in self._roots.values()
+            )
+            semantic_mode = (
+                "full"
+                if active_semantic_full
+                else effective_semantic_mode(self._cfg, self._environ)
+            )
             return {
                 "mode": self._mode,
-                "semantic_mode": effective_semantic_mode(
-                    self._cfg, self._environ
-                ),
+                "semantic_mode": semantic_mode,
                 "effective_preset": self._effective_preset,
                 "resolved_base_preset": self._resolved_base_preset,
                 "policy_digest": self._policy_digest,
@@ -1032,12 +1120,40 @@ class SessionManager:
                 continue
             try:
                 with self._registry_lock:
+                    root = self._roots.get(scope.root_key)
                     if (
                         self._scopes.get(scope.scope_key) is not scope
                         or scope.closed
                         or scope.last_active_ts > cutoff
+                        or (
+                            root is not None and root.session_ended(scope.scope_key[2])
+                        )
                     ):
                         continue
+                    root = self._roots.get(scope.root_key)
+                staged = getattr(
+                    scope.session.governor, "_staged_levers", None
+                )
+                if staged is not None:
+                    try:
+                        staged.reset_request_state("")
+                    except Exception:  # noqa: BLE001 - best effort
+                        pass
+                try:
+                    scope.session.finish(summarize_usage=False)
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+                self._close_judge(scope)
+                if root is not None:
+                    self._flush_aux_usage(root, root.root_session_id)
+                if scope.scope_key[0] == "antigravity":
+                    try:
+                        get_host_adapter("antigravity").clear_conversation(
+                            scope.scope_key[2], clear_turns=True
+                        )
+                    except Exception:  # noqa: BLE001 - best effort
+                        pass
+                with self._registry_lock:
                     self._scopes.pop(scope.scope_key, None)
                     for did in list(scope.delivery_ids_owned):
                         if self._delivery_owners.get(did) == scope.scope_key:
@@ -1052,7 +1168,6 @@ class SessionManager:
                         not other.closed and other.root_key == scope.root_key
                         for other in self._scopes.values()
                     )
-                    root = self._roots.get(scope.root_key)
                     if (
                         not has_siblings
                         and root is not None
@@ -1061,20 +1176,6 @@ class SessionManager:
                         root.summary_recorded = True
                         if self._should_record_session_summary(root):
                             summary_targets.append(scope.root_key)
-                staged = getattr(
-                    scope.session.governor, "_staged_levers", None
-                )
-                if staged is not None:
-                    try:
-                        staged.reset_request_state("")
-                    except Exception:  # noqa: BLE001 - best effort
-                        pass
-                try:
-                    scope.session.finish(summarize_usage=False)
-                except Exception:  # noqa: BLE001 - best effort
-                    pass
-                if root is not None:
-                    self._flush_aux_usage(root, root.root_session_id)
                 evicted += 1
             finally:
                 scope.lock.release()
@@ -1107,7 +1208,7 @@ class SessionManager:
         targets: list[tuple[str, str]] = []
         with self._registry_lock:
             for root_key, root in self._roots.items():
-                if not root.summary_recorded:
+                if not root.summary_recorded and not root.session_ended(root_key[1]):
                     root.summary_recorded = True
                     if self._should_record_session_summary(root):
                         targets.append(root_key)
@@ -1124,6 +1225,69 @@ class SessionManager:
             except Exception:  # noqa: BLE001 - summary is best effort
                 pass
         return written
+
+    @staticmethod
+    def _close_judge(scope: ScopeRuntime) -> None:
+        runtime = scope.judge_runtime
+        if runtime is None:
+            return
+        try:
+            runtime.close()
+        except Exception:  # noqa: BLE001 - best effort
+            pass
+
+    def _finish_hook_session(self, root: RootSessionRecord, session_id: str) -> None:
+        root_key = (root.host, root.root_session_id)
+        ending_root = session_id == root.root_session_id
+        with self._registry_lock:
+            if root.session_ended(session_id):
+                return
+            root.ended_sessions.add(session_id)
+            scopes = [
+                scope
+                for scope in self._scopes.values()
+                if scope.root_key == root_key
+                and (ending_root or scope.scope_key[2] == session_id)
+            ]
+        for scope in scopes:
+            with scope.lock:
+                if scope.closed:
+                    continue
+                scope.closed = True
+                scope.pending_delivery_ids.clear()
+                try:
+                    scope.session.finish(summarize_usage=False)
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
+                self._close_judge(scope)
+
+        # Keep the closed scopes registered until their final judge usage is read.
+        self._flush_aux_usage(root, root.root_session_id)
+        with self._registry_lock:
+            for scope in scopes:
+                for did in scope.delivery_ids_owned:
+                    if self._delivery_owners.get(did) == scope.scope_key:
+                        self._delivery_owners.pop(did, None)
+                scope.delivery_ids_owned.clear()
+                self._clear_pending_subagent_prompts_for_scope_locked(scope.scope_key)
+                self._scopes.pop(scope.scope_key, None)
+            if ending_root:
+                root.summary_recorded = True
+        if (
+            ending_root
+            and record_session_summary is not None
+            and self._should_record_session_summary(root)
+        ):
+            try:
+                record_session_summary(
+                    self._cfg.state_dir, host=root.host, session_id=session_id
+                )
+            except Exception:  # noqa: BLE001 - summary is best effort
+                pass
+
+    def close(self) -> None:
+        """Finish all scopes and shut down their semantic judge schedulers."""
+        self.close_all()
 
     def close_all(self) -> None:
         with self._registry_lock:
@@ -1147,6 +1311,14 @@ class SessionManager:
                         scope.session.finish(summarize_usage=False)
                     except Exception:  # noqa: BLE001 - best effort
                         pass
+                    self._close_judge(scope)
+                    if scope.scope_key[0] == "antigravity":
+                        try:
+                            get_host_adapter("antigravity").clear_conversation(
+                                scope.scope_key[2], clear_turns=True
+                            )
+                        except Exception:  # noqa: BLE001 - best effort
+                            pass
             except Exception:  # noqa: BLE001 - best effort
                 pass
         for root in roots:
@@ -1166,7 +1338,7 @@ class SessionManager:
     ) -> dict[str, Any]:
         if canonical in SUPPORTED_HOSTS:
             try:
-                return neutral_wire_envelope(canonical, event, seq=0)
+                return _neutral_envelope(canonical, event)
             except Exception:  # noqa: BLE001 - fail open
                 pass
         return {"seq": 0, "body": {}, "delivery_ids": []}
@@ -1236,7 +1408,9 @@ class SessionManager:
                 return existing
             mode = self._mode
             rq5 = dict(self._cfg.rq5)
-            semantic_mode = effective_semantic_mode(self._cfg, self._environ)
+            semantic_mode = effective_semantic_mode(
+                self._cfg, self._environ, host=canonical
+            )
             effective_preset = self._effective_preset
             digest = self._policy_digest
             resolved_base_preset = self._resolved_base_preset
@@ -1284,7 +1458,12 @@ class SessionManager:
                 if isinstance(value, int) and value >= 0:
                     record.aux_usage_totals[key] = value
             cost = usage.get("cost_usd")
-            if isinstance(cost, (int, float)) and 0 <= cost < float("inf"):
+            if usage.get("cost_known") is False or (
+                record.aux_usage_totals.get("calls", 0) > 0 and cost is None
+            ):
+                record.aux_usage_totals["cost_usd"] = None
+                record.aux_usage_totals["cost_known"] = False
+            elif isinstance(cost, (int, float)) and 0 <= cost < float("inf"):
                 record.aux_usage_totals["cost_usd"] = cost
             model = usage.get("model")
             if isinstance(model, str):
@@ -1458,8 +1637,12 @@ class SessionManager:
         root: RootSessionRecord,
         info: _EventInfo,
         scope_key: ScopeKey,
-    ) -> ScopeRuntime:
+    ) -> ScopeRuntime | None:
+        if canonical not in SUPPORTED_HOSTS:
+            raise ValueError(f"unsupported_host: {canonical!r}")
         with self._registry_lock:
+            if self._closed or root.session_ended(info.session_id):
+                return None
             existing = self._scopes.get(scope_key)
             if existing is not None and not existing.closed:
                 return existing
@@ -1495,8 +1678,11 @@ class SessionManager:
             audit_path=audit_path,
             ledger=root.ledger,
             environ=self._environ,
-            semantic_factory=self._semantic_factory,
+            semantic_factory=None if canonical in _NORMALIZED_HOSTS else self._semantic_factory,
         )
+        runtime = resolution.judge_runtime
+        if runtime is not None and root_session_id != runtime.context.root_session_id:
+            runtime.context = dataclasses.replace(runtime.context, root_session_id=root_session_id)
         if root.subagent_semantic_budget is not None and hasattr(
             binding.semantic, "subagent_semantic_budget"
         ):
@@ -1505,23 +1691,33 @@ class SessionManager:
                 subagent_semantic_budget=root.subagent_semantic_budget,
             )
             binding = dataclasses.replace(binding, semantic=semantic)
-        session = open_session(
-            binding, graph_context_for(canonical, binding.path_platform)
-        )
-        if canonical == "claude":
-            adapter: (
-                ClaudeOnlineHookBridge | CodexOnlineHookBridge | DshOnlineBridge
-            ) = ClaudeOnlineHookBridge()
-        elif canonical == "codex":
-            adapter = CodexOnlineHookBridge()
-        else:
-            adapter = DshOnlineBridge()
+        try:
+            session = open_session(
+                binding, graph_context_for(canonical, binding.path_platform)
+            )
+            if canonical == "claude":
+                adapter = ClaudeOnlineHookBridge()
+            elif canonical == "codex":
+                adapter = CodexOnlineHookBridge()
+            elif canonical == "dsh":
+                adapter = DshOnlineBridge()
+            elif canonical in _NORMALIZED_HOSTS:
+                adapter = get_host_adapter(canonical).create_bridge()
+            else:
+                raise ValueError(f"unsupported_host: {canonical!r}")
+        except Exception:
+            if runtime is not None:
+                runtime.close()
+            raise
 
         changed_policy: tuple[str, str, str, str] | None = None
         with self._registry_lock:
             existing = self._scopes.get(scope_key)
-            if existing is not None and not existing.closed:
-                return existing
+            unavailable = self._closed or root.session_ended(info.session_id)
+            if unavailable or (existing is not None and not existing.closed):
+                if runtime is not None:
+                    runtime.close()
+                return None if unavailable else existing
             if existing is not None:
                 self._scopes.pop(scope_key, None)
             condition: Literal["active", "observe", "off"] = (
@@ -1533,6 +1729,7 @@ class SessionManager:
                 lock=threading.Lock(),
                 session=session,
                 adapter=adapter,
+                judge_runtime=runtime,
                 observe_adapter=ObserveModeAdapter(condition=condition),
                 resolved_base_preset=(
                     resolution.resolved_base_preset
@@ -1540,7 +1737,13 @@ class SessionManager:
                     or resolution.effective_preset
                 ),
             )
+            if condition != "active" and runtime is not None and runtime.is_slow_cli:
+                # Passive observe/off mode must not spawn heavy host CLI judge
+                # subprocesses (e.g. `codex exec`) and burn user quota.
+                session.governor._suppress_slow_cli_prefetch = True
             self._scopes[scope_key] = scope
+            if runtime is not None:
+                root.has_judge_runtime = True
             old_policy = (
                 root.semantic_mode,
                 root.effective_preset,
@@ -1609,12 +1812,25 @@ class SessionManager:
     @staticmethod
     def _tool_event_details(
         event: Mapping[str, Any],
+        *,
+        normalized: NormalizedEvent | None = None,
     ) -> tuple[str | None, str, str]:
         raw_payload = event.get("payload")
         payload = raw_payload if isinstance(raw_payload, Mapping) else {}
-        tool_name = _first_non_blank(
-            ((event, "tool_name"), (payload, "tool_name"))
+        tool_call = (
+            payload.get("toolCall")
+            if isinstance(payload.get("toolCall"), Mapping)
+            else {}
         )
+        tool_name = _first_non_blank(
+            (
+                (event, "tool_name"),
+                (payload, "tool_name"),
+                (tool_call, "name"),
+            )
+        )
+        if tool_name is None and normalized is not None:
+            tool_name = _non_blank_str(normalized.native_tool_name)
         tool_input: Mapping[str, Any] = {}
         for source in (event, payload):
             for key in ("tool_input", "arguments", "input"):
@@ -1624,6 +1840,10 @@ class SessionManager:
                     break
             if tool_input:
                 break
+        if not tool_input and isinstance(tool_call.get("args"), Mapping):
+            tool_input = tool_call["args"]
+        if not tool_input and normalized is not None:
+            tool_input = normalized.arguments or normalized.raw_arguments or {}
         target = _first_non_blank(
             tuple(
                 (tool_input, key)
@@ -1634,6 +1854,13 @@ class SessionManager:
                     "target",
                     "command",
                     "cmd",
+                    "Path",
+                    "AbsolutePath",
+                    "TargetFile",
+                    "SearchPath",
+                    "SearchDirectory",
+                    "DirectoryPath",
+                    "CommandLine",
                 )
             )
         )
@@ -1698,61 +1925,146 @@ class SessionManager:
 
     def _flush_aux_usage(
         self, root: RootSessionRecord, root_session_id: str
-    ) -> tuple[int, int, float, str | None]:
+    ) -> tuple[int, int, float | None, str | None]:
         with root.aux_usage_lock:
             aux_input_tokens = 0
             aux_output_tokens = 0
             aux_cost_usd = 0.0
+            batch_cost_known = True
             last_model: str | None = None
             calls = 0
-            for record in list(root.ledger.raw_usages):
-                if (
-                    record.attempt_id in root.flushed_aux_attempts
-                    or not record.role.is_tool_overhead
-                    or (record.input_tokens is None and record.output_tokens is None)
-                ):
+
+            with self._registry_lock:
+                root_scopes = [
+                    sc
+                    for sc in self._scopes.values()
+                    if sc.root_key == (root.host, root_session_id)
+                ]
+            has_judge_runtime = root.has_judge_runtime or any(
+                sc.judge_runtime is not None for sc in root_scopes
+            )
+
+            if has_judge_runtime:
+                # JudgeRuntimeBundle mirrors attempts into root.ledger.raw_usages
+                # while also recording them in runtime.meter. Mark mirror records
+                # flushed so each physical judge call is counted exactly once.
+                for record in list(root.ledger.raw_usages):
+                    if record.role.is_tool_overhead:
+                        root.flushed_aux_attempts.add(record.attempt_id)
+            else:
+                for record in list(root.ledger.raw_usages):
+                    if (
+                        record.attempt_id in root.flushed_aux_attempts
+                        or not record.role.is_tool_overhead
+                        or (
+                            record.input_tokens is None
+                            and record.output_tokens is None
+                        )
+                    ):
+                        continue
+                    try:
+                        normalized = normalize_usage(record)
+                        non_cached_input = normalized.non_cached_input_tokens
+                        total_input = normalized.total_input_tokens
+                        output_tokens = normalized.output_tokens
+                        cache_read_tokens = normalized.cache_read_tokens
+                        cache_write_tokens = normalized.cache_write_tokens
+                    except Exception:  # noqa: BLE001 - preserve raw known counts
+                        non_cached_input = int(record.input_tokens or 0)
+                        cache_read_tokens = int(record.cache_read_tokens or 0)
+                        cache_write_tokens = int(record.cache_write_tokens or 0)
+                        total_input = (
+                            non_cached_input
+                            if record.input_includes_cache
+                            else non_cached_input
+                            + cache_read_tokens
+                            + cache_write_tokens
+                        )
+                        output_tokens = int(record.output_tokens or 0)
+                    try:
+                        cost, _price_version = estimate_cost_usd(
+                            record.model_id,
+                            input_tokens=non_cached_input,
+                            output_tokens=output_tokens,
+                            cache_read_tokens=cache_read_tokens,
+                            cache_write_tokens=cache_write_tokens,
+                        )
+                    except Exception:  # noqa: BLE001 - pricing is best effort
+                        cost = None
+                    aux_input_tokens += total_input
+                    aux_output_tokens += output_tokens
+                    if cost is None:
+                        if (
+                            (total_input + output_tokens) > 0
+                            and record.model_id != "ollama"
+                        ):
+                            batch_cost_known = False
+                    else:
+                        aux_cost_usd += float(cost)
+                    last_model = record.model_id or last_model
+                    calls += 1
+                    root.flushed_aux_attempts.add(record.attempt_id)
+
+            for sc in root_scopes:
+                runtime = sc.judge_runtime
+                if runtime is None:
                     continue
                 try:
-                    normalized = normalize_usage(record)
-                    non_cached_input = normalized.non_cached_input_tokens
-                    total_input = normalized.total_input_tokens
-                    output_tokens = normalized.output_tokens
-                    cache_read_tokens = normalized.cache_read_tokens
-                    cache_write_tokens = normalized.cache_write_tokens
-                except Exception:  # noqa: BLE001 - preserve raw known counts
-                    non_cached_input = int(record.input_tokens or 0)
-                    cache_read_tokens = int(record.cache_read_tokens or 0)
-                    cache_write_tokens = int(record.cache_write_tokens or 0)
-                    total_input = (
-                        non_cached_input
-                        if record.input_includes_cache
-                        else non_cached_input + cache_read_tokens + cache_write_tokens
+                    jdict = runtime.meter.to_aux_usage_dict(root_session_id)
+                except Exception:  # noqa: BLE001 - best effort
+                    continue
+                prev_calls = int(sc.judge_usage.get("calls", 0) or 0)
+                cur_calls = int(jdict.get("calls", 0) or 0)
+                d_calls = max(0, cur_calls - prev_calls)
+                if d_calls <= 0:
+                    continue
+                d_in = max(
+                    0,
+                    int(jdict.get("input_tokens", 0) or 0)
+                    - int(sc.judge_usage.get("input_tokens", 0) or 0),
+                )
+                d_out = max(
+                    0,
+                    int(jdict.get("output_tokens", 0) or 0)
+                    - int(sc.judge_usage.get("output_tokens", 0) or 0),
+                )
+                cur_cost = jdict.get("cost_usd")
+                prev_cost = sc.judge_usage.get("cost_usd")
+                j_cost_known = (
+                    jdict.get("cost_known") is not False
+                    and isinstance(cur_cost, (int, float))
+                    and not isinstance(cur_cost, bool)
+                )
+                if j_cost_known:
+                    d_cost = max(
+                        0.0, float(cur_cost) - float(prev_cost or 0.0)
                     )
-                    output_tokens = int(record.output_tokens or 0)
-                try:
-                    cost, _price_version = estimate_cost_usd(
-                        record.model_id,
-                        input_tokens=non_cached_input,
-                        output_tokens=output_tokens,
-                        cache_read_tokens=cache_read_tokens,
-                        cache_write_tokens=cache_write_tokens,
-                    )
-                except Exception:  # noqa: BLE001 - pricing is best effort
-                    cost = None
-                aux_input_tokens += total_input
-                aux_output_tokens += output_tokens
-                aux_cost_usd += float(cost or 0.0)
-                last_model = record.model_id or last_model
-                calls += 1
-                root.flushed_aux_attempts.add(record.attempt_id)
+                    aux_cost_usd += d_cost
+                else:
+                    batch_cost_known = False
+                sc.judge_usage = dict(jdict)
+                aux_input_tokens += d_in
+                aux_output_tokens += d_out
+                calls += d_calls
+                jmodel = jdict.get("model")
+                if isinstance(jmodel, str) and jmodel.strip():
+                    last_model = jmodel.strip()
 
             if calls:
                 totals = root.aux_usage_totals
                 totals["input_tokens"] += aux_input_tokens
                 totals["output_tokens"] += aux_output_tokens
-                totals["cost_usd"] = round(
-                    float(totals["cost_usd"]) + aux_cost_usd, 8
-                )
+                if (
+                    not batch_cost_known
+                    or totals.get("cost_known") is False
+                    or totals.get("cost_usd") is None
+                ):
+                    totals["cost_usd"] = None
+                    totals["cost_known"] = False
+                else:
+                    totals["cost_usd"] = round(
+                        float(totals["cost_usd"]) + aux_cost_usd, 8
+                    )
                 totals["calls"] += calls
                 totals["model"] = last_model or totals.get("model")
                 try:
@@ -1762,7 +2074,7 @@ class SessionManager:
         return (
             aux_input_tokens,
             aux_output_tokens,
-            round(aux_cost_usd, 8),
+            (round(aux_cost_usd, 8) if batch_cost_known else None),
             last_model,
         )
 
@@ -1775,6 +2087,16 @@ class SessionManager:
         message: str,
         delivery_id: str,
     ) -> None:
+        if canonical == "antigravity":
+            output = {
+                "injectSteps": [{"systemMessage": {"systemMessage": message}}]
+            }
+            envelope["body"] = output
+            envelope["response"] = output
+            envelope["delivery_ids"] = [delivery_id]
+            envelope["written_delivery_ids"] = [delivery_id]
+            envelope["delivery_texts"] = {delivery_id: message}
+            return
         specific = {
             "hookEventName": hook_event_name,
             "additionalContext": message,
@@ -1796,6 +2118,14 @@ class SessionManager:
         message: str,
         delivery_id: str,
     ) -> None:
+        if canonical == "antigravity":
+            output = {"decision": "deny", "reason": message}
+            envelope["body"] = output
+            envelope["response"] = output
+            envelope["delivery_ids"] = [delivery_id]
+            envelope["written_delivery_ids"] = [delivery_id]
+            envelope["delivery_texts"] = {delivery_id: message}
+            return
         specific = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
@@ -2086,9 +2416,9 @@ class SessionManager:
                         "codex_turn2_bare_pytest_guard",
                         (
                             "F.4: Run targeted tests first "
-                            "(`pytest <target_test.py> -q --tb=short`) to avoid "
-                            "verbose full-suite output (retry the same command "
-                            "if you need the full suite)."
+                            "(`python -m pytest <target_test.py> -q --tb=short`) "
+                            "to avoid verbose full-suite output (retry the same "
+                            "command if you need the full suite)."
                         ),
                         8_000,
                     )
@@ -2121,12 +2451,20 @@ class SessionManager:
                         dump_paths.append(spec.path)
         if dump_count >= _MEGA_DUMP_MIN_FILES:
             total_bytes = 0
+            existing_count = 0
             for path in dump_paths:
                 try:
                     if os.path.isfile(path):
+                        existing_count += 1
                         total_bytes += min(os.path.getsize(path), 64_000)
                 except OSError:
                     continue
+            if (
+                dump_paths
+                and existing_count == len(dump_paths)
+                and total_bytes < _MEGA_DUMP_MIN_BYTES
+            ):
+                return None
             est_chars = max(total_bytes, dump_count * 3200)
             return (
                 norm_cmd,
@@ -2233,6 +2571,110 @@ class SessionManager:
             child.session.governor.inherit_parent_bans(
                 bans, parent_constraints=constraints
             )
+
+    def _sync_cursor_transcript_prompts(
+        self,
+        root: RootSessionRecord,
+        scope: ScopeRuntime,
+        info: _EventInfo,
+    ) -> None:
+        """Recover unseen user prompts from Cursor's transcript when headless CLI skips beforeSubmitPrompt."""
+        norm = info.normalized
+        if norm is None or not isinstance(scope.adapter, NormalizedBridge):
+            return
+        candidate = info.transcript_path or root.native_log_path
+        transcript_file: Path | None = None
+        if candidate:
+            path_obj = Path(candidate)
+            if path_obj.is_file():
+                transcript_file = path_obj
+        if transcript_file is None:
+            try:
+                from src.harness.user_plugin.usage_cursor import CursorUsageReader
+
+                logs = CursorUsageReader().discover_logs(
+                    conversation_id=info.session_id,
+                    transcript_path=candidate,
+                )
+                if logs:
+                    transcript_file = logs[0]
+                    if not root.native_log_path:
+                        root.native_log_path = str(transcript_file)
+            except Exception:  # noqa: BLE001 - best effort
+                return
+        if transcript_file is None:
+            return
+        prompts: list[str] = []
+        try:
+            with transcript_file.open("r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(row, Mapping) or row.get("role") != "user":
+                        continue
+                    msg = row.get("message")
+                    content = msg.get("content") if isinstance(msg, Mapping) else None
+                    if not isinstance(content, list):
+                        continue
+                    parts = [
+                        block["text"]
+                        for block in content
+                        if isinstance(block, Mapping)
+                        and block.get("type") == "text"
+                        and isinstance(block.get("text"), str)
+                    ]
+                    if not parts:
+                        continue
+                    combined = "\n".join(parts)
+                    match = re.search(
+                        r"<user_query>\s*(.*?)\s*</user_query>",
+                        combined,
+                        re.DOTALL,
+                    )
+                    prompt_text = (match.group(1) if match else combined).strip()
+                    if prompt_text:
+                        prompts.append(prompt_text)
+        except OSError:
+            return
+        if len(prompts) <= scope.cursor_transcript_prompt_count:
+            return
+        new_prompts = prompts[scope.cursor_transcript_prompt_count :]
+        scope.cursor_transcript_prompt_count = len(prompts)
+        for p_text in new_prompts:
+            if scope.cursor_last_prompt_text == p_text and scope.turn_index > 0:
+                continue
+            scope.prompt_seq += 1
+            scope.turn_index += 1
+            root.turn_count += 1
+            scope.cursor_last_prompt_text = p_text
+            scope.mega_dump_nudged_cmds.clear()
+            scope.turn_mega_nudge_count = 0
+            synthetic = NormalizedEvent(
+                host="cursor",
+                surface=norm.surface,
+                event_type="user_prompt",
+                event_id=f"cursor-transcript-prompt:{info.session_id}:{scope.prompt_seq}",
+                conversation_id=norm.conversation_id,
+                root_session_id=norm.root_session_id,
+                actor_id=scope.scope_key[3],
+                generation=scope.scope_key[4],
+                turn_id=f"cursor-transcript-turn-{scope.prompt_seq}",
+                user_prompt=p_text,
+                is_trusted_human_input=True,
+                cwd=norm.cwd,
+                workspace_roots=norm.workspace_roots,
+                model_id=norm.model_id,
+                transcript_path=str(transcript_file),
+                native_event_name="beforeSubmitPrompt",
+            )
+            try:
+                scope.adapter.handle_bound(scope.session, synthetic)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
 
     def _refresh_claude_parent_before_tool(
         self, scope: ScopeRuntime, dispatched: dict[str, Any]
@@ -2821,7 +3263,7 @@ class SessionManager:
         scope.last_active_ts = time.monotonic()
 
         if root.emergency_stopped or scope.observe_adapter.condition == "off":
-            return neutral_wire_envelope(canonical, event, seq=scope.seq)
+            return _neutral_envelope(canonical, event, seq=scope.seq)
 
         if _is_interrupt_event(
             info.kind, info.hook_event_name, event, info.payload
@@ -2829,6 +3271,11 @@ class SessionManager:
             self._drop_pending_deliveries(scope)
             if self._facts_enricher is not None:
                 self._facts_enricher.reset_scope(scope)
+            if canonical == "antigravity":
+                try:
+                    get_host_adapter("antigravity").clear_pending(info.session_id)
+                except Exception:  # noqa: BLE001 - best effort
+                    pass
             with self._registry_lock:
                 self._clear_pending_subagent_prompts_for_scope_locked(
                     scope.scope_key
@@ -2843,7 +3290,7 @@ class SessionManager:
                 scope,
                 decision="interrupt",
             )
-            return neutral_wire_envelope(canonical, event, seq=scope.seq)
+            return _neutral_envelope(canonical, event, seq=scope.seq)
 
         if _is_permission_denied_event(
             info.kind, info.hook_event_name, event, info.payload
@@ -2863,7 +3310,7 @@ class SessionManager:
                 scope,
                 decision="user_permission_denied",
             )
-            return neutral_wire_envelope(canonical, event, seq=scope.seq)
+            return _neutral_envelope(canonical, event, seq=scope.seq)
 
         is_prompt, prompt_text = _extract_human_user_prompt(
             canonical, event, info
@@ -2941,6 +3388,9 @@ class SessionManager:
             scope.prompt_seq += 1
             scope.turn_index += 1
             root.turn_count += 1
+            if canonical == "cursor":
+                scope.cursor_transcript_prompt_count += 1
+                scope.cursor_last_prompt_text = prompt_text.strip()
             scope.mega_dump_nudged_cmds.clear()
             scope.turn_mega_nudge_count = 0
             if (
@@ -2990,17 +3440,67 @@ class SessionManager:
             trusted_dsh_delegation=trusted_dsh_delegation,
         )
         if self._event_enricher is not None:
-            enriched = self._event_enricher(canonical, dispatched, scope)
+            if (
+                isinstance(self._event_enricher, UserTrustedFactsEnricher)
+                and info.normalized is not None
+            ):
+                enriched = self._event_enricher.enrich(
+                    canonical, dispatched, scope, normalized=info.normalized
+                )
+            else:
+                enrichment_event = (
+                    {**dispatched, "_normalized_event": info.normalized}
+                    if info.normalized is not None
+                    else dispatched
+                )
+                enriched = self._event_enricher(canonical, enrichment_event, scope)
             if isinstance(enriched, Mapping):
                 dispatched = dict(enriched)
+            dispatched.pop("_normalized_event", None)
         if canonical in {"claude", "codex"} and info.hook_event_name == "PreToolUse":
             self._refresh_claude_parent_before_tool(scope, dispatched)
+        elif (
+            canonical == "cursor"
+            and info.normalized is not None
+            and info.normalized.event_type == "tool_pre"
+            and isinstance(scope.adapter, NormalizedBridge)
+        ):
+            self._sync_cursor_transcript_prompts(root, scope, info)
         t0 = time.monotonic()
         scope.seq += 1
         raw_response = None
 
         def invoke_adapter() -> Any:
             nonlocal raw_response
+            if (
+                isinstance(scope.adapter, NormalizedBridge)
+                and info.normalized is not None
+            ):
+                norm_event = dataclasses.replace(
+                    info.normalized,
+                    actor_id=scope.scope_key[3],
+                    generation=scope.scope_key[4],
+                )
+                raw_facts = dispatched.get("facts")
+                facts_arg = (
+                    dict(raw_facts) if isinstance(raw_facts, Mapping) else None
+                )
+                decision = scope.adapter.handle_bound(
+                    scope.session, norm_event, facts=facts_arg
+                )
+                host_adapter = get_host_adapter(canonical)
+                if canonical == "antigravity":
+                    hook_resp = host_adapter.render(
+                        norm_event,
+                        decision,
+                        allow_queue=(
+                            scope.observe_adapter.condition == "active"
+                        ),
+                    )
+                else:
+                    hook_resp = host_adapter.render(norm_event, decision)
+                raw_response = _hook_envelope(hook_resp, seq=scope.seq)
+                return raw_response
             raw_response = scope.adapter.handle_bound(scope.session, dispatched)
             return raw_response
 
@@ -3013,6 +3513,8 @@ class SessionManager:
         latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
         envelope = dict(envelope)
         envelope["seq"] = int(scope.seq)
+        if canonical in _NORMALIZED_HOSTS:
+            envelope["response"] = envelope.get("body", {})
 
         if canonical in {"claude", "codex"}:
             if info.hook_event_name in {
@@ -3081,7 +3583,11 @@ class SessionManager:
                     or getattr(staged, "_request", None)
                     or ""
                 )
-                if latest_prompt:
+                if latest_prompt and not (
+                    scope.observe_adapter.condition != "active"
+                    and scope.judge_runtime is not None
+                    and scope.judge_runtime.is_slow_cli
+                ):
                     self._invoke_prefetch_request_kind(
                         scope.session.governor,
                         latest_prompt=latest_prompt,
@@ -3093,12 +3599,17 @@ class SessionManager:
                 pass
 
         tool_name, output_cache_key, output_text = self._tool_event_details(
-            dispatched
+            dispatched, normalized=info.normalized
         )
         raw_dispatched_payload = dispatched.get("payload")
         dispatched_payload: Mapping[str, Any] = (
             raw_dispatched_payload
             if isinstance(raw_dispatched_payload, Mapping)
+            else {}
+        )
+        dispatched_tool_call = (
+            dispatched_payload.get("toolCall")
+            if isinstance(dispatched_payload.get("toolCall"), Mapping)
             else {}
         )
         dispatched_call_id = _first_non_blank(
@@ -3107,11 +3618,18 @@ class SessionManager:
                 (dispatched_payload, "tool_use_id"),
                 (dispatched, "call_id"),
                 (dispatched_payload, "call_id"),
+                (dispatched_tool_call, "id"),
             )
         )
+        if dispatched_call_id is None and info.normalized is not None:
+            dispatched_call_id = (
+                info.normalized.tool_call_id or info.normalized.event_id
+            )
         dispatched_cwd = _first_non_blank(
             ((dispatched, "cwd"), (dispatched_payload, "cwd"))
         )
+        if dispatched_cwd is None and info.normalized is not None:
+            dispatched_cwd = info.normalized.cwd
         dispatched_tool_input: Mapping[str, Any] = {}
         for source in (dispatched, dispatched_payload):
             for key in ("tool_input", "arguments", "input"):
@@ -3121,12 +3639,36 @@ class SessionManager:
                     break
             if dispatched_tool_input:
                 break
+        if not dispatched_tool_input and info.normalized is not None:
+            dispatched_tool_input = (
+                info.normalized.arguments or info.normalized.raw_arguments or {}
+            )
+        if not dispatched_tool_input and isinstance(
+            dispatched_tool_call.get("args"), Mapping
+        ):
+            dispatched_tool_input = dispatched_tool_call["args"]
+
+        if self._facts_enricher is not None and info.hook_event_name == "Stop":
+            try:
+                self._facts_enricher.refresh_context_files_on_stop(
+                    scope, cwd=dispatched_cwd
+                )
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+
+        if canonical == "antigravity" and info.hook_event_name == "Stop":
+            try:
+                get_host_adapter("antigravity").clear_pending(info.session_id)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
 
         if info.hook_event_name in {
             "PostToolUse",
             "tools/result",
             "tools/post-execute",
-        }:
+        } or (
+            info.normalized is not None and info.normalized.event_type == "tool_post"
+        ):
             self._remember_output_chars(
                 scope, output_cache_key, len(output_text)
             )
@@ -3200,27 +3742,48 @@ class SessionManager:
         else:
             facts_guard = None
 
+        is_pre_tool_event = (
+            info.hook_event_name in {"PreToolUse", "preToolUse"}
+            or (
+                info.normalized is not None
+                and info.normalized.event_type == "tool_pre"
+            )
+        )
+        if (
+            self._facts_enricher is not None
+            and is_pre_tool_event
+            and effective_decision in {"deny", "block"}
+        ):
+            self._facts_enricher.discard_in_flight(scope, dispatched_call_id)
+
         is_v30 = _is_v30_scope(scope, root)
         if (
             scope.observe_adapter.condition == "active"
-            and canonical in {"claude", "codex"}
+            and canonical in {"claude", "codex", "antigravity"}
             and written_count == 0
             and obs.decision == "neutral"
         ):
             synthetic_id: str | None = None
             synthetic_message: str | None = None
             synthetic_is_deny = False
+            synthetic_queue_antigravity = False
             if info.hook_event_name == "PreToolUse":
                 guard_subtype = (
                     str(facts_guard.get("subtype") or "A.1")
                     if facts_guard is not None
                     else ""
                 )
-                if (
+                allow_facts_guard = (
                     facts_guard is not None
-                    and not is_v30
-                    and guard_subtype == "A.1"
-                ):
+                    and (
+                        (
+                            canonical == "antigravity"
+                            and guard_subtype in {"A.1", "B.1", "C.1"}
+                        )
+                        or (not is_v30 and guard_subtype == "A.1")
+                    )
+                )
+                if allow_facts_guard and facts_guard is not None:
                     guard_reason = str(
                         facts_guard.get("reason_code") or "facts_pre_guard"
                     )
@@ -3237,7 +3800,7 @@ class SessionManager:
                     lever_ids = [guard_subtype]
                     primary_subtype = guard_subtype
                     primary_reason_code = guard_reason
-                elif canonical == "codex":
+                elif canonical in {"codex", "antigravity"}:
                     repo_scanned_earlier = bool(
                         scope.repo_scanned_in_earlier_turn
                         or (
@@ -3299,6 +3862,7 @@ class SessionManager:
                 lever_ids = ["F.4"]
                 primary_subtype = "F.4"
                 primary_reason_code = "large_output_narrowing"
+                synthetic_queue_antigravity = canonical == "antigravity"
             elif (
                 info.hook_event_name == "PostToolUse"
                 and (
@@ -3306,8 +3870,11 @@ class SessionManager:
                     > _CONTEXT_BUDGET_CHARS_THRESHOLD
                     or (
                         scope.tool_step_count >= _CONTEXT_BUDGET_STEP_THRESHOLD
-                        and scope.cumulative_shell_output_chars
-                        > _CONTEXT_BUDGET_STEP_CHARS_THRESHOLD
+                        and (
+                            scope.cumulative_shell_output_chars
+                            > _CONTEXT_BUDGET_STEP_CHARS_THRESHOLD
+                            or canonical == "antigravity"
+                        )
                     )
                 )
                 and (
@@ -3329,8 +3896,16 @@ class SessionManager:
                 lever_ids = ["context_budget_nudge"]
                 primary_subtype = "F.4"
                 primary_reason_code = "context_budget_nudge"
+                synthetic_queue_antigravity = canonical == "antigravity"
             elif (
-                info.hook_event_name == "UserPromptSubmit"
+                (
+                    info.hook_event_name == "UserPromptSubmit"
+                    or (
+                        canonical == "antigravity"
+                        and info.hook_event_name == "PreInvocation"
+                        and is_prompt
+                    )
+                )
                 and prompt_text.strip()
             ):
                 if scope.post_compact_reanchor_pending:
@@ -3361,7 +3936,29 @@ class SessionManager:
                     synthetic_id = (
                         f"tg-turn-delta-steer:{info.session_id}:{scope.seq}"
                     )
-                    synthetic_message = _TURN_DELTA_STEERING_MESSAGE
+                    delta_msg = _TURN_DELTA_STEERING_MESSAGE
+                    if self._facts_enricher is not None:
+                        try:
+                            unmodified_files, changed_files = (
+                                self._facts_enricher.summarize_context_files(
+                                    scope, cwd=dispatched_cwd
+                                )
+                            )
+                        except Exception:  # noqa: BLE001 - best effort
+                            unmodified_files, changed_files = [], []
+                        if unmodified_files:
+                            delta_msg += (
+                                " Unmodified: "
+                                + ",".join(unmodified_files)
+                                + "."
+                            )
+                        if changed_files:
+                            delta_msg += (
+                                " Changed: "
+                                + ",".join(changed_files)
+                                + "."
+                            )
+                    synthetic_message = delta_msg
                     effective_decision = "remind"
                     lever_ids = ["turn_delta_steering"]
                     primary_subtype = "E.1"
@@ -3378,6 +3975,12 @@ class SessionManager:
                         self._facts_enricher.discard_in_flight(
                             scope, dispatched_call_id
                         )
+                elif synthetic_queue_antigravity:
+                    get_host_adapter("antigravity").queue_injection(
+                        info.session_id,
+                        synthetic_message,
+                        (synthetic_id,),
+                    )
                 else:
                     self._inject_synthetic_context(
                         canonical,
@@ -3391,8 +3994,9 @@ class SessionManager:
                     scope.delivery_ids_owned.add(synthetic_id)
                     scope.pending_delivery_ids.add(synthetic_id)
                     self._delivery_owners[synthetic_id] = scope.scope_key
-                written_ids = [synthetic_id]
-                written_count = 1
+                if not synthetic_queue_antigravity:
+                    written_ids = [synthetic_id]
+                    written_count = 1
                 proposed_count += 1
 
         if dedup_key:
@@ -3403,14 +4007,15 @@ class SessionManager:
                 evicted, _ = scope.dedup_cache.popitem(last=False)
                 scope.dedup_digests.pop(evicted, None)
 
-        if info.hook_event_name in {"Stop", "SessionEnd"}:
+        event_name = info.hook_event_name.casefold()
+        if event_name in {"stop", "sessionend"}:
             with self._registry_lock:
                 sibling_scopes = tuple(
                     other for other in self._scopes.values()
                     if other.root_key == scope.root_key and other is not scope
                 )
             self._wait_for_inflight_request_kind(scope, *sibling_scopes)
-        elif info.hook_event_name == "SubagentStop":
+        elif event_name == "subagentstop":
             self._wait_for_inflight_request_kind(scope)
         aux_in, aux_out, aux_cost, aux_model = self._flush_aux_usage(
             root, root_session_id
@@ -3432,6 +4037,7 @@ class SessionManager:
                     "read",
                     "read_file",
                     "file_read",
+                    "view_file",
                 }:
                     try:
                         if os.path.isfile(output_cache_key):
@@ -3497,7 +4103,9 @@ class SessionManager:
                     "model": aux_model,
                     "aux_input_tokens": aux_in,
                     "aux_output_tokens": aux_out,
-                    "aux_cost_usd": round(aux_cost, 8),
+                    "aux_cost_usd": (
+                        round(aux_cost, 8) if aux_cost is not None else None
+                    ),
                     "est_saved_tokens": est_saved_total,
                     "net_saved_tokens": net_saved_total,
                     "proposed_count": proposed_count,
@@ -3529,7 +4137,7 @@ class SessionManager:
             and written_count > 0
             and not zero_savings_steering
         )
-        aux_flush = aux_total > 0 or aux_cost > 0
+        aux_flush = aux_total > 0 or (aux_cost is not None and aux_cost > 0)
         host_model = (
             (
                 _non_blank_str(root.baseline_usage.get("model"))
@@ -3573,7 +4181,10 @@ class SessionManager:
                     est_saved_output_tokens=est_saved_out,
                     aux_input_tokens=aux_in,
                     aux_output_tokens=aux_out,
-                    aux_cost_usd=round(aux_cost, 8),
+                    aux_cost_usd=(
+                        round(aux_cost, 8) if aux_cost is not None else None
+                    ),
+                    aux_cost_known=(aux_cost is not None),
                     main_model=host_model,
                     aux_model=aux_model,
                     reason_code=primary_reason_code or None,
@@ -3585,9 +4196,7 @@ class SessionManager:
                 write_status_snapshot(
                     self._cfg.state_dir,
                     mode=self._mode,
-                    semantic_mode=effective_semantic_mode(
-                        self._cfg, self._environ
-                    ),
+                    semantic_mode=root.semantic_mode,
                 )
             except Exception:  # noqa: BLE001 - snapshot is best effort
                 pass
@@ -3804,6 +4413,8 @@ class SessionManager:
                 owner_key = self._delivery_owners.get(did)
                 if owner_key is None or owner_key[0] != canonical:
                     continue
+                if canonical in _NORMALIZED_HOSTS and owner_key[2] != info.session_id:
+                    continue
                 candidate = self._scopes.get(owner_key)
                 if candidate is not None and not candidate.closed:
                     scope = candidate
@@ -3846,9 +4457,10 @@ class SessionManager:
             if delivery_ids and all(
                 did in scope.synthetic_delivery_ids for did in delivery_ids
             ):
-                for did in delivery_ids:
-                    scope.pending_delivery_ids.discard(did)
-                acked_count = len(delivery_ids)
+                acked_count = sum(
+                    did in scope.pending_delivery_ids for did in delivery_ids
+                )
+                scope.pending_delivery_ids.difference_update(delivery_ids)
                 with self._stats_lock:
                     self._totals["acks"] += acked_count
                 try:
@@ -3908,7 +4520,23 @@ class SessionManager:
                 list(delivery_ids) if delivery_ids else [None]
             )
             receipts: list[Any] = []
+            acked_count = 0
             for did in call_ids:
+                was_pending = did in scope.pending_delivery_ids
+                if isinstance(scope.adapter, NormalizedBridge):
+                    if did is not None and was_pending:
+                        try:
+                            accepted = scope.session.ack(
+                                did,
+                                stage="written",
+                                evidence_id=f"hook_written:{canonical}:{info.event_id}:{did}",
+                            )
+                        except Exception:  # noqa: BLE001 - best effort
+                            continue
+                        if accepted:
+                            scope.pending_delivery_ids.discard(did)
+                            acked_count += 1
+                    continue
                 payload = self._ack_payload(
                     event, info, scope_key, did
                 )
@@ -3918,13 +4546,13 @@ class SessionManager:
                 receipts.append(receipt)
                 if did is not None:
                     scope.pending_delivery_ids.discard(did)
+                    acked_count += int(was_pending)
             latency_ms = round((time.monotonic() - t0) * 1000.0, 3)
             body: dict[str, Any] = {}
             if receipts:
                 last_body = getattr(receipts[-1], "body", None)
                 if isinstance(last_body, Mapping):
                     body = copy.deepcopy(dict(last_body))
-            acked_count = len(delivery_ids)
             if acked_count:
                 with self._stats_lock:
                     self._totals["acks"] += acked_count
@@ -3968,7 +4596,7 @@ class SessionManager:
             )
             root = self._roots.get((canonical, root_session_id))
             if root is None:
-                return neutral_wire_envelope(canonical, event, seq=0)
+                return _neutral_envelope(canonical, event, seq=0)
             matched = [
                 scope
                 for scope in self._scopes.values()
@@ -4018,6 +4646,15 @@ class SessionManager:
                     scope.session.finish(summarize_usage=False)
                 except Exception:  # noqa: BLE001 - best effort
                     pass
+                self._close_judge(scope)
+                self._flush_aux_usage(root, root_session_id)
+                if canonical == "antigravity":
+                    try:
+                        get_host_adapter("antigravity").clear_conversation(
+                            info.session_id, clear_turns=True
+                        )
+                    except Exception:  # noqa: BLE001 - best effort
+                        pass
                 scope.closed = True
                 scope.pending_delivery_ids.clear()
                 with self._registry_lock:
@@ -4078,7 +4715,7 @@ class SessionManager:
             )
         except Exception:  # noqa: BLE001 - telemetry is best effort
             pass
-        return neutral_wire_envelope(canonical, event, seq=0)
+        return _neutral_envelope(canonical, event, seq=0)
 
 
 __all__ = [

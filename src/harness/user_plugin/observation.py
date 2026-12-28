@@ -12,23 +12,28 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from src.engine.agent_adapters.harness_identity import canonical_harness_name
+from src.engine.agent_adapters.harness_identity import canonical_user_plugin_host
+
+from .host_metadata import PRODUCT_HOSTS
+from .receipts import sanitize_new_host_output
 
 _EVENT_NAME_KEYS = ("hook_event_name", "event_name", "name", "event", "type")
 _VALID_CONDITIONS = frozenset({"active", "observe", "off"})
-_VALID_HOSTS = frozenset({"claude", "codex", "dsh"})
 
 
-def _extract_event_name(event: Mapping[str, Any] | None) -> str:
+def _extract_event_name(event: Mapping[str, Any] | None, host: str = "") -> str:
     if event is None or not isinstance(event, Mapping):
         return ""
-    for key in _EVENT_NAME_KEYS:
+    keys = _EVENT_NAME_KEYS
+    if host == "antigravity":
+        keys = ("hookEventName", *_EVENT_NAME_KEYS)
+    for key in keys:
         value = event.get(key)
         if isinstance(value, str) and value.strip():
             return value.strip()
     payload = event.get("payload")
     if isinstance(payload, Mapping):
-        for key in _EVENT_NAME_KEYS:
+        for key in keys:
             value = payload.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
@@ -49,8 +54,8 @@ def _is_dsh_pre_execute(event: Mapping[str, Any] | None) -> bool:
 
 
 def _require_host(host: str) -> str:
-    canonical = canonical_harness_name(host)
-    if canonical not in _VALID_HOSTS:
+    canonical = canonical_user_plugin_host(host)
+    if canonical is None or canonical not in PRODUCT_HOSTS:
         raise ValueError(f"unsupported_host: {host!r}")
     return canonical
 
@@ -87,9 +92,7 @@ def neutral_wire_body(
     canonical = _require_host(host)
     if canonical == "claude":
         return {"output": {}}
-    if canonical == "codex":
-        return {}
-    if _is_dsh_pre_execute(event):
+    if canonical == "dsh" and _is_dsh_pre_execute(event):
         return {"decision": "allow"}
     return {}
 
@@ -155,7 +158,7 @@ def sanitize_active_response(
     response: Any,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     canonical = _require_host(host)
-    event_name = _extract_event_name(event)
+    event_name = _extract_event_name(event, canonical)
     meta: dict[str, Any] = {
         "suppressed_stop_block": False,
         "event_name": event_name,
@@ -170,6 +173,17 @@ def sanitize_active_response(
     else:
         sanitized = normalized
         body = sanitized
+
+    if canonical in ("antigravity", "cursor"):
+        output = sanitize_new_host_output(canonical, event_name, body)
+        if event_name in {"Stop", "stop", "subagentStop"}:
+            meta["suppressed_stop_block"] = bool(body or normalized.get("delivery_ids"))
+        if not is_envelope:
+            return output, meta
+        sanitized["body"] = output
+        if _decision_for_body(canonical, output) not in {"deny", "remind"}:
+            _clear_delivery_fields(sanitized)
+        return sanitized, meta
 
     if canonical == "claude" and event_name in {"Stop", "SubagentStop"}:
         had_output = bool(body.get("output"))
@@ -230,6 +244,14 @@ def _decision_for_body(canonical: str, body: Mapping[str, Any]) -> str:
         if specific_map.get("additionalContext"):
             return "remind"
         return "neutral"
+    if canonical in ("antigravity", "cursor"):
+        permission = body.get("decision" if canonical == "antigravity" else "permission")
+        if permission in ("deny", "allow"):
+            return permission
+        context = body.get("additional_context")
+        if body.get("injectSteps") or (isinstance(context, str) and context.strip()):
+            return "remind"
+        return "neutral"
     if body.get("decision") == "deny":
         return "deny"
     if body.get("decision") == "allow":
@@ -249,7 +271,7 @@ def _extract_observation(
     suppressed_intervention: bool,
 ) -> ObservationRecord:
     canonical = _require_host(host)
-    event_name = _extract_event_name(event)
+    event_name = _extract_event_name(event, canonical)
     if condition == "off":
         proposed: tuple[str, ...] = ()
     else:
@@ -323,7 +345,7 @@ def enforce_condition_boundary(
     if condition == "off":
         record = ObservationRecord(
             host=canonical,
-            event_name=_extract_event_name(event),
+            event_name=_extract_event_name(event, canonical),
             condition="off",
             proposed_delivery_ids=(),
             proposed_count=0,
@@ -413,7 +435,7 @@ class ObserveModeAdapter:
             envelope = neutral_wire_envelope(canonical, event, seq=seq)
             record = ObservationRecord(
                 host=canonical,
-                event_name=_extract_event_name(event),
+                event_name=_extract_event_name(event, canonical),
                 condition="observe",
                 proposed_delivery_ids=(),
                 proposed_count=0,

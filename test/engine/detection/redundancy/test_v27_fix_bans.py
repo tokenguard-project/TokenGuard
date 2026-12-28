@@ -302,3 +302,37 @@ def test_add_tests_pivot_never_lifts_explicit_forbidden_path_ban() -> None:
         _proof([t1, t2], "Write", {"file_path": "config.yaml", "content": "x"})
         is not None
     )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "只读取 bar.py 和 readme.txt，绝对不要修改或创建任何文件。",
+        "不要修改、删除任何文件",
+        "请勿改动和新建任何代码",
+        "别创建或覆盖任何文件",
+    ],
+)
+def test_zh_compound_verb_global_no_write_bans(prompt: str) -> None:
+    bans = read_bans(prompt)
+    assert any(b.kind == "write" and not b.paths and not b.only for b in bans)
+
+
+def test_zh_compound_verb_non_prohibition_and_pivot() -> None:
+    assert read_bans("帮我修改或创建一个配置文件") == ()
+    assert (
+        _proof(
+            ["只读取 bar.py，绝对不要修改或创建任何文件。"],
+            "Write",
+            {"file_path": "foo.py", "content": "x"},
+        )
+        is not None
+    )
+    assert (
+        _proof(
+            ["只读取 bar.py，绝对不要修改或创建任何文件。", "现在帮我创建 foo.py"],
+            "Write",
+            {"file_path": "foo.py", "content": "x"},
+        )
+        is None
+    )

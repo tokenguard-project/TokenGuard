@@ -26,6 +26,7 @@ from src.harness.user_plugin.config import (
     atomic_write_json,
     rotate_file_if_oversized,
 )
+from src.harness.user_plugin.host_contracts import MeasurementKind
 from src.harness.user_plugin.telemetry import (
     SessionLedgerStore,
     read_fail_open_summary,
@@ -35,7 +36,6 @@ from src.harness.user_plugin.usage import (
     DEFAULT_USD_TO_CNY,
     CostEstimate,
     estimate_cost_dual,
-    estimate_cost_usd,
     get_usd_to_cny_rate,
 )
 
@@ -180,18 +180,21 @@ def _estimate_aux_usd(
     input_tokens: int,
     output_tokens: int,
     explicit_aux_cost_usd: float | None,
-) -> float:
+    cost_known: bool | None,
+) -> float | None:
+    if cost_known is False:
+        return None
     if explicit_aux_cost_usd is not None:
         return _non_neg_float(explicit_aux_cost_usd)
-    if aux_model and (input_tokens > 0 or output_tokens > 0):
-        cost, _version = estimate_cost_usd(
-            aux_model,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-        )
-        if cost is not None:
-            return round(max(0.0, float(cost)), 8)
-    return 0.0
+    if not (input_tokens or output_tokens) or aux_model == "ollama":
+        return 0.0
+    return estimate_cost_dual(
+        aux_model,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        allow_cache=False,
+        allow_family_fallback=False,
+    ).usd
 
 
 def _action_label(decision: Any) -> str:
@@ -315,16 +318,19 @@ def _format_log_line(record: Mapping[str, Any]) -> str:
         and _clean_single_line(record.get("decision"), default="").lower()
         in {"neutral", "allow", "unknown", ""}
     ):
-        aux_usd = _non_neg_float(record.get("aux_cost_usd"))
+        aux_usd = _optional_float(record.get("aux_cost_usd", 0.0))
         fx_rate = _optional_float(record.get("usd_to_cny_rate")) or get_usd_to_cny_rate()
-        aux_cny = round(aux_usd * fx_rate, 8)
+        aux_cost = (
+            f"{_format_usd(aux_usd)} / {_format_cny(aux_usd * fx_rate)}"
+            if aux_usd is not None and record.get("aux_cost_known") is not False else "N/A"
+        )
         aux_model = (
             _clean_optional_str(record.get("aux_model"), max_len=64)
             or "unknown"
         )
         return (
             f"[{ts}] [{host}] aux_usage (tool={tool_name})"
-            f" | aux={aux_total} tok ({_format_usd(aux_usd)} / {_format_cny(aux_cny)})"
+            f" | aux={aux_total} tok ({aux_cost})"
             f" | aux_model={aux_model}{session_suffix}"
         )
 
@@ -355,10 +361,11 @@ def _format_log_line(record: Mapping[str, Any]) -> str:
             "N/A (unknown model)" if model else "N/A (model not detected)"
         )
     model_str = model or "unknown"
+    usage_label = " | usage estimated" if record.get("measurement_kind") == "estimated" else ""
     return (
         f"[{ts}] [{host}] {action} {scenario} (tool={tool_name})"
         f" | saved ~{est_total:,} tok (in={est_in:,} out={est_out:,})"
-        f" | cost {cost_str} | model={model_str}{session_suffix}"
+        f" | cost {cost_str} | model={model_str}{session_suffix}{usage_label}"
     )
 
 
@@ -377,11 +384,13 @@ def record_savings_event(
     aux_input_tokens: int = 0,
     aux_output_tokens: int = 0,
     aux_cost_usd: float | None = None,
+    aux_cost_known: bool | None = None,
     model: str | None = None,
     main_model: str | None = None,
     aux_model: str | None = None,
     reason_code: str | None = None,
     usd_to_cny_rate: float | None = None,
+    measurement_kind: MeasurementKind | None = None,
 ) -> dict[str, Any]:
     """Append one redacted savings record to ``savings.jsonl`` and ``savings.log``."""
     state = Path(state_dir)
@@ -438,10 +447,10 @@ def record_savings_event(
     est_cny = cost_est.cny
     fx_rate = cost_est.usd_to_cny_rate
 
-    aux_usd = _estimate_aux_usd(clean_aux_model, aux_in, aux_out, aux_cost_usd)
+    aux_usd = _estimate_aux_usd(clean_aux_model, aux_in, aux_out, aux_cost_usd, aux_cost_known)
     net_tokens = est_total - aux_total
-    net_usd = round(est_usd - aux_usd, 8)
-    net_cny = round(net_usd * fx_rate, 8) if cost_known else None
+    net_usd = round(est_usd - aux_usd, 8) if aux_usd is not None else None
+    net_cny = round(net_usd * fx_rate, 8) if cost_known and net_usd is not None else None
 
     record: dict[str, Any] = {
         "ts": _utc_now_iso(),
@@ -469,6 +478,7 @@ def record_savings_event(
         "aux_output_tokens": aux_out,
         "aux_total_tokens": aux_total,
         "aux_cost_usd": aux_usd,
+        "aux_cost_known": aux_usd is not None,
         "net_saved_tokens": net_tokens,
         "net_saved_usd": net_usd,
         "net_saved_cny": net_cny,
@@ -477,6 +487,8 @@ def record_savings_event(
         "model": effective_main_model,
         "reason_code": clean_reason,
     }
+    if measurement_kind in ("measured", "estimated", "unavailable"):
+        record["measurement_kind"] = measurement_kind
 
     jsonl_file = savings_jsonl_path(state)
     log_file = savings_log_path(state)
@@ -569,15 +581,17 @@ def record_session_summary(
         if net_saved_tokens is None
         else net_saved_tokens
     )
-    n_usd = _finite_float(
-        summary.get("net_saved_usd") if net_saved_usd is None else net_saved_usd
+    n_usd = _optional_float(
+        summary.get("net_saved_usd", 0.0) if net_saved_usd is None else net_saved_usd
     )
     fx_rate = (
         _optional_float(usd_to_cny_rate)
         or _optional_float(summary.get("usd_to_cny_rate"))
         or get_usd_to_cny_rate()
     )
-    if net_saved_cny is not None:
+    if n_usd is None:
+        currency = "N/A"
+    elif net_saved_cny is not None:
         n_cny = _finite_float(net_saved_cny)
     elif net_saved_usd is None and "net_saved_cny" in summary:
         raw_sum_cny = _finite_float(summary.get("net_saved_cny"))
@@ -588,13 +602,17 @@ def record_session_summary(
         )
     else:
         n_cny = round(n_usd * fx_rate, 8)
+    if n_usd is not None:
+        currency = f"{_format_usd(n_usd)} / {_format_cny(n_cny)}"
+
+    usage_label = " | usage estimated" if summary.get("measurement_kind") == "estimated" else ""
 
     line = (
         f"[{_utc_now_iso()}] [SESSION-SUMMARY] [{clean_host}]"
         f" session={clean_session} reason={clean_reason}"
         f" | interventions={n_int} (blocks={n_blk})"
         f" | est_saved={n_est} tok | aux={n_aux} tok"
-        f" | net_saved={n_net:+d} tok ({_format_usd(n_usd)} / {_format_cny(n_cny)})"
+        f" | net_saved={n_net:+d} tok ({currency}){usage_label}"
     )
     log_file = savings_log_path(state)
     lock = _lock_for(state)
@@ -706,17 +724,15 @@ def write_status_snapshot(
     else:
         eff_est_cny = round(eff_est_usd * fx_rate, 6)
 
-    eff_net_usd = round(
-        _finite_float(
-            summary.get("net_saved_usd")
-            if net_saved_usd is None
-            else net_saved_usd
-        ),
-        6,
+    raw_net_usd = _optional_float(
+        summary.get("net_saved_usd", 0.0) if net_saved_usd is None else net_saved_usd
     )
-    if net_saved_cny is not None:
+    eff_net_usd = round(raw_net_usd, 6) if raw_net_usd is not None else None
+    if eff_net_usd is None:
+        eff_net_cny = None
+    elif net_saved_cny is not None:
         eff_net_cny = round(_finite_float(net_saved_cny), 6)
-    elif net_saved_usd is None and "net_saved_cny" in summary:
+    elif net_saved_usd is None and summary.get("net_saved_cny") is not None:
         eff_net_cny = round(summary["net_saved_cny"], 6)
     else:
         eff_net_cny = round(eff_net_usd * fx_rate, 6)
@@ -770,10 +786,28 @@ def _empty_bucket() -> dict[str, Any]:
         "est_saved_cny": 0.0,
         "unknown_cost_events": 0,
         "aux_tokens": 0,
+        "aux_cost_known": True,
         "net_saved_tokens": 0,
         "net_saved_usd": 0.0,
         "net_saved_cny": 0.0,
     }
+
+
+def _add_net_cost(bucket: dict[str, Any], usd: float | None, cny: float | None) -> None:
+    if usd is None or cny is None:
+        bucket["aux_cost_known"] = False
+        bucket["net_saved_usd"] = bucket["net_saved_cny"] = None
+    elif bucket["aux_cost_known"]:
+        bucket["net_saved_usd"] = round(bucket["net_saved_usd"] + usd, 8)
+        bucket["net_saved_cny"] = round(bucket["net_saved_cny"] + cny, 8)
+
+
+def _record_measurement_kind(bucket: dict[str, Any], kind: Any) -> None:
+    # An estimate anywhere in the summary makes the combined usage estimated.
+    if kind == "estimated" or (
+        kind == "measured" and bucket.get("measurement_kind") != "estimated"
+    ) or (kind == "unavailable" and "measurement_kind" not in bucket):
+        bucket["measurement_kind"] = kind
 
 
 def _accumulate_bucket(
@@ -786,8 +820,9 @@ def _accumulate_bucket(
     cost_known: bool,
     aux_tokens: int,
     net_tokens: int,
-    net_usd: float,
-    net_cny: float,
+    net_usd: float | None,
+    net_cny: float | None,
+    measurement_kind: str | None,
 ) -> None:
     bucket["interventions"] += 1
     if is_block:
@@ -802,8 +837,8 @@ def _accumulate_bucket(
         bucket["unknown_cost_events"] += 1
     bucket["aux_tokens"] += aux_tokens
     bucket["net_saved_tokens"] += net_tokens
-    bucket["net_saved_usd"] = round(bucket["net_saved_usd"] + net_usd, 8)
-    bucket["net_saved_cny"] = round(bucket["net_saved_cny"] + net_cny, 8)
+    _add_net_cost(bucket, net_usd, net_cny)
+    _record_measurement_kind(bucket, measurement_kind)
 
 
 def summarize_savings(
@@ -911,7 +946,9 @@ def summarize_savings(
             if "aux_total_tokens" in ev
             else aux_in + aux_out
         )
-        cost_known = bool(ev.get("cost_known", "est_saved_usd" in ev))
+        cost_known = bool(ev.get(
+            "cost_known", ev.get("est_saved_usd_known", ev.get("est_saved_usd") is not None)
+        ))
         est_usd = _non_neg_float(ev.get("est_saved_usd")) if cost_known else 0.0
         raw_est_cny = _optional_float(ev.get("est_saved_cny"))
         est_cny = (
@@ -919,14 +956,16 @@ def summarize_savings(
             if (cost_known and raw_est_cny is not None)
             else (round(est_usd * ev_fx, 8) if cost_known else 0.0)
         )
-        aux_usd = _non_neg_float(ev.get("aux_cost_usd"))
-        aux_cny = round(aux_usd * ev_fx, 8)
+        aux_usd = _optional_float(ev.get("aux_cost_usd", 0.0))
+        if ev.get("aux_cost_known") is False:
+            aux_usd = None
+        aux_cny = round(aux_usd * ev_fx, 8) if aux_usd is not None else None
 
         est_saved_input_total += est_in
         est_saved_output_total += est_out
         aux_input_total += aux_in
         aux_output_total += aux_out
-        aux_cost_usd_total = round(aux_cost_usd_total + aux_usd, 8)
+        aux_cost_usd_total = round(aux_cost_usd_total + (aux_usd or 0.0), 8)
 
         acc_kwargs = {
             "is_block": is_block,
@@ -936,8 +975,9 @@ def summarize_savings(
             "cost_known": cost_known,
             "aux_tokens": aux_total,
             "net_tokens": est_total - aux_total,
-            "net_usd": round(est_usd - aux_usd, 8),
-            "net_cny": round(est_cny - aux_cny, 8),
+            "net_usd": round(est_usd - aux_usd, 8) if aux_usd is not None else None,
+            "net_cny": round(est_cny - aux_cny, 8) if aux_cny is not None else None,
+            "measurement_kind": ev.get("measurement_kind"),
         }
         _accumulate_bucket(totals, **acc_kwargs)
 
@@ -965,7 +1005,7 @@ def summarize_savings(
             logged_in + aux_in,
             logged_out + aux_out,
             logged_tokens + aux_total,
-            round(logged_usd + aux_usd, 8),
+            round(logged_usd + (aux_usd or 0.0), 8),
             ev_fx,
         )
 
@@ -976,7 +1016,7 @@ def summarize_savings(
     for entry in ledger_sessions:
         ledger_sid = entry.get("root_session_id")
         usage = entry.get("aux_usage")
-        if not isinstance(ledger_sid, str) or not isinstance(usage, Mapping):
+        if not isinstance(ledger_sid, str):
             continue
         sid = _clean_single_line(ledger_sid, default="unknown", max_len=_MAX_FIELD_LEN)
         if session_filter is not None and sid != session_filter:
@@ -989,39 +1029,72 @@ def summarize_savings(
         if host_filter is not None and ledger_host != host_filter:
             continue
 
+        baseline = entry.get("baseline_usage")
+        if isinstance(baseline, Mapping) and baseline.get("measurement_kind") in (
+            "measured", "estimated", "unavailable"
+        ):
+            sess_bucket = by_session.setdefault(
+                sid, {"host": ledger_host, "model": "unknown", **_empty_bucket()},
+            )
+            host_bucket = by_host.setdefault(ledger_host, _empty_bucket())
+            for bucket in (totals, sess_bucket, host_bucket):
+                _record_measurement_kind(bucket, baseline["measurement_kind"])
+        if not isinstance(usage, Mapping):
+            continue
+
         ledger_in = _non_neg_int(
             usage.get("input_tokens", usage.get("aux_input_tokens"))
         )
         ledger_out = _non_neg_int(
             usage.get("output_tokens", usage.get("aux_output_tokens"))
         )
-        ledger_usd = _non_neg_float(usage.get("cost_usd", usage.get("aux_cost_usd")))
+        ledger_tokens = _non_neg_int(
+            usage.get("total_tokens", usage.get("aux_total_tokens", ledger_in + ledger_out))
+        )
+        calls = usage.get("calls_total", usage.get("calls"))
+        ledger_usd = _optional_float(usage.get("cost_usd", usage.get("aux_cost_usd")))
+        if not ledger_tokens and (calls == 0 or not usage):
+            ledger_usd = 0.0
+        elif usage.get("cost_known") is False:
+            ledger_usd = None
         logged_in, logged_out, logged_tokens, logged_usd, root_fx = event_aux_by_root.get(
             sid, (0, 0, 0, 0.0, default_fx)
         )
         # Ledger totals include overhead already attached to intervention rows.
         # Apply only the difference for each root, including its child rows.
-        extra_tokens = max(0, ledger_in + ledger_out - logged_tokens)
-        extra_usd = round(max(0.0, ledger_usd - logged_usd), 8)
+        extra_tokens = max(0, ledger_tokens - logged_tokens)
+        extra_usd = (
+            round(max(0.0, ledger_usd - logged_usd), 8) if ledger_usd is not None else None
+        )
         aux_input_total += max(0, ledger_in - logged_in)
         aux_output_total += max(0, ledger_out - logged_out)
-        aux_cost_usd_total = round(aux_cost_usd_total + extra_usd, 8)
-        if extra_tokens or extra_usd:
-            extra_cny = round(extra_usd * root_fx, 8)
-            if sess_bucket is None:
-                sess_bucket = {
-                    "host": ledger_host, "model": "unknown", **_empty_bucket()
-                }
-                by_session[sid] = sess_bucket
+        aux_cost_usd_total = round(aux_cost_usd_total + (extra_usd or 0.0), 8)
+        if extra_tokens or extra_usd != 0.0:
+            sess_bucket = by_session.setdefault(
+                sid, {"host": ledger_host, "model": "unknown", **_empty_bucket()},
+            )
             host_bucket = by_host.setdefault(ledger_host, _empty_bucket())
             for bucket in (totals, sess_bucket, host_bucket):
                 bucket["aux_tokens"] += extra_tokens
                 bucket["net_saved_tokens"] -= extra_tokens
-                bucket["net_saved_usd"] = round(bucket["net_saved_usd"] - extra_usd, 8)
-                bucket["net_saved_cny"] = round(bucket["net_saved_cny"] - extra_cny, 8)
+                _add_net_cost(
+                    bucket,
+                    -extra_usd if extra_usd is not None else None,
+                    -extra_usd * root_fx if extra_usd is not None else None,
+                )
 
     recent_events = matched[-tail_n:] if tail_n > 0 else []
 
+    aux_cost_known = totals["aux_cost_known"]
+    aux_cost_cny = (
+        round(totals["est_saved_cny"] - totals["net_saved_cny"], 8) if aux_cost_known else None
+    )
+    # Keep mixed-price lower bounds and empty totals. A wholly unpriced bucket
+    # has no monetary savings estimate, even when its judge cost is known.
+    for group in ((totals,), by_scenario.values(), by_host.values(), by_host_model.values(), by_session.values()):
+        for bucket in group:
+            if 0 < bucket["unknown_cost_events"] == bucket["interventions"]:
+                bucket["net_saved_usd"] = bucket["net_saved_cny"] = None
     return {
         "interventions": totals["interventions"],
         "blocks": totals["blocks"],
@@ -1036,11 +1109,13 @@ def summarize_savings(
         "aux_input_tokens": aux_input_total,
         "aux_output_tokens": aux_output_total,
         "aux_tokens": totals["aux_tokens"],
-        "aux_cost_usd": aux_cost_usd_total,
-        "aux_cost_cny": round(totals["est_saved_cny"] - totals["net_saved_cny"], 8),
+        "aux_cost_known": aux_cost_known,
+        "aux_cost_usd": aux_cost_usd_total if aux_cost_known else None,
+        "aux_cost_cny": aux_cost_cny,
         "net_saved_tokens": totals["net_saved_tokens"],
         "net_saved_usd": totals["net_saved_usd"],
         "net_saved_cny": totals["net_saved_cny"],
+        "measurement_kind": totals.get("measurement_kind"),
         "by_scenario": dict(
             sorted(
                 by_scenario.items(),
@@ -1098,6 +1173,10 @@ def format_savings_report(summary: Mapping[str, Any]) -> str:
         f"Est. Saved    : ~{est_tokens:,} tok (in={est_in:,}, out={est_out:,})",
         f"Est. Cost     : {cost_line} (conservative lower bound; 1 USD = {fx_rate:.2f} CNY)",
     ]
+    if summary.get("aux_cost_known") is False:
+        lines.append(f"Net Saved     : {_finite_int(summary.get('net_saved_tokens')):+,} tok (N/A, unknown judge cost)")
+    elif summary.get("net_saved_usd", 0.0) is None:
+        lines.append(f"Net Saved     : {_finite_int(summary.get('net_saved_tokens')):+,} tok (N/A)")
 
     by_scenario = summary.get("by_scenario")
     if isinstance(by_scenario, Mapping) and by_scenario:
@@ -1148,10 +1227,11 @@ def format_savings_report(summary: Mapping[str, Any]) -> str:
             if not isinstance(stats, Mapping):
                 continue
             s_host = str(stats.get("host") or "unknown")
+            usage_label = " | usage estimated" if stats.get("measurement_kind") == "estimated" else ""
             lines.append(
                 f"  - {sid} [{s_host}]: {_non_neg_int(stats.get('interventions'))} interventions"
                 f" | ~{_non_neg_int(stats.get('est_saved_tokens')):,} tok"
-                f" | {_bucket_cost_text(stats, fx_rate)}"
+                f" | {_bucket_cost_text(stats, fx_rate)}{usage_label}"
             )
 
     recent = summary.get("recent_events")

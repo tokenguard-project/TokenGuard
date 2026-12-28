@@ -115,7 +115,18 @@ def test_save_load_roundtrip(tmp_path: Path) -> None:
     assert written.exists()
     assert not list(state.glob("*.tmp"))
     loaded = load_config(state)
-    assert loaded == cfg
+    # P0 security invariant: raw inline api_key is never persisted to disk.
+    assert loaded.api_key is None
+    assert "secret-key" not in written.read_text(encoding="utf-8")
+    assert loaded == PluginConfig(
+        state_dir=str(state),
+        preset="W1-MATURE-V29-测试",
+        semantic_model="deepseek-v4-flash",
+        hosts_enabled=("claude", "codex"),
+        rq5={"participant_id": "P-1", "task_id": "T-9"},
+        api_key=None,
+        pipe_name="custom-pipe",
+    )
     assert loaded.rq5["redact_logs"] is True
     assert loaded.rq5["participant_id"] == "P-1"
     assert loaded.rq5["task_id"] == "T-9"
@@ -289,7 +300,8 @@ def test_to_redacted_dict() -> None:
     redacted = with_key.to_redacted_dict()
     assert redacted["api_key"] == REDACTED_VALUE
     assert "super-secret" not in json.dumps(redacted)
-    assert with_key.to_dict()["api_key"] == "super-secret"
+    assert with_key.to_dict()["api_key"] is None
+    assert "super-secret" not in json.dumps(with_key.to_dict())
 
     without_key = PluginConfig()
     assert without_key.to_redacted_dict()["api_key"] is None

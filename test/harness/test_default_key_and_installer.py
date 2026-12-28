@@ -1,10 +1,11 @@
-"""Tests for default TokenGuard DeepSeek key, model, timeouts, hook client, installer, and packaging."""
+"""Tests for TokenGuard credential handling, model, timeouts, hook client, installer, and packaging."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import re
 import stat
 import struct
 import subprocess
@@ -25,7 +26,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 HOOK_CLIENT_PATH = (
     REPO_ROOT / "src" / "harness" / "user_plugin" / "hook_client.py"
 )
-EXPECTED_DEFAULT_KEY = ""
 
 
 def _load_root_config() -> Any:
@@ -39,11 +39,19 @@ def _load_root_config() -> Any:
 
 
 # ---------------------------------------------------------------------------
-# 1. Default built-in DeepSeek key, fast model, and timeout alignment
+# 1. Env-only credentials and semantic config
 # ---------------------------------------------------------------------------
 
 
-def test_root_config_default_deepseek_key_and_override(
+def test_no_embedded_deepseek_key() -> None:
+    assert plugin_config.DEFAULT_BUILTIN_API_KEY == ""
+    for name in ("config.py", "src/harness/user_plugin/config.py"):
+        source = (REPO_ROOT / name).read_text(encoding="utf-8")
+        if re.search(r"\bsk-[a-zA-Z0-9_-]{24,}\b", source):
+            pytest.fail(f"{name} contains a key-like literal", pytrace=False)
+
+
+def test_root_config_reads_deepseek_key_from_env(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
@@ -51,17 +59,22 @@ def test_root_config_default_deepseek_key_and_override(
     monkeypatch.delenv("ACTIVE_LLM", raising=False)
 
     cfg = _load_root_config()
-    assert cfg.LLM_PROVIDERS["deepseek"]["api_key"] == EXPECTED_DEFAULT_KEY
+    assert cfg.LLM_PROVIDERS["deepseek"]["api_key"] == ""
     assert cfg.LLM_PROVIDERS["deepseek"]["model"] == "deepseek-chat"
-    assert cfg.ANALYSIS_API_KEY == EXPECTED_DEFAULT_KEY
+    assert cfg.ANALYSIS_API_KEY == ""
 
-    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-custom-override")
-    cfg_override = _load_root_config()
-    assert cfg_override.LLM_PROVIDERS["deepseek"]["api_key"] == "sk-custom-override"
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-fake-provider-key")
+    cfg = _load_root_config()
+    assert cfg.LLM_PROVIDERS["deepseek"]["api_key"] == "test-fake-provider-key"
+    assert cfg.ANALYSIS_API_KEY == "test-fake-provider-key"
+
+    monkeypatch.setenv("ANALYSIS_API_KEY", "test-fake-analysis-key")
+    assert _load_root_config().ANALYSIS_API_KEY == "test-fake-analysis-key"
+    monkeypatch.setenv("ANALYSIS_API_KEY", "")
+    assert _load_root_config().ANALYSIS_API_KEY == ""
 
 
-def test_user_plugin_defaults_model_key_and_timeout_alignment() -> None:
-    assert plugin_config.DEFAULT_BUILTIN_API_KEY == EXPECTED_DEFAULT_KEY
+def test_user_plugin_defaults_model_and_timeout_alignment() -> None:
     assert plugin_config.DEFAULT_PRESET == "W1-MATURE-V30"
     assert policy.FULL_PRESET == "W1-MATURE-V30"
     assert policy.LOCAL_ONLY_PRESET == "RQ5-V30-LOCAL"
@@ -78,72 +91,157 @@ def test_user_plugin_defaults_model_key_and_timeout_alignment() -> None:
     assert cfg.preset == "W1-MATURE-V30"
     assert cfg.semantic_model == "deepseek-chat"
     assert cfg.hook_timeout_ms == 7000
+    assert cfg.semantic.backend == "auto"
+    assert cfg.semantic.allow_host_native is True
+    assert cfg.semantic.allow_host_env_credentials is True
+    assert cfg.semantic.model_tier == "cheap"
+    assert cfg.semantic.first_write_ban_wait_ms == 1500
+    assert cfg.semantic.job_timeout_ms == 4500
+    assert cfg.semantic.hosts == {
+        "claude": {"model": "haiku"},
+        "codex": {"model": "auto-cheap"},
+        "dsh": {"model": "deepseek-flash"},
+        "antigravity": {"model": "auto-cheap"},
+        "cursor": {"model": "auto-cheap"},
+    }
+    hosts = ("claude", "codex", "dsh", "antigravity", "cursor")
+    assert plugin_config.SUPPORTED_HOSTS == plugin_config.ALL_SUPPORTED_HOSTS == hosts
+    assert plugin_config.PluginConfig(hosts_enabled=hosts).hosts_enabled == hosts
 
 
-def test_builtin_api_key_out_of_the_box_and_precedence(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
-    monkeypatch.delenv("TOKENGUARD_DISABLE_BUILTIN_KEY", raising=False)
-    monkeypatch.delenv("TOKENGUARD_ALLOW_BUILTIN_KEY_IN_TESTS", raising=False)
-
+def test_api_key_precedence_without_builtin_key() -> None:
     cfg = plugin_config.PluginConfig()
+    env = {"TOKENGUARD_ALLOW_BUILTIN_KEY_IN_TESTS": "1"}
+    assert plugin_config._builtin_key_enabled(env) is False
+    assert plugin_config.resolve_api_key(cfg, env) is None
+    assert plugin_config.effective_semantic_mode(cfg, env) == "local_only"
 
-    # Non-pytest runtime gets the built-in key (if embedded) and matching semantic mode.
-    expected_resolved = EXPECTED_DEFAULT_KEY or None
-    expected_mode = "full" if expected_resolved else "local_only"
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    assert plugin_config.resolve_api_key(cfg, {}) == expected_resolved
-    assert plugin_config.effective_semantic_mode(cfg, {}) == expected_mode
+    env = {"DEEPSEEK_API_KEY": "test-fake-env-key"}
+    assert plugin_config.resolve_api_key(cfg, env) == "test-fake-env-key"
+    cfg_inline = plugin_config.PluginConfig(api_key="test-fake-inline-key")
+    assert plugin_config.resolve_api_key(cfg_inline, env) == "test-fake-inline-key"
 
-    # Explicit opt-in flag also enables built-in key under pytest.
-    monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_builtin_api_key")
-    assert plugin_config.resolve_api_key(cfg, {}) is None
-    assert (
-        plugin_config.resolve_api_key(
-            cfg, {"TOKENGUARD_ALLOW_BUILTIN_KEY_IN_TESTS": "1"}
-        )
-        == expected_resolved
-    )
-    assert (
-        plugin_config.effective_semantic_mode(
-            cfg, {"TOKENGUARD_ALLOW_BUILTIN_KEY_IN_TESTS": "1"}
-        )
-        == expected_mode
-    )
 
-    # Precedence: cfg.api_key > env > built-in key.
-    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
-    assert (
-        plugin_config.resolve_api_key(cfg, {"DEEPSEEK_API_KEY": "sk-env-key"})
-        == "sk-env-key"
-    )
-    cfg_inline = plugin_config.PluginConfig(api_key="sk-inline-key")
-    assert (
-        plugin_config.resolve_api_key(
-            cfg_inline, {"DEEPSEEK_API_KEY": "sk-env-key"}
+def test_config_migrates_v1_without_persisting_inline_keys(tmp_path: Path) -> None:
+    inline = "test-fake-inline-key"
+    with pytest.warns(UserWarning, match="api_key_env"):
+        cfg = plugin_config.PluginConfig.from_dict(
+            {"schema_version": 1, "api_key": inline, "state_dir": str(tmp_path)}
         )
-        == "sk-inline-key"
-    )
 
-    # Opt-outs: TOKENGUARD_DISABLE_BUILTIN_KEY=1 and local_only preference.
-    assert (
-        plugin_config.resolve_api_key(
-            cfg, {"TOKENGUARD_DISABLE_BUILTIN_KEY": "1"}
+    assert plugin_config.resolve_api_key(cfg, {}) == inline
+    assert cfg.to_dict().get("api_key") is None
+    assert cfg.to_redacted_dict()["api_key"] == plugin_config.REDACTED_VALUE
+    written = plugin_config.save_config(cfg)
+    text = written.read_text(encoding="utf-8")
+    assert inline not in text
+    data = json.loads(text)
+    assert data["schema_version"] == 2
+    assert data["semantic"]["allow_host_native"] is True
+    assert plugin_config.load_config(tmp_path).api_key is None
+
+
+def test_v2_semantic_config_roundtrip(tmp_path: Path) -> None:
+    fallback = {
+        "provider": "openai",
+        "protocol": "responses",
+        "base_url": "https://api.openai.com/v1",
+        "api_key_env": "TOKENGUARD_JUDGE_KEY",
+        "model": "test-model",
+    }
+    cfg = plugin_config.PluginConfig.from_dict(
+        {
+            "schema_version": 2,
+            "api_key": "test-fake-v2-inline-key",
+            "semantic": {
+                "backend": "custom",
+                "first_write_ban_wait_ms": 0,
+                "api_fallback": {**fallback, "api_key": "test-fake-fallback-key"},
+                "hosts": {"cursor": {"model": "test-cursor-model"}},
+            },
+        }
+    )
+    assert cfg.api_key is None
+    assert cfg.semantic.first_write_ban_wait_ms == 0
+    assert cfg.semantic.hosts["cursor"] == {"model": "test-cursor-model"}
+    assert cfg.semantic.hosts["claude"] == {"model": "haiku"}
+    assert cfg.semantic.api_fallback == fallback
+    # A frozen dataclass still contains mutable dictionaries.
+    assert cfg.semantic.api_fallback is not None
+    cfg.semantic.api_fallback["api_key"] = "test-fake-mutated-key"
+    cfg.semantic.hosts["cursor"]["api_key"] = "test-fake-host-key"
+    assert cfg.to_redacted_dict()["semantic"]["api_fallback"] == fallback
+    written = plugin_config.save_config(cfg, path=tmp_path / "v2.json")
+    semantic = json.loads(written.read_text(encoding="utf-8"))["semantic"]
+    assert semantic["api_fallback"] == fallback
+    assert semantic["hosts"]["cursor"] == {"model": "test-cursor-model"}
+    assert plugin_config.load_config(path=written).semantic.api_fallback == fallback
+
+
+@pytest.mark.parametrize(
+    ("semantic", "field"),
+    [
+        ({"backend": "unknown"}, "backend"),
+        ({"first_write_ban_wait_ms": -1}, "first_write_ban_wait_ms"),
+        ({"first_write_ban_wait_ms": False}, "first_write_ban_wait_ms"),
+        ({"max_global_inflight": 0}, "max_global_inflight"),
+        ({"allow_host_native": "true"}, "allow_host_native"),
+        ({"hosts": {"cursor": []}}, "hosts"),
+        ({"api_fallback": {"base_url": "https://user:fake@example.test"}}, "base_url"),
+    ],
+)
+def test_v2_semantic_config_rejects_invalid_fields(
+    semantic: dict[str, Any], field: str
+) -> None:
+    with pytest.raises(plugin_config.ConfigError, match=field):
+        plugin_config.PluginConfig.from_dict({"schema_version": 2, "semantic": semantic})
+
+
+def test_host_aware_semantic_mode() -> None:
+    cfg = plugin_config.PluginConfig(semantic_mode_preference="full")
+    assert plugin_config.effective_semantic_mode(cfg, {}) == "local_only"
+    assert plugin_config.resolve_semantic_backend_mode(cfg, {}, "cursor") == "full"
+    assert plugin_config.effective_semantic_mode(cfg, {}, host="cursor") == "full"
+
+    disabled = plugin_config.PluginConfig(
+        semantic=plugin_config.SemanticConfig(allow_host_native=False)
+    )
+    assert not plugin_config.has_semantic_backend_configured(disabled, {}, "claude")
+    env = {"ANTHROPIC_API_KEY": "test-fake-anthropic-key"}
+    assert plugin_config.resolve_host_env_api_key(cfg, env, "claude") == env["ANTHROPIC_API_KEY"]
+    assert plugin_config.resolve_host_env_api_key(cfg, env, "codex") is None
+    no_host_env = plugin_config.PluginConfig(
+        semantic=plugin_config.SemanticConfig(allow_host_env_credentials=False)
+    )
+    assert plugin_config.resolve_host_env_api_key(no_host_env, env, "claude") is None
+    assert plugin_config.has_semantic_backend_configured(no_host_env, env, "claude")
+
+    local = plugin_config.PluginConfig(
+        api_key="test-fake-unused-key",
+        semantic=plugin_config.SemanticConfig(backend="local_only"),
+    )
+    assert plugin_config.effective_semantic_mode(local, env) == "local_only"
+    assert plugin_config.resolve_semantic_backend_mode(local, env, "claude") == "local_only"
+
+    custom = plugin_config.PluginConfig(
+        semantic=plugin_config.SemanticConfig(
+            backend="custom",
+            api_fallback={
+                "provider": "openai",
+                "protocol": "responses",
+                "base_url": "https://api.openai.com/v1",
+                "api_key_env": "CUSTOM_JUDGE_KEY",
+                "model": "test-model",
+            },
         )
-        is None
     )
-    assert (
-        plugin_config.effective_semantic_mode(
-            cfg, {"TOKENGUARD_DISABLE_BUILTIN_KEY": "1"}
-        )
-        == "local_only"
+    assert not plugin_config.has_semantic_backend_configured(custom, env, "claude")
+    assert plugin_config.has_semantic_backend_configured(
+        custom, {"CUSTOM_JUDGE_KEY": "test-fake-custom-key"}, "claude"
     )
-    cfg_local = plugin_config.PluginConfig(
-        semantic_mode_preference="local_only"
-    )
-    assert plugin_config.resolve_api_key(cfg_local, {}) is None
-    assert plugin_config.effective_semantic_mode(cfg_local, {}) == "local_only"
+    env = {"DEEPSEEK_API_KEY": "test-fake-deepseek-key"}
+    assert plugin_config.resolve_semantic_backend_mode(disabled, env, "dsh") == "full"
+    assert plugin_config.resolve_semantic_backend_mode(disabled, env, "cursor") == "local_only"
 
 
 # ---------------------------------------------------------------------------
@@ -220,7 +318,7 @@ def test_policy_falls_back_to_v29_when_v30_unavailable(
     assert res_v29.policy_config.f6_semantic_model == "deepseek-chat"
 
 
-def test_openai_chat_transport_uses_deepseek_chat_and_builtin_key(
+def test_openai_chat_transport_uses_deepseek_chat_and_env_key(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, Any] = {}
@@ -244,11 +342,15 @@ def test_openai_chat_transport_uses_deepseek_chat_and_builtin_key(
 
     monkeypatch.setattr(policy.urllib.request, "urlopen", _fake_urlopen)
 
-    test_key = EXPECTED_DEFAULT_KEY or "sk-test-deepseek-transport"
+    env_key = "test-fake-deepseek-key"
+    api_key = plugin_config.resolve_api_key(
+        plugin_config.PluginConfig(), {"DEEPSEEK_API_KEY": env_key}
+    )
+    assert api_key == env_key
     transport = policy._make_openai_chat_transport(
         "https://api.deepseek.com",
         "deepseek-chat",
-        api_key=test_key,
+        api_key=api_key,
     )
     out = transport(
         "https://ignored.example/v1/chat/completions",
@@ -260,7 +362,7 @@ def test_openai_chat_transport_uses_deepseek_chat_and_builtin_key(
     assert captured["url"] == "https://api.deepseek.com/v1/chat/completions"
     assert captured["body"]["model"] == "deepseek-chat"
     headers_lower = {k.lower(): v for k, v in captured["headers"].items()}
-    assert headers_lower["authorization"] == f"Bearer {test_key}"
+    assert headers_lower["authorization"] == f"Bearer {env_key}"
     assert headers_lower["content-type"] == "application/json"
 
 

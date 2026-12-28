@@ -17,25 +17,34 @@ import stat
 import threading
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
+from inspect import signature
 from pathlib import Path
 from typing import Any
 
 from src.engine.agent_adapters import claude_online as _claude_adapter
 from src.engine.agent_adapters import codex as _codex_adapter
 from src.engine.agent_adapters import dsh as _dsh_adapter
-from src.engine.agent_adapters.harness_identity import canonical_harness_name
+from src.engine.agent_adapters.harness_identity import canonical_user_plugin_host
+from src.engine.agent_adapters.normalized_bridge import (
+    _GRAPH_TOOL_NAMES as _NORMALIZED_GRAPH_TOOL_NAMES,
+)
+from src.engine.agent_adapters.normalized_event import NormalizedEvent, ToolEvidence
 from src.engine.balance.followup import generic_tool_identity, tool_path_key
 from src.engine.balance.online_proof import canonical_request_digest
 from src.engine.detection.redundancy.online_governor import (
     is_proven_readonly_shell,
 )
+from src.engine.modeling.observation.records import PendingCall
 from src.engine.semantics.shell_effects import command_write_facts
+from src.harness.user_plugin.host_registry import get_host_adapter
 
 HOST_FACTS_KEY: dict[str, str] = {
     "claude": "trusted_facts",
     "codex": "facts",
     "dsh": "proof_facts",
+    "antigravity": "facts",
+    "cursor": "facts",
 }
 _STATE_KEY = "_user_trusted_facts_state"
 _SHELL_TOOL_NAMES = frozenset(
@@ -60,16 +69,49 @@ _WRITE_TOOL_NAMES = frozenset(
         "patch",
         "apply_patch",
         "write_file",
+        "write_to_file",
         "create_file",
         "delete_file",
+        "replace_file_content",
+        "multi_replace_file_content",
     }
 )
 _WRITE_OPS = frozenset({"file_edit", "file_write", "write", "file_delete"})
-_FULL_WRITE_TOOL_NAMES = frozenset({"write", "write_file", "create_file"})
-_EXACT_EDIT_TOOL_NAMES = frozenset({"edit", "edit_file", "multiedit"})
-_PATH_INPUT_KEYS = ("file_path", "filePath", "path", "target_file")
-_WRITE_CONTENT_KEYS = ("content", "text", "new_content", "file_text")
+_FULL_WRITE_TOOL_NAMES = frozenset(
+    {"write", "write_file", "write_to_file", "create_file"}
+)
+_EXACT_EDIT_TOOL_NAMES = frozenset(
+    {
+        "edit",
+        "edit_file",
+        "multiedit",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+_PATH_INPUT_KEYS = (
+    "file_path",
+    "filePath",
+    "path",
+    "target_file",
+    "Path",
+    "AbsolutePath",
+    "TargetFile",
+    "SearchPath",
+    "SearchDirectory",
+    "DirectoryPath",
+)
+_WRITE_CONTENT_KEYS = (
+    "content",
+    "text",
+    "new_content",
+    "file_text",
+    "Content",
+    "CodeContent",
+)
 _KNOWN_FILE_MAX_BYTES = 2_000_000
+_ANTIGRAVITY_READ_MAX_LINES = 800
+_ANTIGRAVITY_READ_MAX_BYTES = 46_080
 _CLAUDE_NUMBERED_LINE_RE = re.compile(r"^\s*(\d+)(?:→|\t)(.*)$")
 _DSH_STRIP_NUMBERED_LINE_RE = re.compile(r"^\s*(\d+):\s?(.*)$")
 _CLAUDE_BOUNDARY_EVENTS = frozenset(
@@ -317,6 +359,8 @@ class _KnownFileState:
 @dataclass
 class _ScopeFactsState:
     lock: threading.RLock = field(default_factory=threading.RLock)
+    last_tool_evidence: ToolEvidence | None = None
+    normalized_turn: str | None = None
     in_flight: dict[str, _InFlightCall] = field(default_factory=dict)
     completed_reads: dict[str, _CompletedRead] = field(default_factory=dict)
     file_reads: dict[str, _CachedFileRead] = field(default_factory=dict)
@@ -325,6 +369,14 @@ class _ScopeFactsState:
     )
     pending_pre_guards: dict[str, dict[str, Any]] = field(default_factory=dict)
     known_files: dict[str, _KnownFileState] = field(default_factory=dict)
+    failing_cmd_streaks: dict[tuple[str, str], tuple[int, int, int, str]] = (
+        field(default_factory=dict)
+    )
+    context_files: dict[str, tuple[str, tuple[int, int, int]]] = field(
+        default_factory=dict
+    )
+    context_files_synced_at_stop: bool = False
+    had_mutating_shell_in_turn: bool = False
     write_fence_seq: int = 0
     batch_seq: int = 0
     turn_seq: int = 0
@@ -1001,19 +1053,19 @@ def _match_safe_stderr_redirect(text: str, index: int) -> int:
     length = len(text)
     if index + 1 >= length or text[index] != "2" or text[index + 1] != ">":
         return 0
-    if index > 0 and text[index - 1] not in " \t;|&":
+    if index > 0 and text[index - 1] not in " \t;&|\r\n":
         return 0
     pos = index + 2
     if text.startswith("&1", pos):
         end = pos + 2
-        if end == length or text[end] in " \t;|&":
+        if end == length or text[end] in " \t;&|\r\n":
             return end
         return 0
     while pos < length and text[pos] in " \t":
         pos += 1
     if text.startswith("/dev/null", pos):
         end = pos + len("/dev/null")
-        if end == length or text[end] in " \t;|&":
+        if end == length or text[end] in " \t;&|\r\n":
             return end
         return 0
     return 0
@@ -1302,7 +1354,7 @@ def _normalize_shell_command_for_retry(command: str) -> str:
 
 
 def _split_compound_shell(command: str) -> list[str] | None:
-    """Split top-level ``&&`` / ``;`` sub-commands safely, respecting quotes."""
+    """Split top-level ``&&`` / ``;`` / newline sub-commands safely, respecting quotes."""
     unwrapped = _unwrap_shell_launcher(command.strip())
     if not unwrapped:
         return None
@@ -1313,11 +1365,13 @@ def _split_compound_shell(command: str) -> list[str] | None:
     length = len(unwrapped)
     while index < length:
         ch = unwrapped[index]
-        if ch in "\r\n\x00" or ch == "`":
+        if ch == "\x00" or ch == "`":
             return None
         if ch == "$" and index + 1 < length and unwrapped[index + 1] == "(":
             return None
         if quote:
+            if ch in "\r\n":
+                return None
             buf.append(ch)
             if ch == quote:
                 quote = ""
@@ -1325,6 +1379,15 @@ def _split_compound_shell(command: str) -> list[str] | None:
                 buf.append(unwrapped[index + 1])
                 index += 2
                 continue
+            index += 1
+            continue
+        if ch in "\r\n":
+            if buf and buf[-1] == "\\":
+                return None
+            sub = "".join(buf).strip()
+            if sub:
+                parts.append(sub)
+            buf.clear()
             index += 1
             continue
         redir_end = _match_safe_stderr_redirect(unwrapped, index)
@@ -2222,12 +2285,28 @@ def _extract_single_edit_pair(
     mapping: Mapping[str, Any],
 ) -> tuple[str, str, bool] | None:
     old_val: object = None
-    for key in ("old_string", "old_str", "oldText", "old"):
+    for key in (
+        "old_string",
+        "old_str",
+        "oldText",
+        "old",
+        "target",
+        "Target",
+        "TargetContent",
+    ):
         if key in mapping:
             old_val = mapping.get(key)
             break
     new_val: object = None
-    for key in ("new_string", "new_str", "newText", "new"):
+    for key in (
+        "new_string",
+        "new_str",
+        "newText",
+        "new",
+        "replacement",
+        "Replacement",
+        "ReplacementContent",
+    ):
         if key in mapping:
             new_val = mapping.get(key)
             break
@@ -2400,6 +2479,8 @@ def _verified_write_facts(
     # Strict UTF-8 decoding of the raw, BOM-free bytes is lossless. Compare
     # against that text, since the host's observed content may normalize CRLF.
     if low_name in _FULL_WRITE_TOOL_NAMES:
+        if tool_input.get("append") is True or tool_input.get("Append") is True:
+            return {}
         if _extract_write_content(tool_input) != live_text:
             return {}
         noop_form = "same_content"
@@ -2591,13 +2672,16 @@ class UserTrustedFactsEnricher:
         reset_scope(scope)
 
     def enrich(
-        self, host: str, event: Mapping[str, Any], scope: Any
+        self,
+        host: str,
+        event: Mapping[str, Any],
+        scope: Any,
+        *,
+        normalized: NormalizedEvent | None = None,
     ) -> Mapping[str, Any] | None:
         if not isinstance(event, Mapping):
             return event
-        canonical = (
-            canonical_harness_name(host) if isinstance(host, str) else None
-        )
+        canonical = canonical_user_plugin_host(host)
         facts_key = HOST_FACTS_KEY.get(canonical or "")
         if facts_key is None:
             return event
@@ -2646,8 +2730,22 @@ class UserTrustedFactsEnricher:
             facts = self._enrich_claude(event, scope)
         elif canonical == "codex":
             facts = self._enrich_codex(event, scope)
-        else:
+        elif canonical == "dsh":
             facts = self._enrich_dsh(event, scope)
+        elif canonical == "antigravity":
+            facts = (
+                self.enrich_normalized(normalized, scope)
+                if normalized is not None
+                else self._enrich_antigravity(event, scope)
+            )
+        elif canonical == "cursor":
+            facts = (
+                self.enrich_normalized(normalized, scope)
+                if normalized is not None
+                else self._enrich_cursor(event, scope)
+            )
+        else:
+            return event
 
         if facts is None and not had_caller_facts:
             return event
@@ -2666,6 +2764,680 @@ class UserTrustedFactsEnricher:
             else:
                 out[facts_key] = facts
         return out
+
+    def _enrich_antigravity(
+        self, event: Mapping[str, Any], scope: Any
+    ) -> dict[str, Any] | None:
+        return self._enrich_normalized_hook("antigravity", event, scope)
+
+    def _enrich_cursor(
+        self, event: Mapping[str, Any], scope: Any
+    ) -> dict[str, Any] | None:
+        return self._enrich_normalized_hook("cursor", event, scope)
+
+    def _enrich_normalized_hook(
+        self, host: str, event: Mapping[str, Any], scope: Any,
+    ) -> dict[str, Any] | None:
+        pre_norm = event.get("_normalized_event")
+        if isinstance(pre_norm, NormalizedEvent):
+            return self.enrich_normalized(pre_norm, scope)
+        payload = event.get("payload", event)
+        if not isinstance(payload, Mapping):
+            return None
+        normalize = get_host_adapter(host).normalize
+        try:
+            signature(normalize).bind(payload, deduplicate=False)
+        except (TypeError, ValueError):
+            normalized = normalize(payload)
+        else:
+            normalized = normalize(payload, deduplicate=False)
+        return self.enrich_normalized(normalized, scope)
+
+    def enrich_normalized(
+        self, event: NormalizedEvent | None, scope: Any
+    ) -> dict[str, Any] | None:
+        """Track proof facts for normalized events without re-normalizing."""
+        if event is None:
+            return None
+        state = self._state_for(scope)
+        actor = self._scope_actor(scope)
+        epoch = self._scope_epoch(scope)
+        platform = self._scope_platform(scope)
+        with state.lock:
+            self._sync_epoch(state, epoch)
+            if event.event_type == "context_reset":
+                self._invalidate_all(state)
+                state.context_files.clear()
+                state.context_files_synced_at_stop = False
+                state.had_mutating_shell_in_turn = False
+                return None
+            if event.event_type in {"user_prompt", "turn_end", "assistant_reply"}:
+                self._advance_boundary(state, epoch)
+                return None
+            if event.event_type not in {"tool_pre", "tool_post", "tool_failure"}:
+                return None
+
+            evidence = get_host_adapter(event.host).extract_evidence(event)
+            if evidence is None:
+                return None
+            state.last_tool_evidence = evidence
+
+            tool_input = dict(event.arguments)
+            arg_cwd = tool_input.get("cwd")
+            cwd = (
+                arg_cwd
+                if isinstance(arg_cwd, str) and arg_cwd.strip()
+                else event.cwd
+            )
+            canonical_tool = event.canonical_tool_name or ""
+            graph_tool_name = (
+                _NORMALIZED_GRAPH_TOOL_NAMES.get(canonical_tool, canonical_tool)
+                if canonical_tool and canonical_tool != "other"
+                else None
+            )
+            classify_tool_name = (
+                graph_tool_name or event.native_tool_name or canonical_tool
+            )
+            call_id = event.tool_call_id or event.event_id
+            attempt_id = event.event_id
+            pending_call = PendingCall(
+                trace_id="",
+                call_id=call_id,
+                original_call_id=None,
+                message_index=0,
+                call_index=0,
+                tool_name_raw=graph_tool_name,
+                arguments_raw=None,
+                arguments=dict(event.arguments),
+                argument_status="valid",
+                source_ref={},
+            )
+
+            byte_offset = tool_input.get("byte_offset")
+            has_nonzero_byte_offset = (
+                isinstance(byte_offset, int)
+                and not isinstance(byte_offset, bool)
+                and byte_offset > 0
+            )
+
+            if event.event_type == "tool_pre":
+                self._maybe_sequential_advance(state, epoch)
+                facts = self._pre_call_facts(
+                    state=state,
+                    call=pending_call,
+                    call_id=call_id,
+                    attempt_id=attempt_id,
+                    tool_name=classify_tool_name,
+                    tool_input=tool_input,
+                    cwd=cwd,
+                    platform=platform,
+                    host=event.host,
+                    actor=actor,
+                    epoch=epoch,
+                    is_final_deliverable=False,
+                )
+                if has_nonzero_byte_offset:
+                    state.pending_pre_guards.pop(call_id, None)
+                if (
+                    "noop_write_proof" in facts
+                    and call_id not in state.pending_pre_guards
+                ):
+                    w_target = str(facts["noop_write_proof"].get("target") or "")
+                    w_base = Path(w_target.replace("\\", "/")).name or w_target
+                    state.pending_pre_guards[call_id] = {
+                        "subtype": "B.1",
+                        "reason_code": "noop_write_verified",
+                        "paths": [w_target] if w_target else [],
+                        "message": (
+                            f"B.1: {w_base} on disk already has the exact "
+                            "content you are about to write. Skip this "
+                            "redundant no-op write."
+                        ),
+                        "est_saved_chars": max(
+                            1200,
+                            self._estimate_paths_chars([w_target])
+                            if w_target
+                            else 1200,
+                        ),
+                    }
+                if canonical_tool == "shell" and call_id not in state.pending_pre_guards:
+                    cmd_text = _shell_command_text(tool_input)
+                    if cmd_text:
+                        norm_cwd = (
+                            _norm_path(cwd, cwd=cwd, platform=platform)
+                            or (cwd or "")
+                        )
+                        cmd_key = (
+                            norm_cwd,
+                            _normalize_shell_command_for_retry(cmd_text),
+                        )
+                        streak = state.failing_cmd_streaks.get(cmd_key)
+                        if (
+                            streak is not None
+                            and streak[0] >= 2
+                            and streak[2] == epoch
+                        ):
+                            state.pending_pre_guards[call_id] = {
+                                "subtype": "C.1",
+                                "reason_code": "repeated_failing_command",
+                                "message": (
+                                    f"C.1: Command `{cmd_text[:80]}` already "
+                                    f"failed {streak[0]} times without "
+                                    "intervening edits. Inspect the error or "
+                                    "change approach before retrying."
+                                ),
+                                "est_saved_chars": 2000,
+                            }
+                if graph_tool_name in {"Write", "Edit"}:
+                    file_stat = _stat_file_path(_raw_read_path(tool_input), cwd=cwd)
+                    if file_stat is not None:
+                        facts.setdefault("file_stat", file_stat)
+                facts["tool_evidence"] = asdict(evidence)
+                return facts
+
+            # tool_post / tool_failure
+            is_err = (
+                event.event_type == "tool_failure"
+                or bool(event.tool_error)
+                or event.tool_succeeded is False
+            )
+            had_in_flight = call_id in state.in_flight
+            cmd_text = (
+                _shell_command_text(tool_input)
+                if canonical_tool == "shell"
+                else None
+            )
+            norm_cwd = (
+                _norm_path(cwd, cwd=cwd, platform=platform) or (cwd or "")
+            )
+            cmd_key = (
+                (norm_cwd, _normalize_shell_command_for_retry(cmd_text))
+                if cmd_text
+                else None
+            )
+
+            if (
+                evidence.output_observed
+                and had_in_flight
+                and not (
+                    canonical_tool == "file_read"
+                    and (evidence.output_truncated or evidence.is_async_pending)
+                )
+            ):
+                output_obj: object = (
+                    event.tool_error or event.tool_output
+                    if is_err
+                    else event.tool_output
+                )
+                if output_obj is None and not is_err:
+                    output_obj = evidence.details
+                post_facts = self._complete_call(
+                    state=state,
+                    call=pending_call,
+                    call_id=call_id,
+                    attempt_id=attempt_id,
+                    tool_name=classify_tool_name,
+                    tool_input=tool_input,
+                    output=output_obj,
+                    cwd=cwd,
+                    platform=platform,
+                    actor=actor,
+                    epoch=epoch,
+                    is_err=is_err,
+                    source_id=f"{event.host}_post_tool_use",
+                    dedupe_settled=False,
+                    exit_code=evidence.exit_code,
+                )
+                self._update_normalized_shell_streak(
+                    state,
+                    canonical_tool=canonical_tool,
+                    cmd_key=cmd_key,
+                    is_err=is_err,
+                    error_text=str(event.tool_error or ""),
+                    epoch=epoch,
+                )
+                post_facts["tool_evidence"] = asdict(evidence)
+                if evidence.succeeded is not None and not evidence.is_async_pending:
+                    post_facts["call_succeeded"] = evidence.succeeded
+                return post_facts
+
+            in_flight = state.in_flight.pop(call_id, None)
+            if in_flight is not None:
+                kind = in_flight.kind
+                target = in_flight.target
+                write_targets = in_flight.write_targets
+                digest = in_flight.digest
+                stale = (
+                    in_flight.start_write_seq < state.write_fence_seq
+                    or in_flight.invalidated
+                )
+            else:
+                kind, target, write_targets = _classify_call(
+                    tool_name=classify_tool_name,
+                    tool_input=tool_input,
+                    cwd=cwd,
+                    platform=platform,
+                )
+                digest = canonical_request_digest(pending_call)
+                stale = False
+
+            post_write_targets: tuple[str, ...] | None = None
+            if kind == "write":
+                post_write_targets = write_targets
+                single_target = (
+                    write_targets[0] if len(write_targets) == 1 else None
+                )
+                prior_known = (
+                    state.known_files.get(single_target)
+                    if (
+                        not is_err
+                        and not stale
+                        and single_target is not None
+                        and not _competing_write_for(
+                            state, call_id, single_target
+                        )
+                    )
+                    else None
+                )
+                if write_targets:
+                    self._invalidate_paths(state, write_targets)
+                else:
+                    self._invalidate_all(state)
+                if not is_err and not stale and write_targets:
+                    self._record_context_write_targets(
+                        state,
+                        write_targets,
+                        tool_name=classify_tool_name,
+                        tool_input=tool_input,
+                        cwd=cwd,
+                    )
+                if (
+                    not is_err
+                    and not stale
+                    and single_target is not None
+                    and not _competing_write_for(state, call_id, single_target)
+                ):
+                    self._record_normalized_write_known_file(
+                        state=state,
+                        call_id=call_id,
+                        attempt_id=attempt_id,
+                        tool_name=classify_tool_name,
+                        tool_input=tool_input,
+                        cwd=cwd,
+                        single_target=single_target,
+                        prior_known=prior_known,
+                        digest=digest,
+                        actor=actor,
+                        epoch=epoch,
+                        source_id=f"{event.host}_post_tool_use",
+                    )
+            elif kind == "shell":
+                state.had_mutating_shell_in_turn = True
+                if is_err:
+                    self._invalidate_reads_only(state)
+                else:
+                    self._invalidate_all(state)
+                self._update_normalized_shell_streak(
+                    state,
+                    canonical_tool=canonical_tool,
+                    cmd_key=cmd_key,
+                    is_err=is_err,
+                    error_text=str(event.tool_error or ""),
+                    epoch=epoch,
+                )
+            elif kind == "readonly_shell":
+                self._update_normalized_shell_streak(
+                    state,
+                    canonical_tool=canonical_tool,
+                    cmd_key=cmd_key,
+                    is_err=is_err,
+                    error_text=str(event.tool_error or ""),
+                    epoch=epoch,
+                )
+                if not is_err and not stale and cmd_text and not evidence.is_async_pending:
+                    specs, _all_pure = _extract_shell_file_reads(
+                        cmd_text, cwd=cwd, platform=platform
+                    )
+                    if specs:
+                        cached_entries: list[_CachedFileRead] = []
+                        for spec in specs:
+                            spec_full = spec.full_file
+                            if (
+                                not spec_full
+                                and len(spec.ranges) == 1
+                                and spec.ranges[0][0] == 1
+                                and _file_line_count_at_most(
+                                    spec.path, spec.ranges[0][1]
+                                )
+                            ):
+                                spec_full = True
+                            spec_stat_path = _resolve_fs_path(
+                                spec.path, cwd=cwd
+                            )
+                            spec_stat = _stat_file_path(
+                                spec_stat_path, cwd=cwd
+                            )
+                            if spec_full and spec_stat is not None and spec_stat_path:
+                                self._touch_context_file(
+                                    state, spec.path, spec_stat_path, spec_stat
+                                )
+                            cached_entries.append(
+                                _CachedFileRead(
+                                    path=spec.path,
+                                    ranges=(() if spec_full else spec.ranges),
+                                    full_file=spec_full,
+                                    write_seq=state.write_fence_seq,
+                                    completed_batch_id=state.batch_seq,
+                                    epoch=epoch,
+                                    visible=False,
+                                    source_call_id=call_id,
+                                    file_stat=spec_stat,
+                                    stat_path=spec_stat_path,
+                                )
+                            )
+                        state.pending_file_reads[call_id] = cached_entries
+                elif (
+                    is_err
+                    and not stale
+                    and digest is not None
+                    and target is not None
+                    and _is_deterministic_failure(
+                        event.tool_error or event.tool_output
+                    )
+                ):
+                    ref, public_anchor, public_anchor_text = _build_public_anchor(
+                        tool_name=classify_tool_name,
+                        operation="shell",
+                        target=target,
+                        ranges=(),
+                        full_file=True,
+                    )
+                    state.completed_reads[call_id] = _CompletedRead(
+                        call_id=call_id,
+                        attempt_id=attempt_id,
+                        tool_name=classify_tool_name,
+                        operation="shell",
+                        selector="read_only_command",
+                        target=target,
+                        digest=digest,
+                        actor=actor,
+                        epoch=epoch,
+                        ranges=(),
+                        complete=True,
+                        truncated=False,
+                        full_file=True,
+                        status="deterministic_failure",
+                        source_id=f"{event.host}_post_tool_use",
+                        ref=ref,
+                        public_anchor=public_anchor,
+                        public_anchor_text=public_anchor_text,
+                        completeness_kind="full_file",
+                        write_seq=state.write_fence_seq,
+                        completed_batch_id=state.batch_seq,
+                        completed_turn_seq=state.turn_seq,
+                        visible=False,
+                        visibility_source="unknown",
+                        arguments_json=_canonical_arguments_json(tool_input),
+                    )
+            elif kind == "read" and not is_err and not stale and target is not None:
+                if not has_nonzero_byte_offset:
+                    requested, full_file, _open_off = _read_request_spec(
+                        tool_input
+                    )
+                    if full_file or requested is not None:
+                        fs_path = (
+                            _resolve_tool_input_fs_path(tool_input, cwd)
+                            if full_file
+                            else None
+                        )
+                        snap = (
+                            _read_disk_file_snapshot(fs_path)
+                            if fs_path is not None
+                            else None
+                        )
+                        cache_ranges: tuple[tuple[int, int], ...] = (
+                            () if full_file else (requested or ())
+                        )
+                        cache_full = full_file
+                        skip_cache = False
+                        populate_known = full_file
+                        if (
+                            full_file
+                            and event.host == "antigravity"
+                            and snap is not None
+                        ):
+                            disk_text, _sha, size, _mtime = snap
+                            if size > _ANTIGRAVITY_READ_MAX_BYTES:
+                                # Antigravity truncates at 46,080 bytes; do not
+                                # assume full-file visibility or block slices.
+                                skip_cache = True
+                                populate_known = False
+                            elif (
+                                len(disk_text.splitlines())
+                                > _ANTIGRAVITY_READ_MAX_LINES
+                            ):
+                                # Antigravity truncates at 800 lines; allow
+                                # paginated continuation reads (801+) safely.
+                                cache_full = False
+                                cache_ranges = ((1, _ANTIGRAVITY_READ_MAX_LINES),)
+                                populate_known = False
+                        if not skip_cache:
+                            read_stat_path = _resolve_fs_path(
+                                _raw_read_path(tool_input) or target, cwd=cwd
+                            )
+                            read_file_stat = _stat_file_path(
+                                read_stat_path, cwd=cwd
+                            )
+                            if (
+                                cache_full
+                                and read_file_stat is not None
+                                and read_stat_path
+                            ):
+                                self._touch_context_file(
+                                    state, target, read_stat_path, read_file_stat
+                                )
+                            state.pending_file_reads[call_id] = [
+                                _CachedFileRead(
+                                    path=target,
+                                    ranges=cache_ranges,
+                                    full_file=cache_full,
+                                    write_seq=state.write_fence_seq,
+                                    completed_batch_id=state.batch_seq,
+                                    epoch=epoch,
+                                    visible=False,
+                                    source_call_id=call_id,
+                                    file_stat=read_file_stat,
+                                    stat_path=read_stat_path,
+                                )
+                            ]
+                        if populate_known and snap is not None and fs_path is not None:
+                            disk_text, sha256_hex, size, mtime_ns = snap
+                            ref, public_anchor, public_anchor_text = (
+                                _build_public_anchor(
+                                    tool_name=classify_tool_name,
+                                    operation="file_read",
+                                    target=target,
+                                    ranges=(),
+                                    full_file=True,
+                                )
+                            )
+                            state.known_files[target] = _KnownFileState(
+                                target=target,
+                                fs_path=str(fs_path),
+                                disk_text=disk_text,
+                                observed_content=disk_text,
+                                sha256=sha256_hex,
+                                size=size,
+                                mtime_ns=mtime_ns,
+                                producer_call_id=call_id,
+                                source_operation="file_read",
+                                complete=False,
+                                ref=ref,
+                                public_anchor=public_anchor,
+                                public_anchor_text=public_anchor_text,
+                                actor=actor,
+                                epoch=epoch,
+                                write_seq=state.write_fence_seq,
+                                completed_batch_id=state.batch_seq,
+                                completed_turn_seq=state.turn_seq,
+                                visible=False,
+                                visibility_source="unknown",
+                            )
+
+            state.had_post_since_last_batch_advance = True
+            facts: dict[str, Any] = {"tool_evidence": asdict(evidence)}
+            if evidence.succeeded is not None and not evidence.is_async_pending:
+                facts["call_succeeded"] = evidence.succeeded
+            if post_write_targets is not None:
+                facts["mutated_paths"] = (
+                    list(post_write_targets) if post_write_targets else None
+                )
+            return facts
+
+    @staticmethod
+    def _update_normalized_shell_streak(
+        state: _ScopeFactsState,
+        *,
+        canonical_tool: str,
+        cmd_key: tuple[str, str] | None,
+        is_err: bool,
+        error_text: str,
+        epoch: int,
+    ) -> None:
+        if canonical_tool != "shell" or cmd_key is None:
+            return
+        if is_err:
+            if error_text and _TRANSIENT_FAILURE_RE.search(error_text):
+                return
+            prev = state.failing_cmd_streaks.get(cmd_key)
+            count = (
+                prev[0] + 1
+                if (prev is not None and prev[2] == epoch)
+                else 1
+            )
+            state.failing_cmd_streaks[cmd_key] = (
+                count,
+                state.write_fence_seq,
+                epoch,
+                error_text[:200],
+            )
+        else:
+            state.failing_cmd_streaks.pop(cmd_key, None)
+
+    @staticmethod
+    def _record_normalized_write_known_file(
+        *,
+        state: _ScopeFactsState,
+        call_id: str,
+        attempt_id: str,
+        tool_name: str,
+        tool_input: Mapping[str, Any],
+        cwd: str | None,
+        single_target: str,
+        prior_known: _KnownFileState | None,
+        digest: str | None,
+        actor: str,
+        epoch: int,
+        source_id: str,
+    ) -> None:
+        low_write_name = (tool_name or "").strip().casefold()
+        fs_path = _resolve_tool_input_fs_path(tool_input, cwd)
+        snap = (
+            _read_disk_file_snapshot(fs_path) if fs_path is not None else None
+        )
+        if snap is None or fs_path is None:
+            return
+        disk_text, sha256_hex, size, mtime_ns = snap
+        observed: str | None = None
+        if low_write_name in _FULL_WRITE_TOOL_NAMES:
+            if tool_input.get("append") is True or tool_input.get("Append") is True:
+                return
+            written = _extract_write_content(tool_input)
+            if written is not None:
+                observed = _match_written_content_to_disk(written, disk_text)
+        elif (
+            _is_exact_edit_tool(low_write_name)
+            and prior_known is not None
+            and prior_known.actor == actor
+            and prior_known.epoch == epoch
+        ):
+            pairs = _extract_edit_pairs(tool_name, tool_input)
+            if pairs:
+                applied, _ = _apply_exact_edits(
+                    prior_known.observed_content, pairs
+                )
+                if (
+                    applied is None
+                    and prior_known.disk_text != prior_known.observed_content
+                ):
+                    applied, _ = _apply_exact_edits(
+                        prior_known.disk_text, pairs
+                    )
+                if applied is not None:
+                    observed = _match_written_content_to_disk(
+                        applied, disk_text
+                    )
+        if observed is None:
+            return
+        ref, public_anchor, public_anchor_text = _build_public_anchor(
+            tool_name=tool_name,
+            operation="file_edit",
+            target=single_target,
+            ranges=(),
+            full_file=True,
+        )
+        state.known_files[single_target] = _KnownFileState(
+            target=single_target,
+            fs_path=str(fs_path),
+            disk_text=disk_text,
+            observed_content=observed,
+            sha256=sha256_hex,
+            size=size,
+            mtime_ns=mtime_ns,
+            producer_call_id=call_id,
+            source_operation="file_edit",
+            complete=False,
+            ref=ref,
+            public_anchor=public_anchor,
+            public_anchor_text=public_anchor_text,
+            actor=actor,
+            epoch=epoch,
+            write_seq=state.write_fence_seq,
+            completed_batch_id=state.batch_seq,
+            completed_turn_seq=state.turn_seq,
+            visible=False,
+            visibility_source="unknown",
+        )
+        if low_write_name in _FULL_WRITE_TOOL_NAMES and digest is not None:
+            state.completed_reads[call_id] = _CompletedRead(
+                call_id=call_id,
+                attempt_id=attempt_id,
+                tool_name=tool_name,
+                operation="file_edit",
+                selector="file_write",
+                target=single_target,
+                digest=digest,
+                actor=actor,
+                epoch=epoch,
+                ranges=(),
+                complete=True,
+                truncated=False,
+                full_file=True,
+                status="success",
+                source_id=source_id,
+                ref=ref,
+                public_anchor=public_anchor,
+                public_anchor_text=public_anchor_text,
+                completeness_kind="full_file",
+                write_seq=state.write_fence_seq,
+                completed_batch_id=state.batch_seq,
+                completed_turn_seq=state.turn_seq,
+                visible=False,
+                visibility_source="unknown",
+                arguments_json=_canonical_arguments_json(tool_input),
+                file_stat=_stat_file_path(str(fs_path), cwd=None),
+                stat_path=str(fs_path),
+            )
 
     # -- scope state -------------------------------------------------------
 
@@ -2722,6 +3494,10 @@ class UserTrustedFactsEnricher:
             state.pending_file_reads.clear()
             state.pending_pre_guards.clear()
             state.known_files.clear()
+            state.failing_cmd_streaks.clear()
+            state.context_files.clear()
+            state.context_files_synced_at_stop = False
+            state.had_mutating_shell_in_turn = False
             state.last_epoch = epoch
 
     @classmethod
@@ -2783,6 +3559,17 @@ class UserTrustedFactsEnricher:
         _promote_eligible_reads(state, epoch)
 
     @staticmethod
+    def _invalidate_reads_only(state: _ScopeFactsState) -> None:
+        state.write_fence_seq += 1
+        state.completed_reads.clear()
+        state.file_reads.clear()
+        state.pending_file_reads.clear()
+        state.known_files.clear()
+        state.pending_pre_guards.clear()
+        for call in state.in_flight.values():
+            call.invalidated = True
+
+    @staticmethod
     def _invalidate_all(state: _ScopeFactsState) -> None:
         state.write_fence_seq += 1
         state.completed_reads.clear()
@@ -2790,6 +3577,7 @@ class UserTrustedFactsEnricher:
         state.pending_file_reads.clear()
         state.known_files.clear()
         state.pending_pre_guards.clear()
+        state.failing_cmd_streaks.clear()
         for call in state.in_flight.values():
             call.invalidated = True
 
@@ -2801,6 +3589,7 @@ class UserTrustedFactsEnricher:
         if not targets:
             cls._invalidate_all(state)
             return
+        state.failing_cmd_streaks.clear()
         stale_reads = [
             call_id
             for call_id, rec in state.completed_reads.items()
@@ -2859,6 +3648,127 @@ class UserTrustedFactsEnricher:
             state.in_flight.pop(call_id, None)
             state.pending_pre_guards.pop(call_id, None)
 
+    @staticmethod
+    def _touch_context_file(
+        state: _ScopeFactsState,
+        norm_path: str,
+        stat_path: str,
+        file_stat: tuple[int, int, int],
+    ) -> None:
+        """Record *norm_path* as most-recently accessed in ``state.context_files``."""
+        state.context_files.pop(norm_path, None)
+        state.context_files[norm_path] = (stat_path, file_stat)
+
+    @classmethod
+    def _record_context_write_targets(
+        cls,
+        state: _ScopeFactsState,
+        write_targets: Sequence[str],
+        *,
+        tool_name: str | None,
+        tool_input: Mapping[str, Any],
+        cwd: str | None,
+    ) -> None:
+        """Refresh context-file stats for full writes or previously read files."""
+        low_name = (tool_name or "").strip().casefold()
+        is_full_write = (
+            low_name in _FULL_WRITE_TOOL_NAMES
+            and tool_input.get("append") is not True
+            and tool_input.get("Append") is not True
+        )
+        for wt in write_targets:
+            if not wt:
+                continue
+            existing = state.context_files.get(wt)
+            if existing is None and not is_full_write:
+                continue
+            stat_path = existing[0] if existing is not None else _resolve_fs_path(wt, cwd=cwd)
+            if not stat_path:
+                continue
+            cur_stat = _stat_file_path(stat_path, cwd=cwd)
+            if cur_stat is not None:
+                cls._touch_context_file(state, wt, stat_path, cur_stat)
+            else:
+                state.context_files.pop(wt, None)
+
+    @staticmethod
+    def _format_context_display_path(stat_path: str, cwd: str | None) -> str:
+        """Format *stat_path* concisely relative to *cwd* when inside workspace."""
+        if cwd:
+            try:
+                real_cwd = os.path.realpath(cwd)
+                real_path = os.path.realpath(stat_path)
+                rel = os.path.relpath(real_path, real_cwd).replace("\\", "/")
+                if rel and not rel.startswith("../") and rel != "..":
+                    return rel
+            except (OSError, ValueError):
+                pass
+        return Path(stat_path.replace("\\", "/")).name or stat_path
+
+    def refresh_context_files_on_stop(
+        self, scope: Any, *, cwd: str | None = None
+    ) -> None:
+        """Snapshot post-turn file stats so inter-turn external edits are detected."""
+        state = self._state_for(scope)
+        with state.lock:
+            if not state.context_files:
+                state.context_files_synced_at_stop = False
+                state.had_mutating_shell_in_turn = False
+                return
+            for norm_path, (stat_path, saved_stat) in list(
+                state.context_files.items()
+            ):
+                cur_stat = _stat_file_path(stat_path, cwd=cwd)
+                if cur_stat is None:
+                    state.context_files.pop(norm_path, None)
+                elif cur_stat != saved_stat:
+                    if state.had_mutating_shell_in_turn:
+                        # A mutating shell command may have changed this file
+                        # without the agent seeing the new bytes; evict safely.
+                        state.context_files.pop(norm_path, None)
+                    else:
+                        # Changes during a non-shell-mutating turn came from the
+                        # agent's own edit/apply_patch calls.
+                        state.context_files[norm_path] = (stat_path, cur_stat)
+            state.context_files_synced_at_stop = bool(state.context_files)
+            state.had_mutating_shell_in_turn = False
+
+    def summarize_context_files(
+        self,
+        scope: Any,
+        *,
+        cwd: str | None = None,
+        max_files: int = 8,
+    ) -> tuple[list[str], list[str]]:
+        """Return ``(unmodified_paths, externally_changed_paths)`` via os.stat."""
+        state = self._state_for(scope)
+        unmodified: list[str] = []
+        changed: list[str] = []
+        with state.lock:
+            synced_at_stop = state.context_files_synced_at_stop
+            state.context_files_synced_at_stop = False
+            state.had_mutating_shell_in_turn = False
+            if not state.context_files:
+                return unmodified, changed
+            for norm_path, (stat_path, saved_stat) in list(
+                state.context_files.items()
+            ):
+                cur_stat = _stat_file_path(stat_path, cwd=cwd)
+                display = self._format_context_display_path(stat_path, cwd)
+                if cur_stat is None:
+                    state.context_files.pop(norm_path, None)
+                elif cur_stat != saved_stat:
+                    state.context_files.pop(norm_path, None)
+                    if synced_at_stop:
+                        changed.append(display)
+                else:
+                    unmodified.append(display)
+        unmodified = sorted(
+            list(dict.fromkeys(reversed(unmodified)))[:max_files]
+        )
+        changed = sorted(list(dict.fromkeys(reversed(changed)))[:max_files])
+        return unmodified, changed
+
     # -- host dispatch -----------------------------------------------------
 
     def _enrich_claude(
@@ -2880,6 +3790,9 @@ class UserTrustedFactsEnricher:
             name = ev.hook_event_name
             if name == "PostCompact":
                 self._invalidate_all(state)
+                state.context_files.clear()
+                state.context_files_synced_at_stop = False
+                state.had_mutating_shell_in_turn = False
                 return None
             if name in _CLAUDE_BOUNDARY_EVENTS:
                 self._advance_boundary(state, epoch)
@@ -2979,6 +3892,9 @@ class UserTrustedFactsEnricher:
             name = ev.hook_event_name
             if name == "PostCompact":
                 self._invalidate_all(state)
+                state.context_files.clear()
+                state.context_files_synced_at_stop = False
+                state.had_mutating_shell_in_turn = False
                 return None
             if name in _CODEX_BOUNDARY_EVENTS:
                 self._advance_boundary(state, epoch)
@@ -3600,6 +4516,7 @@ class UserTrustedFactsEnricher:
         dedupe_settled: bool,
         raw_tool_input: object = None,
         exit_code: int | None = None,
+        verified_full_read_only: bool = False,
     ) -> dict[str, Any]:
         settled = _settled_calls(state)
         existing = state.completed_reads.get(call_id)
@@ -3678,6 +4595,7 @@ class UserTrustedFactsEnricher:
             is_err or (exit_code is not None and exit_code != 0)
         )
         if kind == "shell":
+            state.had_mutating_shell_in_turn = True
             self._invalidate_all(state)
         elif kind == "write":
             post_write_targets = write_targets
@@ -3702,6 +4620,14 @@ class UserTrustedFactsEnricher:
                 self._invalidate_paths(state, write_targets)
             else:
                 self._invalidate_all(state)
+            if not is_err and not write_stale and write_targets:
+                self._record_context_write_targets(
+                    state,
+                    write_targets,
+                    tool_name=tool_name,
+                    tool_input=tool_input,
+                    cwd=cwd,
+                )
             if (
                 not is_err
                 and not write_stale
@@ -3871,6 +4797,7 @@ class UserTrustedFactsEnricher:
                 )
                 effective_err = shell_failed if kind == "readonly_shell" else is_err
                 if not effective_err:
+                    verified_read = False
                     if kind == "read":
                         operation, selector = "file_read", "read"
                         ranges, complete, truncated, full_file = (
@@ -3962,6 +4889,13 @@ class UserTrustedFactsEnricher:
                                 )
                             ]
                             if full_file:
+                                if read_file_stat is not None and read_stat_path:
+                                    self._touch_context_file(
+                                        state,
+                                        target,
+                                        read_stat_path,
+                                        read_file_stat,
+                                    )
                                 fs_path = _resolve_tool_input_fs_path(
                                     tool_input, cwd
                                 )
@@ -3976,6 +4910,7 @@ class UserTrustedFactsEnricher:
                                         output, disk_text
                                     )
                                     if observed is not None:
+                                        verified_read = True
                                         state.known_files[target] = (
                                             _KnownFileState(
                                                 target=target,
@@ -4023,6 +4958,17 @@ class UserTrustedFactsEnricher:
                                     spec_stat = _stat_file_path(
                                         spec_stat_path, cwd=cwd
                                     )
+                                    if (
+                                        spec_full
+                                        and spec_stat is not None
+                                        and spec_stat_path
+                                    ):
+                                        self._touch_context_file(
+                                            state,
+                                            spec.path,
+                                            spec_stat_path,
+                                            spec_stat,
+                                        )
                                     cached_entries.append(
                                         _CachedFileRead(
                                             path=spec.path,
@@ -4044,6 +4990,10 @@ class UserTrustedFactsEnricher:
                                 state.pending_file_reads[call_id] = (
                                     cached_entries
                                 )
+                    if verified_full_read_only and kind == "read" and not verified_read:
+                        state.completed_reads.pop(call_id, None)
+                        state.pending_file_reads.pop(call_id, None)
+                        rec_result = None
                 elif _is_deterministic_failure(output):
                     if kind == "read":
                         operation, selector = "file_read", "read"

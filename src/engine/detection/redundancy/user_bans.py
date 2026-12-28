@@ -64,6 +64,12 @@ _ZH_NOT = (
     r"(?:再|去|先|急着|着急|直接|随便|擅自|动手|自己|自行|主动|给我|帮我|轻易)*\s*"
 )
 _ZH_EDIT = r"(?:修改|改动|更改|变更|编辑|改写|写入|覆盖|改|动|碰)"
+_ZH_EDIT_CONJ = r"(?:或者?|、|和|及|以及|与)"
+_ZH_EDIT_MORE = rf"(?:{_ZH_EDIT}|创建|新建|删除|删)"
+_ZH_EDITS = (
+    rf"(?:{_ZH_EDIT}|创建|新建|写(?=\s*(?:任何)?(?:源)?代码))"
+    rf"(?:\s*{_ZH_EDIT_CONJ}\s*{_ZH_EDIT_MORE})*"
+)
 #: Ends where the name ends, not at the full stop after it.
 _NAME = (
     r"(?>[A-Za-z0-9_.\-/\\]+(?:/(?:[A-Za-z0-9_.\-*/\\]*[A-Za-z0-9_\-*/\\])?|\.[A-Za-z0-9_]+))"
@@ -113,7 +119,7 @@ NO_WRITE_RE = re.compile(
     rf"(?:files?|code|source(?:\s+code)?|repo|repository|workspace|codebase){_EN_END}"
     rf"|{_EN_NOT}make\s+(?:any\s+)?(?:code\s+|file\s+)?"
     rf"(?:changes|edits|modifications){_EN_END}"
-    rf"|{_ZH_START}{_ZH_NOT}(?:{_ZH_EDIT}|写(?=\s*(?:任何)?(?:源)?代码))\s*"
+    rf"|{_ZH_START}{_ZH_NOT}{_ZH_EDITS}\s*"
     r"(?:(?:任何|我的|源|业务|项目|仓库|工作区|目录|里|中|的)\s*)*"
     rf"(?:文件|代码|源码|仓库|东西){_ZH_END}"
     rf"|{_ZH_START}{_ZH_NOT}(?:对(?:任何)?(?:文件|代码|源码|仓库|项目)\s*)?"
@@ -808,7 +814,9 @@ _WRITE_RELEASE = re.compile(
     r"|now(?:\s*,\s*|\s+)(?:(?:please|also)\s+)*)"
     r"(?:(?:edit|modify|write|change|fix)\b"
     r"|implement\b(?:\s+(?:the\s+)?(?:fix|fixes|changes?|patch|solution)\s+(?:in|to|for)\b)?)"
-    r"|(?:现在)?(?:可以|允许|开始)(?:修改|写入|编辑|修复|改|写)",
+    r"|(?:(?:现在可以修改文件了\s*[,，]\s*)?(?:现在\s*)?(?:请(?:\s*帮我)?|帮我)\s*"
+    r"|(?:现在\s*)?(?:可以|允许|开始)\s*)"
+    r"(?:创建\s*/\s*修改|创建|修改|写入|编辑|修复|改|写)",
     re.IGNORECASE,
 )
 _ADD_TESTS_WORK = re.compile(

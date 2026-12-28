@@ -260,15 +260,22 @@ _SINGLE_TARGET_OPERATIONS = frozenset(
 )
 
 _READ_TOOL_NAMES = frozenset(
-    {"read", "read_file", "glob", "grep", "ls", "view", "list_dir", "find_files"}
+    {
+        "read", "read_file", "file_read", "view_file", "glob", "grep", "grep_search",
+        "search", "ls", "view", "list_dir", "find_files", "find_by_name",
+    }
 )
 _PATCH_INPUT_FIELDS = ("patch", "input", "command", "patchText")
 _WRITE_TOOL_NAMES = frozenset(
     {
         "write",
         "write_file",
+        "write_to_file",
+        "file_write",
         "edit",
         "edit_file",
+        "file_edit",
+        "strreplace",
         "multiedit",
         "notebookedit",
         "notebook_edit",
@@ -278,7 +285,58 @@ _WRITE_TOOL_NAMES = frozenset(
         "str_replace_editor",
         "str_replace_based_edit_tool",
         "replace_file_content",
+        "multi_replace_file_content",
     }
+)
+# Cost-positive gating for slow host_cli judges: only dispatch a heavy CLI
+# subprocess when active standing bans exist or the prompt carries genuine
+# prohibition/scope constraints or pure read-only review/question cues.
+_SLOW_CLI_PROHIBITION_RE = re.compile(
+    r"(?:"
+    r"\b(?:don['’]?t|do\s+not|forbid\w*|prohibit\w*|"
+    r"restrict\w*|ban(?:ned|ning)?|disallow\w*|except|"
+    r"read[- ]?only|pristine|untouched|intact|"
+    r"hands?\s+off|must\s+not|should\s+not|cannot|can['’]?t|won['’]?t|"
+    r"freez\w*|frozen|immutable|lock(?:ed)?|"
+    r"(?:avoid|without|skip)\s+(?:edit\w*|writ\w*|modif\w*|chang\w*|"
+    r"touch\w*|run\w*|exec\w*|test\w*|build\w*|delet\w*|commit\w*|push\w*|"
+    r"the\s+tests?)|"
+    r"never\s+(?!exceeds?\b|returns?\b|throws?\b|raises?\b|fails?\b|"
+    r"blocks?\b|produces?\b|emits?\b|outputs?\b|yields?\b|contains?\b|"
+    r"equals?\b|matches?\b|becomes?\b|goes?\b|falls?\b|drops?\b|allows?\b|"
+    r"gives?\b|gets?\b|takes?\b|sends?\b|expires?\b|overflows?\b|"
+    r"underflows?\b|crashes?\b|panics?\b|null\b|none\b|empty\b|negative\b|"
+    r"positive\b|zero\b)|"
+    r"(?:only|just)\s+(?:read|explain|check|review|inspect|look|tell|show|"
+    r"answer|describe|summarize|list|analy[sz]e|audit|diagnos\w*|"
+    r"investigat\w*|edit|modif\w*|updat\w*|touch|chang\w*|fix|run|test|"
+    r"in|under|within|files?|tests?|docs?|src)|"
+    r"(?:leave|keep|preserve)\s+(?:\S+\s+){0,3}"
+    r"(?:alone|untouched|intact|as\s+is|unchanged|pristine|read[- ]?only)|"
+    r"no\s+(?:edit\w*|writ\w*|modif\w*|chang\w*|run\w*|exec\w*|test\w*|"
+    r"build\w*|delet\w*|touch\w*|commit\w*|push\w*)|"
+    r"not\s+(?:edit\w*|modif\w*|chang\w*|touch\w*|run\w*|writ\w*|delet\w*))\b"
+    r"|不要|别|勿|禁|严禁|不准|不可|不能|不得|不允许|原样|不动|别动|"
+    r"只(?:看|改|读|分析|审查|解释|查|写|动)|仅(?:看|改|读|分析|审查|解释|查|写|动|在|限)|"
+    r"除了|跳过|先不|暂不|不用|无需|别改|别跑"
+    r")",
+    re.IGNORECASE,
+)
+_SLOW_CLI_READONLY_CUE_RE = re.compile(
+    r"(?:\b(?:explain|review|inspect|analy[sz]e|audit|diagnos\w*|"
+    r"investigat\w*|why|what\s+does|how\s+does)\b"
+    r"|分析|解释|审查|排查|为什么|怎么回事)",
+    re.IGNORECASE,
+)
+_SLOW_CLI_EDIT_ACTION_RE = re.compile(
+    r"(?:(?:^|[.,;:\n]\s*|\band\s+|\bthen\s+|\bplease\s+)"
+    r"(?:implement|add|fix|edit|modify|update|refactor|extend|create|write|"
+    r"re-?export|include|rename|replace|remove|delete)\b"
+    r"|实现|修改|添加|新增|修复|重构|删除|更新)",
+    re.IGNORECASE,
+)
+_STANDING_BAN_SUMMARY_RE = re.compile(
+    r'^(?:\{"constraint_id":|\[(?:no_write|no_exec|forbidden_path):)'
 )
 _SHELL_TOOL_NAMES = frozenset(
     {
@@ -412,6 +470,22 @@ _HOST_DIRECT_TOOLS: Mapping[str, Mapping[str, str]] = {
     },
     "codex": {
         "file_edit": "apply_patch",
+    },
+    "antigravity": {
+        "shell": "run_command",
+        "file_read": "read_file",
+        "file_write": "write_file",
+        "file_edit": "edit_file",
+        "search": "grep_search",
+        "glob": "find_by_name",
+    },
+    "cursor": {
+        "shell": "Shell",
+        "file_read": "Read",
+        "file_write": "Write",
+        "file_edit": "Edit",
+        "search": "Grep",
+        "glob": "Glob",
     },
 }
 _F4_READ_HEADS = frozenset(
@@ -2459,6 +2533,8 @@ class OnlineGovernor:
             tuple[tuple[int, int, str, str], threading.Thread] | None
         ) = None
         self._ban_publication_deadlines: dict[tuple[int, int, str, str], float] = {}
+        self._first_write_ban_wait_s = self._configured_first_write_ban_wait(policy)
+        self._ban_waited_epoch = 0
         # P0-4 / P1-4: single authoritative dual-intent snapshot owned by
         # the governor; async workers publish immutable snapshots that are
         # atomically applied on scope entry only when (generation, epoch) match.
@@ -4379,6 +4455,10 @@ class OnlineGovernor:
         host = self._canonical_host()
         if host == "dsh":
             return False
+        if "written_retry_release" in self._host_capabilities:
+            return True
+        if host in {"antigravity", "cursor"}:
+            return False
         if host in {"claude", "claude_code", "codex", "opencode"}:
             return True
         return (
@@ -4641,8 +4721,7 @@ class OnlineGovernor:
         write_lifts: set[str] = set()
         content_only_seen = False
         standing = self._scan_standing_bans_raw()
-        events = self._session._builder.observed_events if self._uses_legacy_bans() else ()
-        for ev in events:
+        for ev in self._session._builder.observed_events:
             if not self._is_trusted_user_prompt(ev):
                 continue
             text = str(
@@ -4784,12 +4863,15 @@ class OnlineGovernor:
         if low_tool in {
             "edit",
             "edit_file",
+            "file_edit",
+            "strreplace",
             "multiedit",
             "notebookedit",
             "notebook_edit",
             "str_replace_editor",
             "str_replace_based_edit_tool",
             "replace_file_content",
+            "multi_replace_file_content",
         }:
             return "edit"
         if any(
@@ -5098,7 +5180,7 @@ class OnlineGovernor:
             if scoped is not None:
                 return scoped, None
             if no_write is not None:
-                if candidate_targets and write_lifts and all(
+                if not structured_no_write and candidate_targets and write_lifts and all(
                     any(
                         self._path_matches_forbidden(
                             tgt,
@@ -5161,25 +5243,23 @@ class OnlineGovernor:
                 or (cmd_class != "read_only" and _command_has_classified_write(cmd))
             )
             no_exec_id = ""
+            exec_lifted = self._command_matches_exec_lift(cmd, exec_lifts)
             if self._policy.focused_feedback or self._is_v30_dual_intent():
                 matched_exec = next(
                     (
                         (ev_id, ban)
                         for ev_id, ban in constraints["exec_bans"]
-                        if ban.covers(cmd)
+                        if ban.covers(cmd) and (not exec_lifted or isinstance(ban, _StructuredBan))
                     ),
                     None,
                 )
                 if matched_exec is not None:
                     no_exec = (matched_exec[0], matched_exec[1].quote)
                     no_exec_id = matched_exec[1].constraint_id
+                    exec_lifted = False
                 else:
                     no_exec = None
-            effective_no_exec = (
-                None
-                if self._command_matches_exec_lift(cmd, exec_lifts)
-                else no_exec
-            )
+            effective_no_exec = None if exec_lifted else no_exec
             if (
                 self._policy.verified_feedback
                 and not self._policy.focused_feedback
@@ -11687,6 +11767,16 @@ class OnlineGovernor:
                 extra=base_extra,
             )
             return (False, "")
+        if self._hook_started_at is not None and getattr(client, "is_slow_cli", False):
+            self._session._record_semantic_evidence(
+                stage="post_exploration_drift",
+                outcome="skipped",
+                reason="slow_cli_nonblocking",
+                call_id=call_id,
+                event_id=event_id,
+                extra=base_extra,
+            )
+            return (False, "")
         deadline = getattr(semantics, "deadline", None)
         if callable(deadline) and time.monotonic() >= float(deadline()):
             self._session._record_semantic_evidence(
@@ -11985,28 +12075,39 @@ class OnlineGovernor:
             and getattr(semantics, "f6_client", None) is not None
         )
 
-    def _uses_legacy_bans(self) -> bool:
-        return not (
-            self._v30_ban_client_enabled() or self._intent_snapshot.structured_bans_authoritative
-        )
-
     def _scan_standing_bans_raw(self) -> list[tuple[str, Ban]]:
-        if self._uses_legacy_bans():
-            return self._replay_legacy_bans()
         snapshot = self._intent_snapshot
-        return self._structured_standing_bans(
+        return self._merged_standing_bans(
             snapshot.structured_bans, snapshot.structured_bans_event_id,
         )
 
-    def _structured_standing_bans(
-        self, bans: Sequence[_StructuredBan], event_id: str,
+    def _merged_standing_bans(
+        self,
+        bans: Sequence[_StructuredBan],
+        event_id: str,
+        *,
+        pending_lift: tuple[int, tuple[str, ...], tuple[str, ...]] | None = None,
     ) -> list[tuple[str, Ban]]:
-        return self._include_parent_bans([(event_id or "llm-intent", ban) for ban in bans])
+        # Keep the structured copy of an exact echo in the same workspace.
+        # Case-sensitive paths and records rooted elsewhere can enforce different scopes.
+        echoes = {
+            (ban.constraint_id, ban.paths, ban.only) for ban in bans
+            if ban.origin_cwd in (None, self._intent_workspace_cwd)
+        }
+        standing: list[tuple[str, Ban]] = [
+            (event_id or "llm-intent", ban) for ban in dict.fromkeys(bans)
+        ]
+        standing.extend(
+            (source, ban) for source, ban in self._replay_legacy_bans(pending_lift=pending_lift)
+            if (ban.constraint_id, ban.paths, ban.only) not in echoes
+        )
+        return self._include_parent_bans(standing)
 
     def _replay_legacy_bans(
         self,
         *,
         pending_lift: tuple[int, tuple[str, ...], tuple[str, ...]] | None = None,
+        before_epoch: int | None = None,
     ) -> list[tuple[str, Ban]]:
         """Replay trusted turns, applying each lift before that turn's new bans."""
         standing: list[tuple[str, Ban]] = []
@@ -12015,13 +12116,11 @@ class OnlineGovernor:
             if not self._is_trusted_user_prompt(ev):
                 continue
             prompt_epoch += 1
-            text = str(
+            if before_epoch is not None and prompt_epoch >= before_epoch:
+                break
+            text = self._normalize_request_kind_key(str(
                 ev.visible_text if ev.visible_text is not None else (ev.content or "")
-            )
-            standing = [
-                (ev_id, left) for ev_id, ban in standing
-                if (left := remaining_ban(ban, text)) is not None
-            ]
+            ))
             sem_lift = self._semantic_ban_lifts.get(prompt_epoch)
             if pending_lift is not None and pending_lift[0] == prompt_epoch:
                 ids, scopes = sem_lift or ((), ())
@@ -12038,6 +12137,10 @@ class OnlineGovernor:
                         authorized_exec_runs=exec_release_kinds(text),
                     )
                 )
+            standing = [
+                (ev_id, left) for ev_id, ban in standing
+                if (left := remaining_ban(ban, text)) is not None
+            ]
             if any(
                 not (m.group(1) or m.group(2))
                 and _lift_is_general_scope(text, m.end())
@@ -12046,7 +12149,7 @@ class OnlineGovernor:
             ):
                 standing = [entry for entry in standing if entry[1].kind != "exec"]
             standing.extend((ev.event_id, ban) for ban in read_bans(text))
-        return self._include_parent_bans(standing)
+        return standing
 
     @staticmethod
     def _same_standing_ban(left: Ban, right: Ban) -> bool:
@@ -12126,7 +12229,7 @@ class OnlineGovernor:
         prior_constraints_list: list[str] = []
         seen_c: set[str] = set()
         standing = self._scan_standing_bans_raw()
-        structured = not self._uses_legacy_bans()
+        structured = self._v30_ban_client_enabled() or snap.structured_bans_authoritative
         for _ev_id, ban in standing:
             if structured or isinstance(ban, _StructuredBan):
                 entry = json.dumps(
@@ -12249,21 +12352,18 @@ class OnlineGovernor:
             )
             user_event = self._latest_trusted_user_event()
             bans_event_id = user_event.event_id if user_event is not None else ""
-        if not trusted or (not replaces_bans and not self._uses_legacy_bans()):
-            lifted_ids, lifted_scopes = (), ()
-        if replaces_bans or not self._uses_legacy_bans():
-            standing = self._structured_standing_bans(structured_bans, bans_event_id)
-        else:
-            if trusted:
-                lifted_ids, lifted_scopes = guarded_semantic_lifts(
-                    latest_message,
-                    (ban for _, ban in self._replay_legacy_bans()),
-                    lifted_ids,
-                    lifted_scopes,
-                )
-            standing = self._replay_legacy_bans(
-                pending_lift=(epoch, lifted_ids, lifted_scopes)
+        if replaces_bans and turn_relation == "lift_constraint" and (lifted_ids or lifted_scopes):
+            lifted_ids, lifted_scopes = guarded_semantic_lifts(
+                latest_message,
+                (ban for _, ban in self._replay_legacy_bans(before_epoch=epoch)),
+                lifted_ids,
+                lifted_scopes,
             )
+        else:
+            lifted_ids, lifted_scopes = (), ()
+        standing = self._merged_standing_bans(
+            structured_bans, bans_event_id, pending_lift=(epoch, lifted_ids, lifted_scopes),
+        )
         # Deterministic entries in the prior context carry IDs. Replay the
         # current bans instead of restoring the quotes of released bans.
         prior_semantic = []
@@ -12368,7 +12468,6 @@ class OnlineGovernor:
                 is_trusted_user
                 and pub_epoch > 0
                 and self._is_v30_dual_intent()
-                and self._uses_legacy_bans()
                 and (snapshot.lifted_constraint_ids or snapshot.lifted_scopes)
             ):
                 prev_ids, prev_scopes = self._semantic_ban_lifts.get(
@@ -12397,15 +12496,120 @@ class OnlineGovernor:
         return replace(snapshot, structured_bans=bans)
 
     @staticmethod
+    def _configured_first_write_ban_wait(policy: OnlinePolicyConfig) -> float | None:
+        for value in (
+            os.environ.get("TOKENGUARD_FIRST_WRITE_BAN_WAIT_MS"),
+            getattr(policy, "first_write_ban_wait_ms", None),
+        ):
+            if value is None:
+                continue
+            try:
+                wait_ms = float(value)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if 0 <= wait_ms < float("inf"):
+                return wait_ms / 1000
+        return None
+
+    @staticmethod
     def _ban_wait_timeout(semantics: Any) -> float:
+        """Return bounded first-write ban wait seconds derived from runtime semantics."""
         try:
-            step_timeout = semantics.step_timeout_s
+            raw = semantics.step_timeout_s
         except AttributeError:
-            step_timeout = getattr(semantics, "timeout_s", None)
+            raw = getattr(semantics, "timeout_s", None)
+        if raw is None:
+            return 4.5
         try:
-            return max(0.0, min(4.5, float(step_timeout or 4.5)))
+            val = float(raw)
         except (TypeError, ValueError):
             return 4.5
+        if val <= 1e-6:
+            return 0.0
+        return min(4.5, val)
+
+    def _has_surviving_prior_standing_bans(
+        self, captured_epoch: int, norm_latest: str
+    ) -> bool:
+        """True when a prior turn's standing ban survives current-turn deterministic lifts."""
+        if self._inherited_parent_bans:
+            return True
+        snapshot = self._intent_snapshot
+        # LLM-published structured_bans are not deterministically cleared by
+        # _merged_standing_bans; keep dispatching the slow CLI judge on follow-up
+        # turns (published_epoch < captured_epoch) so lifts can clear them.
+        if (
+            snapshot.structured_bans
+            and snapshot.published_epoch < captured_epoch
+        ):
+            return True
+        prior_legacy = self._replay_legacy_bans(before_epoch=captured_epoch)
+        if not prior_legacy:
+            return False
+        surviving = [
+            (ev_id, left)
+            for ev_id, ban in prior_legacy
+            if (left := remaining_ban(ban, norm_latest)) is not None
+        ]
+        if any(
+            not (m.group(1) or m.group(2))
+            and _lift_is_general_scope(norm_latest, m.end())
+            and not _skip_release(norm_latest, m)
+            for m in _EXEC_LIFT_RE.finditer(norm_latest)
+        ):
+            surviving = [entry for entry in surviving if entry[1].kind != "exec"]
+        return bool(surviving)
+
+    @staticmethod
+    def _should_dispatch_slow_cli_prefetch(
+        norm_latest: str,
+        prior_constraints: Sequence[str] = (),
+        *,
+        has_standing_bans: bool | None = None,
+    ) -> bool:
+        """Gate heavy host_cli prefetch calls to cost-positive turns.
+
+        Skips dispatching a heavy CLI subprocess when deterministic ``read_bans``
+        already extracted every prohibition cue in *norm_latest* (including a
+        global ``no_write`` ban covering a read-only turn) and no prior standing
+        ban survives current-turn deterministic lifts.
+        """
+        if has_standing_bans is not None:
+            if has_standing_bans:
+                return True
+        elif any(
+            _STANDING_BAN_SUMMARY_RE.match(str(item or "").strip())
+            for item in prior_constraints
+        ):
+            return True
+        explicit_bans = read_bans(norm_latest)
+        residual = norm_latest
+        if explicit_bans:
+            for quote in sorted(
+                {ban.quote for ban in explicit_bans if ban.quote},
+                key=len,
+                reverse=True,
+            ):
+                residual = re.sub(
+                    re.escape(quote), " ", residual, flags=re.IGNORECASE
+                )
+        if _SLOW_CLI_PROHIBITION_RE.search(residual):
+            return True
+        has_global_no_write = any(
+            ban.kind == "write" and not ban.paths and not ban.only
+            for ban in explicit_bans
+        )
+        if has_global_no_write:
+            return False
+        return bool(
+            _SLOW_CLI_READONLY_CUE_RE.search(residual)
+            and not _SLOW_CLI_EDIT_ACTION_RE.search(residual)
+        )
+
+    @staticmethod
+    def _parent_ban_publication_timeout(semantics: Any) -> float:
+        """Retain the separate deadline used by Claude parent-bans handoff."""
+        return OnlineGovernor._ban_wait_timeout(semantics)
 
     def _await_v30_bans(
         self,
@@ -12422,18 +12626,26 @@ class OnlineGovernor:
                     self._intent_workspace_cwd = cwd
                     self._intent_snapshot = self._bind_structured_ban_paths(self._intent_snapshot)
         self._apply_published_intent_snapshot()
+        semantics = self._session._semantics
+        client = getattr(semantics, "f6_client", None)
+        sem_wait_s = self._ban_wait_timeout(semantics)
         snapshot = self._intent_snapshot
         epoch = self._current_user_prompt_epoch()
         if (
             not epoch
             or snapshot.request_epoch != epoch
             or snapshot.published_epoch == epoch
+            or sem_wait_s <= 0.0
+            or self._first_write_ban_wait_s == 0.0
+            or getattr(client, "is_slow_cli", False)
         ):
             return
         tool = tool_name.strip().casefold()
         if tool in _READ_TOOL_NAMES:
             return
         args = tool_input or {}
+        if is_proven_readonly_shell(tool, args):
+            return
         if (
             tool in _WRITE_TOOL_NAMES
             and str(args.get("command") or "").strip().casefold() == "view"
@@ -12449,6 +12661,16 @@ class OnlineGovernor:
         latest = snapshot.latest_user_message
         if not latest:
             return
+        # An explicit prohibition stated in the *current* turn can be enforced
+        # immediately without waiting for the judge; bans from earlier turns
+        # still wait within budget in case the current turn lifts them.
+        latest_user_event = self._latest_trusted_user_event()
+        latest_user_event_id = latest_user_event.event_id if latest_user_event is not None else None
+        proof, _ = self._match_explicit_user_constraint(
+            tool_name=tool_name, tool_input=tool_input, cwd=cwd, path_platform=path_platform,
+        )
+        if proof is not None and latest_user_event_id and proof.source_event_id == latest_user_event_id:
+            return
         prior_digest = self._get_or_init_turn_prior_context(epoch)[3]
         key = (self._scope[4], epoch, prior_digest, latest)
         with self._request_kind_cache_lock:
@@ -12461,16 +12683,28 @@ class OnlineGovernor:
                 publication = self._request_kind_inflight.get(key)
                 wait_deadline = self._ban_publication_deadlines.get(key)
         if publication is not None and wait_deadline is not None:
-            semantics = self._session._semantics
             deadline = getattr(semantics, "deadline", None)
             if callable(deadline):
                 wait_deadline = min(wait_deadline, float(deadline()))
-            remaining = wait_deadline - time.monotonic()
-            if self._hook_started_at is not None:
-                hook_elapsed = time.perf_counter() - self._hook_started_at
-                remaining = min(remaining, self._ban_wait_timeout(semantics) - hook_elapsed)
-            if remaining > 0:
-                publication.wait(timeout=remaining)
+            now = time.monotonic()
+            if self._first_write_ban_wait_s is not None:
+                if self._ban_waited_epoch == epoch:
+                    self._apply_published_intent_snapshot()
+                    return
+                budget = min(self._first_write_ban_wait_s, sem_wait_s)
+                if self._hook_started_at is not None:
+                    budget -= time.perf_counter() - self._hook_started_at
+                remaining = min(wait_deadline - now, budget)
+                if remaining > 0:
+                    self._ban_waited_epoch = epoch
+                    publication.wait(timeout=remaining)
+            else:
+                remaining = wait_deadline - now
+                if self._hook_started_at is not None:
+                    hook_elapsed = time.perf_counter() - self._hook_started_at
+                    remaining = min(remaining, sem_wait_s - hook_elapsed)
+                if remaining > 0:
+                    publication.wait(timeout=remaining)
         self._apply_published_intent_snapshot()
 
     def _set_request_kind_status(
@@ -12535,6 +12769,20 @@ class OnlineGovernor:
         prior_goal, prior_items, prior_constraints, prior_digest = (
             self._get_or_init_turn_prior_context(captured_epoch)
         )
+        client = getattr(semantics, "f6_client", None)
+        if getattr(client, "is_slow_cli", False) and (
+            getattr(self, "_suppress_slow_cli_prefetch", False)
+            or not self._should_dispatch_slow_cli_prefetch(
+                norm_latest,
+                prior_constraints,
+                has_standing_bans=self._has_surviving_prior_standing_bans(
+                    captured_epoch, norm_latest
+                ),
+            )
+        ):
+            return None
+        if captured_epoch > 0 and callable(getattr(client, "set_request_epoch", None)):
+            client.set_request_epoch(captured_epoch)
         cache_key = (
             captured_generation,
             captured_epoch,
@@ -12587,6 +12835,7 @@ class OnlineGovernor:
                         "v2_request_kind:prefetch:"
                         f"{event_id or 'prompt'}"
                     ),
+                    allow_slow_cli=True,
                 )
                 with self._request_kind_cache_lock:
                     live_gen = self._scope[4]
@@ -12598,8 +12847,6 @@ class OnlineGovernor:
                         # Stale async result from an older turn/generation:
                         # never overwrite newer turn state.
                         self._set_request_kind_status(cache_key, "expired")
-                    elif wait_deadline is not None and time.monotonic() >= wait_deadline:
-                        self._set_request_kind_status(cache_key, "failed")
                     elif answer is not None:
                         if len(self._request_kind_cache) >= 32:
                             oldest = next(iter(self._request_kind_cache))
@@ -12658,7 +12905,7 @@ class OnlineGovernor:
         return thread
 
     def _staged_verify_json(
-        self, prompt: str, parse: Any, *, scope_key: str
+        self, prompt: str, parse: Any, *, scope_key: str, allow_slow_cli: bool = False
     ) -> tuple[dict[str, Any] | None, str, str]:
         """One small semantic question: ``(answer or None, outcome, reason)``."""
 
@@ -12667,8 +12914,17 @@ class OnlineGovernor:
         deadline = getattr(semantics, "deadline", None)
         if client is None:
             return None, "unavailable", "missing_f6_client"
+        if (
+            not allow_slow_cli
+            and self._hook_started_at is not None
+            and getattr(client, "is_slow_cli", False)
+        ):
+            return None, "skipped", "slow_cli_nonblocking"
         if callable(deadline) and time.monotonic() >= float(deadline()):
             return None, "timeout", "semantic_deadline_expired"
+        epoch = self._current_user_prompt_epoch()
+        if epoch > 0 and callable(getattr(client, "set_request_epoch", None)):
+            client.set_request_epoch(epoch)
         router = getattr(self._session, "_f6_sink_router", None)
         sink = getattr(self._session, "_attempt_sink", None)
         scope: Any = nullcontext()
@@ -12720,7 +12976,22 @@ class OnlineGovernor:
             status = self._request_kind_status.get(cache_key)
             inflight = self._request_kind_inflight.get(cache_key)
             wait_deadline = self._ban_publication_deadlines.get(cache_key)
-        if cached is None and inflight is not None:
+        if dual_v30 and cached is None and inflight is None and status is None:
+            self.prefetch_request_kind_async(raw_latest, event_id=event_id)
+            with self._request_kind_cache_lock:
+                cached = self._request_kind_cache.get(cache_key)
+                status = self._request_kind_status.get(cache_key)
+                inflight = self._request_kind_inflight.get(cache_key)
+                wait_deadline = self._ban_publication_deadlines.get(cache_key)
+        sem_wait_s = self._ban_wait_timeout(getattr(self._session, "_semantics", None))
+        if cached is None and inflight is not None and (
+            not dual_v30
+            or (
+                self._hook_started_at is None
+                and sem_wait_s > 0.0
+                and self._first_write_ban_wait_s != 0.0
+            )
+        ):
             # Tiny bounded handoff for a worker thread that already returned
             # from the LLM and is merely acquiring the cache lock (never 3s,
             # and never fires a duplicate sync LLM call if still pending).
@@ -12750,6 +13021,8 @@ class OnlineGovernor:
                 "failed",
                 "request_kind_prefetch_failed",
             )
+        elif dual_v30:
+            answer, outcome, reason = None, "unavailable", "request_kind_prefetch_unavailable"
         else:
             answer, outcome, reason = self._staged_verify_json(
                 request_kind_prompt(
@@ -12885,6 +13158,8 @@ class OnlineGovernor:
         semantics = self._semantic or getattr(self._session, "_semantics", None)
         client = getattr(semantics, "f6_client", None)
         if client is None:
+            return False, ""
+        if self._hook_started_at is not None and getattr(client, "is_slow_cli", False):
             return False, ""
         deadline_fn = getattr(semantics, "deadline", None)
         now = time.monotonic()
@@ -13226,6 +13501,16 @@ class OnlineGovernor:
                 stage=stage_name,
                 outcome="unavailable",
                 reason="missing_f6_client",
+                call_id=call_id,
+                event_id=event_id,
+                extra=base_extra,
+            )
+            return (False, "")
+        if self._hook_started_at is not None and getattr(client, "is_slow_cli", False):
+            self._session._record_semantic_evidence(
+                stage=stage_name,
+                outcome="skipped",
+                reason="slow_cli_nonblocking",
                 call_id=call_id,
                 event_id=event_id,
                 extra=base_extra,
@@ -13815,12 +14100,8 @@ class OnlineGovernor:
                 else (goal_phrase(cleaned_user_text) or prior.active_goal)
             )
             items = prior.items if is_short_cont else ()
-            standing = (
-                self._structured_standing_bans(
-                    prior.structured_bans, prior.structured_bans_event_id,
-                )
-                if not self._uses_legacy_bans()
-                else self._replay_legacy_bans()
+            standing = self._merged_standing_bans(
+                prior.structured_bans, prior.structured_bans_event_id,
             )
             standing_quotes = constraint_summaries((
                 *(ban.quote for _, ban in standing),

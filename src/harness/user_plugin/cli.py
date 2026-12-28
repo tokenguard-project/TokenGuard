@@ -9,14 +9,17 @@ API keys are never printed or logged: config payloads always pass through
 from __future__ import annotations
 
 import argparse
+import base64
 import dataclasses
 import hashlib
 import json
 import math
 import os
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from multiprocessing.connection import Client
@@ -24,6 +27,8 @@ from pathlib import Path
 from typing import Any
 
 from src.harness.user_plugin.config import (
+    ALL_SUPPORTED_HOSTS,
+    REDACTED_VALUE,
     VALID_MODES,
     VALID_SEMANTIC_MODES,
     ConfigError,
@@ -40,6 +45,7 @@ from src.harness.user_plugin.config import (
     is_frozen_binary_exe,
     is_key_missing_for_full,
     load_config,
+    load_manifest,
     resolve_api_key,
     resolve_state_dir,
     rotate_file_if_oversized,
@@ -51,12 +57,19 @@ from src.harness.user_plugin.daemon import (
     send_control_request,
 )
 from src.harness.user_plugin.export import export_rq5_dataset
+from src.harness.user_plugin.host_metadata import PRODUCT_HOSTS
 from src.harness.user_plugin.installer import (
+    DEFAULT_HOSTS,
+    _format_hook_command,
     hook_client_path_for,
     install_hosts,
+    normalize_hosts,
     uninstall_hosts,
+    verify_cursor,
     verify_host_installations,
 )
+from src.harness.user_plugin.judge_contracts import HostContext
+from src.harness.user_plugin.judge_runtime import build_judge_router
 from src.harness.user_plugin.policy import FULL_PRESET
 from src.harness.user_plugin.savings import (
     format_savings_report,
@@ -80,7 +93,7 @@ from src.harness.user_plugin.usage import (
 DAEMON_LOG_FILENAME: str = "daemon.log"
 DAEMON_LOG_MAX_BYTES: int = 5 * 1024 * 1024
 DAEMON_LOG_BACKUPS: int = 2
-_REPORT_HOSTS: frozenset[str] = frozenset({"claude", "codex", "dsh"})
+_REPORT_HOSTS: frozenset[str] = frozenset(ALL_SUPPORTED_HOSTS)
 
 _SET_OFF_SEMANTICS = (
     "Emergency stop: stops active sessions immediately and marks them "
@@ -118,7 +131,9 @@ def _build_parser() -> argparse.ArgumentParser:
     install = subparsers.add_parser(
         "install", parents=[common], help="Install plugin host hooks"
     )
-    install.add_argument("--api-key", default=None)
+    install.add_argument(
+        "--api-key", help="Legacy flag. Use --api-key-env instead."
+    )
     install.add_argument("--api-key-env", default=None)
     install.add_argument("--api-base-url", default=None)
     install.add_argument("--semantic-model", default=None)
@@ -128,15 +143,18 @@ def _build_parser() -> argparse.ArgumentParser:
         "--semantic-mode", choices=VALID_SEMANTIC_MODES, default=None
     )
     install.add_argument("--local-only", action="store_true")
-    install.add_argument("--capture-env-key", action="store_true")
+    install.add_argument(
+        "--semantic-backend", choices=("auto", "native", "custom", "local_only")
+    )
+    install.add_argument("--no-host-native", action="store_true")
+    install.add_argument(
+        "--capture-env-key", action="store_true",
+        help="Legacy flag. Only the environment variable name is saved.",
+    )
     install.add_argument("--participant-id", default=None)
     install.add_argument("--period", default=None)
     install.add_argument("--sequence", default=None)
     install.add_argument("--task-id", default=None)
-    install.add_argument("--hosts", default="claude,codex,dsh")
-    install.add_argument("--claude-settings", default=None)
-    install.add_argument("--codex-home", default=None)
-    install.add_argument("--dsh-home", default=None)
     install.add_argument("--force", action="store_true")
     install.add_argument(
         "--trust-codex-hooks",
@@ -157,10 +175,6 @@ def _build_parser() -> argparse.ArgumentParser:
     uninstall = subparsers.add_parser(
         "uninstall", parents=[common], help="Uninstall plugin host hooks"
     )
-    uninstall.add_argument("--hosts", default="claude,codex,dsh")
-    uninstall.add_argument("--claude-settings", default=None)
-    uninstall.add_argument("--codex-home", default=None)
-    uninstall.add_argument("--dsh-home", default=None)
 
     subparsers.add_parser(
         "start", parents=[common], help="Start the background daemon"
@@ -188,7 +202,7 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     savings.add_argument(
         "--host",
-        choices=("claude", "codex", "dsh"),
+        choices=ALL_SUPPORTED_HOSTS,
         default=None,
         help="Filter savings by host",
     )
@@ -229,10 +243,22 @@ def _build_parser() -> argparse.ArgumentParser:
     doctor = subparsers.add_parser(
         "doctor", parents=[common], help="Diagnose configuration and hosts"
     )
-    doctor.add_argument("--claude-settings", default=None)
-    doctor.add_argument("--codex-home", default=None)
-    doctor.add_argument("--dsh-home", default=None)
-    doctor.add_argument("--skip-probe", action="store_true")
+    for command in (install, uninstall, doctor):
+        command.add_argument(
+            "--hosts",
+            default=None if command is doctor else ",".join(DEFAULT_HOSTS),
+            help=f"Comma-separated hosts ({', '.join(ALL_SUPPORTED_HOSTS)}), all, or auto",
+        )
+        command.add_argument("--claude-settings")
+        command.add_argument("--codex-home")
+        command.add_argument("--dsh-home")
+        command.add_argument("--antigravity-hooks", type=Path)
+        command.add_argument("--cursor-hooks", type=Path)
+    doctor.add_argument("--host", choices=PRODUCT_HOSTS, dest="hosts")
+    doctor.add_argument(
+        "--skip-probe", action="store_true",
+        help="Skip live hook probes and report static host and semantic diagnostics.",
+    )
 
     export = subparsers.add_parser(
         "export-rq5", parents=[common], help="Export the RQ5 dataset"
@@ -243,8 +269,21 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _split_hosts(value: str) -> list[str]:
-    return [part.strip().lower() for part in value.split(",") if part.strip()]
+def _split_hosts(value: str) -> tuple[str, ...]:
+    hosts = normalize_hosts([part for part in value.split(",") if part.strip()])
+    if not hosts:
+        raise ValueError("--hosts must name at least one host or detect an installed host")
+    return hosts
+
+
+def _host_paths(args: argparse.Namespace) -> dict[str, Any]:
+    return {
+        "claude_settings_path": args.claude_settings,
+        "codex_home": args.codex_home,
+        "dsh_home": args.dsh_home,
+        "antigravity_hooks_path": args.antigravity_hooks,
+        "cursor_hooks_path": args.cursor_hooks,
+    }
 
 
 def _emit(payload: Mapping[str, Any], as_json: bool) -> None:
@@ -260,23 +299,6 @@ def _emit(payload: Mapping[str, Any], as_json: bool) -> None:
         if isinstance(value, (dict, list)):
             value = json.dumps(value, ensure_ascii=False, sort_keys=True)
         print(f"{key}: {value}")
-
-
-def _read_windows_user_env(name: str) -> str | None:
-    if os.name != "nt":
-        return None
-    try:
-        import winreg
-    except ImportError:
-        return None
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Environment") as key:
-            value, _value_type = winreg.QueryValueEx(key, name)
-    except OSError:
-        return None
-    if isinstance(value, str) and value.strip():
-        return value.strip()
-    return None
 
 
 def _configured_pipe_name(state_dir: Path) -> str | None:
@@ -335,9 +357,10 @@ def _cmd_install(
     parser: argparse.ArgumentParser,
 ) -> tuple[int, dict[str, Any]]:
     existing = load_config(state_dir)
-    hosts = _split_hosts(args.hosts)
-    if not hosts:
-        parser.error("--hosts must name at least one host")
+    try:
+        hosts = _split_hosts(args.hosts)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     api_key_env = (
         args.api_key_env.strip()
@@ -345,33 +368,41 @@ def _cmd_install(
         else existing.api_key_env
     )
 
-    resolved_key: str | None
-    if isinstance(args.api_key, str) and args.api_key.strip():
-        resolved_key = args.api_key.strip()
-    elif args.local_only:
-        resolved_key = None
+    if args.api_key is not None:
+        print(
+            "Ignoring --api-key. Set the credential in your environment and use "
+            "--api-key-env to name the variable.",
+            file=sys.stderr,
+        )
+    # Preserve the legacy full-mode request while discarding the credential.
+    default_mode = "full" if args.api_key else "auto"
+    preference = "local_only" if args.local_only else args.semantic_mode or default_mode
+    if preference == "local_only":
+        backend = "local_only"
+    elif args.semantic_backend is not None:
+        backend = args.semantic_backend
+    elif existing.semantic.backend == "local_only":
+        backend = "auto"
     else:
-        env_value = os.environ.get(api_key_env)
-        if isinstance(env_value, str) and env_value.strip():
-            resolved_key = env_value.strip()
-        elif args.capture_env_key:
-            resolved_key = _read_windows_user_env(api_key_env)
-        else:
-            resolved_key = existing.api_key
-        if resolved_key is None and args.capture_env_key:
-            resolved_key = existing.api_key
-    if isinstance(resolved_key, str):
-        resolved_key = resolved_key.strip() or None
-
-    semantic_mode_arg = args.semantic_mode
-    if args.local_only:
-        preference = "local_only"
-    elif semantic_mode_arg:
-        preference = semantic_mode_arg
-    elif resolved_key:
-        preference = "full"
+        backend = existing.semantic.backend
+    if args.no_host_native:
+        allow_host_native = False
+        allow_host_env_credentials = False
+    elif (
+        args.semantic_mode in ("auto", "full")
+        or args.semantic_backend in ("auto", "native")
+    ):
+        allow_host_native = True
+        allow_host_env_credentials = True
     else:
-        preference = "auto"
+        allow_host_native = existing.semantic.allow_host_native
+        allow_host_env_credentials = existing.semantic.allow_host_env_credentials
+    semantic = dataclasses.replace(
+        existing.semantic,
+        backend=backend,
+        allow_host_native=allow_host_native,
+        allow_host_env_credentials=allow_host_env_credentials,
+    )
     default_preset = FULL_PRESET
     preset = (
         args.preset
@@ -389,13 +420,17 @@ def _cmd_install(
         if value is not None:
             rq5[key] = value
 
+    registered = load_manifest(state_dir).hosts
+    enabled = tuple(dict.fromkeys((*hosts, *registered)))
     changes: dict[str, Any] = {
         "state_dir": str(state_dir),
         "mode": args.mode if args.mode is not None else existing.mode,
         "preset": preset,
         "semantic_mode_preference": preference,
+        "semantic": semantic,
+        "hosts_enabled": enabled,
         "api_key_env": api_key_env,
-        "api_key": resolved_key,
+        "api_key": None,
         "rq5": rq5,
     }
     if args.api_base_url is not None:
@@ -407,7 +442,7 @@ def _cmd_install(
         inferred_root = infer_bundle_root_for_exe(args.python_exe)
         if inferred_root is not None:
             changes["repo_root"] = inferred_root
-    elif getattr(sys, "frozen", False):
+    else:
         changes["python_exe"] = _default_python_exe()
         changes["repo_root"] = _default_repo_root()
     if args.pipe_name is not None:
@@ -418,14 +453,11 @@ def _cmd_install(
         parser.error(str(exc))
         raise
 
-    save_config(new_cfg)
     try:
         normalized_hosts = install_hosts(
             new_cfg,
             hosts=hosts,
-            claude_settings_path=args.claude_settings,
-            codex_home=args.codex_home,
-            dsh_home=args.dsh_home,
+            **_host_paths(args),
             force=bool(args.force),
             trust_codex_hooks=bool(getattr(args, "trust_codex_hooks", False)),
         )
@@ -433,9 +465,13 @@ def _cmd_install(
         parser.error(str(exc))
         raise
 
+    save_config(new_cfg)
+    config_report = new_cfg.to_redacted_dict()
+    if args.api_key is not None:
+        config_report["api_key"] = REDACTED_VALUE
     payload: dict[str, Any] = {
         "ok": True,
-        "config": new_cfg.to_redacted_dict(),
+        "config": config_report,
         "effective_semantic_mode": effective_semantic_mode(new_cfg),
         "key_configured": bool(resolve_api_key(new_cfg)),
         "install": normalized_hosts,
@@ -454,22 +490,27 @@ def _cmd_uninstall(
     state_dir: Path,
     parser: argparse.ArgumentParser,
 ) -> tuple[int, dict[str, Any]]:
-    hosts = _split_hosts(args.hosts)
-    if not hosts:
-        parser.error("--hosts must name at least one host")
     try:
         report = uninstall_hosts(
             state_dir,
-            hosts=hosts,
-            claude_settings_path=args.claude_settings,
-            codex_home=args.codex_home,
-            dsh_home=args.dsh_home,
+            hosts=_split_hosts(args.hosts),
+            **_host_paths(args),
         )
     except ValueError as exc:
         parser.error(str(exc))
         raise
 
-    return 0, {"ok": True, "uninstall": report, "state_dir": str(state_dir)}
+    if config_path(state_dir).is_file():
+        cfg = load_config(state_dir)
+        remaining = tuple(
+            host for host in cfg.hosts_enabled
+            if host not in report["hosts"] or not report["hosts"][host]["ok"]
+        )
+        if remaining != cfg.hosts_enabled:
+            save_config(dataclasses.replace(cfg, hosts_enabled=remaining, api_key=None))
+    return (0 if report["ok"] else 1), {
+        "ok": report["ok"], "uninstall": report, "state_dir": str(state_dir)
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +733,7 @@ def _cmd_stop(state_dir: Path) -> tuple[int, dict[str, Any]]:
 
 def _cmd_status(state_dir: Path) -> tuple[int, dict[str, Any]]:
     cfg = load_config(state_dir)
+    manifest = load_manifest(state_dir)
     response = _control_request(state_dir, "status", timeout_ms=1000)
     if response is not None and isinstance(response.get("body"), dict):
         body = dict(response["body"])
@@ -710,14 +752,24 @@ def _cmd_status(state_dir: Path) -> tuple[int, dict[str, Any]]:
         "est_saved_usd": savings_summary["est_saved_usd"],
         "est_saved_cny": savings_summary["est_saved_cny"],
         "aux_tokens": savings_summary["aux_tokens"],
+        "aux_cost_usd": savings_summary["aux_cost_usd"],
+        "aux_cost_cny": savings_summary["aux_cost_cny"],
         "net_saved_tokens": savings_summary["net_saved_tokens"],
         "net_saved_usd": savings_summary["net_saved_usd"],
         "net_saved_cny": savings_summary["net_saved_cny"],
+        "measurement_kind": savings_summary["measurement_kind"],
         "log_path": savings_summary["log_path"],
     }
     payload = {
         "ok": True,
         "config": cfg.to_redacted_dict(),
+        "hosts": {
+            host: {
+                "enabled": host in cfg.hosts_enabled,
+                "installed": host in manifest.hosts,
+            }
+            for host in ALL_SUPPORTED_HOSTS
+        },
         "effective_semantic_mode": effective_semantic_mode(cfg),
         "key_configured": bool(resolve_api_key(cfg)),
         "fail_open_summary": read_fail_open_summary(state_dir),
@@ -1012,7 +1064,11 @@ def _build_session_report(
         and isinstance(ledger_entry.get("aux_usage"), Mapping)
         else None
     )
+    aux_cost_unknown = any(ev.get("aux_cost_known") is False for ev in sess_events)
     if aux_usage is not None:
+        aux_cost_unknown |= (
+            aux_usage.get("cost_known") is False or aux_usage.get("aux_cost_known") is False
+        )
         if not aux_in_vals:
             v = aux_usage.get("aux_input_tokens")
             if not (type(v) is int and v >= 0):
@@ -1034,13 +1090,13 @@ def _build_session_report(
 
     gt_aux_in = sum(aux_in_vals) if aux_in_vals else None
     gt_aux_out = sum(aux_out_vals) if aux_out_vals else None
-    gt_aux_cost = round(sum(aux_cost_vals), 8) if aux_cost_vals else None
+    gt_aux_cost = round(sum(aux_cost_vals), 8) if aux_cost_vals and not aux_cost_unknown else None
     gt_aux_cost_cny = (
         round(gt_aux_cost * fx_rate, 8) if gt_aux_cost is not None else None
     )
     if main_cost_usd is not None and gt_aux_cost is not None:
         total_cost_usd: float | None = round(main_cost_usd + gt_aux_cost, 8)
-    elif main_cost_usd is not None:
+    elif main_cost_usd is not None and not aux_cost_unknown and not (gt_aux_in or gt_aux_out):
         total_cost_usd = round(main_cost_usd, 8)
     else:
         total_cost_usd = None
@@ -1050,9 +1106,6 @@ def _build_session_report(
         else None
     )
     hs_fx = float(savings_summary.get("usd_to_cny_rate") or fx_rate)
-    hs_aux_cost_usd = float(savings_summary["aux_cost_usd"])
-    hs_aux_cost_cny = savings_summary["aux_cost_cny"]
-
     return {
         "ok": True,
         "session_id": sid,
@@ -1070,11 +1123,12 @@ def _build_session_report(
             "aux_input_tokens": savings_summary["aux_input_tokens"],
             "aux_output_tokens": savings_summary["aux_output_tokens"],
             "aux_tokens": savings_summary["aux_tokens"],
-            "aux_cost_usd": hs_aux_cost_usd,
-            "aux_cost_cny": hs_aux_cost_cny,
+            "aux_cost_usd": savings_summary["aux_cost_usd"],
+            "aux_cost_cny": savings_summary["aux_cost_cny"],
             "net_saved_tokens": savings_summary["net_saved_tokens"],
             "net_saved_usd": savings_summary["net_saved_usd"],
             "net_saved_cny": savings_summary["net_saved_cny"],
+            "measurement_kind": savings_summary["measurement_kind"],
             "usd_to_cny_rate": hs_fx,
         },
         "ground_truth": {
@@ -1083,6 +1137,9 @@ def _build_session_report(
             "price_source": price_source,
             "matched_model": matched_model,
             "usd_to_cny_rate": fx_rate,
+            "measurement_kind": delta.measurement_kind if delta is not None else None,
+            "pricing_confidence": delta.pricing_confidence if delta is not None else None,
+            "estimation_method": delta.estimation_method if delta is not None else None,
             "usage_coverage": (
                 delta.usage_coverage if delta is not None else "missing"
             ),
@@ -1120,22 +1177,20 @@ def _build_session_report(
 def _fmt_opt_usd(val: Any) -> str:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return f"-${abs(val):.4f}" if val < 0 else f"${val:.4f}"
-    return "n/a"
+    return "N/A"
 
 
 def _fmt_opt_cny(val: Any) -> str:
     if isinstance(val, (int, float)) and not isinstance(val, bool):
         return f"-¥{abs(val):.4f}" if val < 0 else f"¥{val:.4f}"
-    return "n/a"
+    return "N/A"
 
 
 def _fmt_opt_dual(usd: Any, cny: Any) -> str:
     usd_str = _fmt_opt_usd(usd)
-    if usd_str == "n/a":
-        return "n/a"
     cny_str = _fmt_opt_cny(cny)
-    if cny_str == "n/a":
-        return usd_str
+    if usd_str == cny_str == "N/A":
+        return "N/A"
     return f"{usd_str} / {cny_str}"
 
 
@@ -1151,6 +1206,8 @@ def _format_session_report(report: Mapping[str, Any]) -> str:
     hs = report.get("heuristic_savings") or {}
     gt = report.get("ground_truth") or {}
     net_tok = int(hs.get("net_saved_tokens") or 0)
+    measurement_kind = gt.get("measurement_kind")
+    usage_label = f" | usage {measurement_kind}" if measurement_kind else ""
     lines = [
         f"TokenGuard Session Report: {sid} [{host}]",
         "=" * (28 + len(sid) + len(host) + 3),
@@ -1168,7 +1225,7 @@ def _format_session_report(report: Mapping[str, Any]) -> str:
         ),
         "",
         "2. Native-Log Ground Truth",
-        f"   Model / Cover : {gt.get('model') or 'unknown'} (usage_coverage={gt.get('usage_coverage') or 'missing'})",
+        f"   Model / Cover : {gt.get('model') or 'unknown'} (usage_coverage={gt.get('usage_coverage') or 'missing'}){usage_label}",
         (
             f"   Native Tokens : in={_fmt_opt_int(gt.get('input_tokens'))}"
             f" out={_fmt_opt_int(gt.get('output_tokens'))}"
@@ -1264,9 +1321,6 @@ def _invoke_hook(
     host: str,
     payload: Mapping[str, Any],
 ) -> dict[str, Any]:
-    env = dict(os.environ)
-    env.pop("RQ4_RUN_ID", None)
-    env.pop("PYTHONIOENCODING", None)
     if is_frozen_binary_exe(cfg.python_exe):
         cmd = [
             cfg.python_exe,
@@ -1290,12 +1344,36 @@ def _invoke_hook(
             "--state-dir",
             str(state_dir),
         ]
+    return _run_hook_probe(
+        cmd, input_bytes=json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    )
+
+
+def _run_hook_probe(
+    cmd: list[str], *, input_bytes: bytes | None = None, cwd: Path | None = None
+) -> dict[str, Any]:
+    env = dict(os.environ)
+    for key in (
+        "RQ4_RUN_ID", "PYTHONIOENCODING", "TOKENGUARD_BYPASS", "TOKENGUARD_ROLE",
+        "TOKENGUARD_JUDGE_DEPTH", "TOKENGUARD_JUDGE_RUN_ID",
+    ):
+        env.pop(key, None)
+    startup = None
+    creationflags = 0
+    if os.name == "nt":
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        creationflags = subprocess.CREATE_NO_WINDOW
     try:
         proc = subprocess.run(
             cmd,
-            input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            input=input_bytes,
             capture_output=True,
             env=env,
+            cwd=cwd,
+            startupinfo=startup,
+            creationflags=creationflags,
             timeout=20.0,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -1305,11 +1383,10 @@ def _invoke_hook(
             "exit_code": None,
             "stdout": None,
         }
-    stdout_text = proc.stdout.decode("utf-8", errors="replace").strip()
     stderr_text = proc.stderr.decode("utf-8", errors="replace")
     try:
-        parsed = json.loads(stdout_text) if stdout_text else None
-    except json.JSONDecodeError:
+        parsed = json.loads(proc.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
         parsed = None
     ok = proc.returncode == 0 and isinstance(parsed, dict)
     result: dict[str, Any] = {
@@ -1404,6 +1481,133 @@ def _probe_codex(
     return {"ok": True, "exit_code": 0, "pre": pre, "stop": stop}
 
 
+def _probe_cursor_powershell(
+    cfg: PluginConfig, state_dir: Path, hooks_path: Path, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    # Only execute a command recorded by the installer or generated for this config.
+    manifest = load_manifest(state_dir).get_host("cursor")
+    owned_commands = {
+        _format_hook_command(
+            cfg.python_exe, hook_client_path_for(cfg.repo_root), state_dir, host="cursor"
+        )
+    }
+    if manifest and hooks_path in (Path(path) for path in manifest.config_paths):
+        owned_commands.update(
+            entry["command"]
+            for entry in manifest.installed_entries
+            if isinstance(entry, Mapping) and isinstance(entry.get("command"), str)
+        )
+    try:
+        config = json.loads(hooks_path.read_bytes())
+        handlers = config["hooks"]["preToolUse"]
+        command = next(
+            (
+                handler["command"]
+                for handler in handlers
+                if isinstance(handler, dict)
+                and handler.get("type") != "prompt"
+                and handler.get("failClosed") is False
+                and isinstance(handler.get("command"), str)
+                and handler["command"] in owned_commands
+            ),
+            None,
+        )
+        if not command:
+            return {"ok": False, "error": "missing_tokenguard_pre_tool_use_command"}
+
+        # Cursor 3.2.11 adds a call operator when the command starts with a quote.
+        if command.lstrip().startswith(("'", '"')):
+            command = f"& {command}"
+        unicode_payload = {**payload, "tool_input": {"file_path": "诊断检查 README.md"}}
+        with tempfile.TemporaryDirectory(prefix="tokenguard-doctor-") as tmp:
+            payload_path = Path(tmp) / "cursor-payload.json"
+            payload_path.write_text(
+                json.dumps(unicode_payload, ensure_ascii=False), encoding="utf-8"
+            )
+            escaped_path = str(payload_path).replace("'", "''")
+            script = (
+                "$ProgressPreference = 'SilentlyContinue'; "
+                "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                f"Get-Content -LiteralPath '{escaped_path}' -Raw | & {{ $input | {command} }}"
+                "; if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }"
+            )
+            encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+            powershell = "powershell.exe"
+            if system_root := os.environ.get("SystemRoot"):
+                powershell = str(Path(system_root) / "System32/WindowsPowerShell/v1.0/powershell.exe")
+            result = _run_hook_probe(
+                [powershell, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                cwd=Path.home(),
+            )
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    if result["ok"] and result.get("stderr"):
+        result.update(ok=False, error="powershell_wrapper_stderr")
+    return result
+
+
+def _daemon_request_count(state_dir: Path) -> tuple[int, int] | None:
+    response = _control_request(state_dir, "status")
+    body = response.get("body") if response else None
+    if isinstance(body, dict) and isinstance(totals := body.get("totals"), dict):
+        pid, requests = body.get("pid"), totals.get("requests")
+        if type(pid) is int and type(requests) is int:
+            return pid, requests
+    return None
+
+
+def _daemon_saw_probe(before: tuple[int, int] | None, after: tuple[int, int] | None) -> bool:
+    return bool(before and after and before[0] == after[0] and before[1] < after[1])
+
+
+def _probe_cursor(
+    cfg: PluginConfig,
+    state_dir: Path,
+    probe_session: str,
+    *,
+    cursor_hooks_path: Path | None = None,
+) -> dict[str, Any]:
+    report = verify_cursor(cfg, cursor_hooks_path)
+    on_windows = os.name == "nt"
+    if not (report["installed"] and report["healthy"]):
+        result = {
+            "ok": False, "error": "unhealthy_installation", "errors": report.get("errors", []),
+        }
+        if on_windows:
+            result["powershell_wrapper_ok"] = False
+        return result
+
+    pre_payload = {
+        "hook_event_name": "preToolUse",
+        "conversation_id": probe_session,
+        "generation_id": "doctor-gen-1",
+        "tool_name": "Read",
+        "tool_input": {"file_path": "README.md"},
+        "tool_use_id": "doctor-call-1",
+        "workspace_roots": [str(state_dir)],
+    }
+    # A hook that fails open can also print {}. Confirm the daemon handled a request.
+    before = _daemon_request_count(state_dir)
+    pre = _invoke_hook(cfg, state_dir, "cursor", pre_payload)
+    after_pre = _daemon_request_count(state_dir)
+    pre["ipc_ok"] = _daemon_saw_probe(before, after_pre)
+    daemon_ok = _ping_body(state_dir) is not None
+    result = {"ok": True, "pre": pre, "ipc_reachable": daemon_ok}
+    if on_windows:
+        wrapped = _probe_cursor_powershell(cfg, state_dir, Path(report["config_path"]), pre_payload)
+        wrapped["ipc_ok"] = _daemon_saw_probe(after_pre, _daemon_request_count(state_dir))
+        if wrapped["ok"] and not wrapped["ipc_ok"]:
+            wrapped.update(ok=False, error="powershell_wrapper_ipc_failed")
+        result.update(powershell_wrapper_ok=wrapped["ok"], powershell_wrapper=wrapped)
+    if not daemon_ok:
+        result.update(ok=False, error="daemon_not_running")
+    elif not pre["ok"] or not pre["ipc_ok"]:
+        result.update(ok=False, error="pre_tool_use_probe_failed")
+    elif on_windows and not result["powershell_wrapper_ok"]:
+        result.update(ok=False, error="powershell_wrapper_probe_failed")
+    return result
+
+
 def _send_wire_once(
     address: str, request: Mapping[str, Any], timeout_s: float = 5.0
 ) -> dict[str, Any]:
@@ -1434,6 +1638,160 @@ def _send_wire_once(
             conn.close()
         except Exception:  # noqa: BLE001 - close is best effort
             pass
+
+
+def _invoke_shell_hook_command(
+    command: str,
+    payload: Mapping[str, Any],
+) -> dict[str, Any]:
+    env = dict(os.environ)
+    env.pop("RQ4_RUN_ID", None)
+    env.pop("PYTHONIOENCODING", None)
+    try:
+        if os.name == "nt":
+            proc = subprocess.run(
+                command,
+                shell=True,
+                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                capture_output=True,
+                env=env,
+                timeout=20.0,
+            )
+        else:
+            shell_exe = "/bin/sh" if Path("/bin/sh").is_file() else "sh"
+            proc = subprocess.run(
+                [shell_exe, "-c", command],
+                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                capture_output=True,
+                env=env,
+                timeout=20.0,
+            )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "exit_code": None,
+            "stdout": None,
+        }
+    stdout_text = proc.stdout.decode("utf-8", errors="replace").strip()
+    stderr_text = proc.stderr.decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(stdout_text) if stdout_text else None
+    except json.JSONDecodeError:
+        parsed = None
+    ok = proc.returncode == 0 and isinstance(parsed, dict)
+    result: dict[str, Any] = {
+        "ok": ok,
+        "exit_code": proc.returncode,
+        "stdout": parsed,
+    }
+    if stderr_text:
+        result["stderr"] = stderr_text
+    if not ok:
+        result["error"] = "invalid_hook_response"
+    return result
+
+
+def _read_installed_antigravity_commands(
+    config_path_str: str | None,
+) -> tuple[str | None, str | None, str | None]:
+    if not config_path_str:
+        return None, None, "config_path_missing"
+    target = Path(config_path_str)
+    if not target.is_file():
+        return None, None, f"hooks_config_missing:{target}"
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return None, None, f"hooks_config_invalid:{exc}"
+    entry = data.get("tokenguard") if isinstance(data, Mapping) else None
+    if not isinstance(entry, Mapping):
+        return None, None, "tokenguard_hook_missing"
+    pre_cmd: str | None = None
+    pre_groups = entry.get("PreToolUse")
+    if isinstance(pre_groups, list):
+        for group in pre_groups:
+            hooks = group.get("hooks") if isinstance(group, Mapping) else None
+            if isinstance(hooks, list):
+                for handler in hooks:
+                    if isinstance(handler, Mapping) and isinstance(
+                        handler.get("command"), str
+                    ):
+                        pre_cmd = handler["command"]
+                        break
+            if pre_cmd:
+                break
+    stop_cmd: str | None = None
+    stop_handlers = entry.get("Stop")
+    if isinstance(stop_handlers, list):
+        for handler in stop_handlers:
+            if isinstance(handler, Mapping) and isinstance(
+                handler.get("command"), str
+            ):
+                stop_cmd = handler["command"]
+                break
+    if not pre_cmd or not stop_cmd:
+        return pre_cmd, stop_cmd, "installed_command_missing"
+    return pre_cmd, stop_cmd, None
+
+
+def _probe_antigravity(
+    cfg: PluginConfig,
+    state_dir: Path,
+    probe_session: str,
+    *,
+    config_path_str: str | None = None,
+) -> dict[str, Any]:
+    del cfg
+    pre_cmd, stop_cmd, read_err = _read_installed_antigravity_commands(
+        config_path_str
+    )
+    if read_err is not None or not pre_cmd or not stop_cmd:
+        return {
+            "ok": False,
+            "error": read_err or "installed_command_missing",
+        }
+    probe_file = str(state_dir / "doctor-probe.txt")
+    pre_payload = {
+        "hookEventName": "PreToolUse",
+        "conversationId": probe_session,
+        "cwd": str(state_dir),
+        "stepIdx": 0,
+        "toolCall": {
+            "id": "doctor-call-1",
+            "name": "read_file",
+            "args": {"Path": probe_file},
+        },
+    }
+    stop_payload = {
+        "hookEventName": "Stop",
+        "conversationId": probe_session,
+        "cwd": str(state_dir),
+    }
+    pre = _invoke_shell_hook_command(pre_cmd, pre_payload)
+    if not pre["ok"]:
+        return {
+            "ok": False,
+            "error": "pre_tool_use_probe_failed",
+            "command": pre_cmd,
+            "pre": pre,
+        }
+    stop = _invoke_shell_hook_command(stop_cmd, stop_payload)
+    if not stop["ok"] or stop.get("stdout") != {}:
+        return {
+            "ok": False,
+            "error": "stop_probe_failed",
+            "command": stop_cmd,
+            "pre": pre,
+            "stop": stop,
+        }
+    return {
+        "ok": True,
+        "exit_code": 0,
+        "command": pre_cmd,
+        "pre": pre,
+        "stop": stop,
+    }
 
 
 def _probe_dsh(
@@ -1482,7 +1840,7 @@ def _probe_dsh(
 
 
 def _cmd_doctor(
-    args: argparse.Namespace, state_dir: Path
+    args: argparse.Namespace, state_dir: Path, parser: argparse.ArgumentParser
 ) -> tuple[int, dict[str, Any]]:
     config_ok = True
     config_error: str | None = None
@@ -1515,12 +1873,38 @@ def _cmd_doctor(
             "config": None,
         }
 
-    hosts_check = verify_host_installations(
-        cfg,
-        claude_settings_path=args.claude_settings,
-        codex_home=args.codex_home,
-        dsh_home=args.dsh_home,
-    )
+    try:
+        requested = _split_hosts(args.hosts) if args.hosts is not None else None
+        hosts_check = verify_host_installations(
+            cfg, hosts=requested, static=True, **_host_paths(args)
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    router = build_judge_router(cfg)
+    try:
+        for host, report in hosts_check["hosts"].items():
+            info = router.diagnostics(host, HostContext(host=host, environ=os.environ))
+            report.update(
+                active_backend_kind=info.active_backend_kind,
+                resolved_model=info.resolved_model,
+                fallback_reason=info.fallback_reason,
+            )
+            if host == "antigravity":
+                agy_cli = shutil.which("agy")
+                report["agy_cli_available"] = agy_cli is not None
+                report["agy_cli_path"] = agy_cli
+                if agy_cli is None and info.active_backend_kind == "deterministic":
+                    warnings = report.setdefault("warnings", [])
+                    note = (
+                        "agy CLI not found on PATH; Antigravity semantic judge "
+                        "is running in deterministic mode (set GEMINI_API_KEY "
+                        "or install agy CLI to enable semantic judge)."
+                    )
+                    if note not in warnings:
+                        warnings.append(note)
+    finally:
+        router.close()
 
     t0 = time.perf_counter()
     ping_body = _ping_body(state_dir, timeout_ms=1500)
@@ -1544,43 +1928,45 @@ def _cmd_doctor(
             "semantic_mode": None,
         }
 
+    # The legacy daemon recognizes these session IDs as non-enrolling IPC probes.
     probe_session = f"tokenguard-doctor-{int(time.time() * 1000)}"
-    if args.skip_probe:
-        probes: dict[str, Any] = {
-            "skipped": True,
-            "claude": None,
-            "codex": None,
-            "dsh": None,
-            "all_ok": True,
-        }
-        all_probes_ok = True
-    elif not daemon_running:
-        probes = {
-            "skipped": False,
-            "claude": {"ok": False, "error": "daemon_not_running"},
-            "codex": {"ok": False, "error": "daemon_not_running"},
-            "dsh": {"ok": False, "error": "daemon_not_running"},
-            "all_ok": False,
-        }
-        all_probes_ok = False
-    else:
-        claude_probe = _probe_claude(cfg, state_dir, probe_session)
-        codex_probe = _probe_codex(cfg, state_dir, probe_session)
-        dsh_probe = _probe_dsh(cfg, state_dir, probe_session)
-        all_probes_ok = bool(
-            claude_probe.get("ok")
-            and codex_probe.get("ok")
-            and dsh_probe.get("ok")
-        )
-        probes = {
-            "skipped": False,
-            "claude": claude_probe,
-            "codex": codex_probe,
-            "dsh": dsh_probe,
-            "all_ok": all_probes_ok,
-        }
-
-    overall_ok = bool(config_ok and daemon_running and all_probes_ok)
+    live_probes = {
+        "claude": _probe_claude,
+        "codex": _probe_codex,
+        "dsh": _probe_dsh,
+        "cursor": _probe_cursor,
+    }
+    probes: dict[str, Any] = {"skipped": args.skip_probe}
+    for host, report in hosts_check["hosts"].items():
+        if args.skip_probe:
+            probes[host] = None
+        elif host == "antigravity":
+            if not daemon_running:
+                probes[host] = {"ok": False, "error": "daemon_not_running"}
+            else:
+                probes[host] = _probe_antigravity(
+                    cfg,
+                    state_dir,
+                    probe_session,
+                    config_path_str=report.get("config_path"),
+                )
+        elif host not in live_probes:
+            probes[host] = {
+                "ok": bool(report.get("installed") and report.get("healthy", True)),
+                "static": True,
+            }
+        elif host == "cursor":
+            probes[host] = live_probes[host](
+                cfg, state_dir, probe_session, cursor_hooks_path=args.cursor_hooks
+            )
+        elif not daemon_running:
+            probes[host] = {"ok": False, "error": "daemon_not_running"}
+        else:
+            probes[host] = live_probes[host](cfg, state_dir, probe_session)
+    probes["all_ok"] = args.skip_probe or all(
+        probes[host]["ok"] for host in hosts_check["hosts"]
+    )
+    overall_ok = bool(config_ok and (daemon_running or args.skip_probe) and probes["all_ok"])
     payload = {
         "ok": overall_ok,
         "config": config_check,
@@ -1668,8 +2054,13 @@ def _cmd_export(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments[:1] == ["_hook"]:
+        from src.harness.user_plugin import hook_client
+
+        return hook_client.main(arguments[1:])
     parser = _build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args = parser.parse_args(arguments)
     as_json = bool(getattr(args, "json", False))
     raw_state_dir = getattr(args, "state_dir", None)
     if raw_state_dir is None:
@@ -1714,7 +2105,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif command == "set-mode":
         code, payload = _cmd_set_mode(args, state_dir)
     elif command == "doctor":
-        code, payload = _cmd_doctor(args, state_dir)
+        code, payload = _cmd_doctor(args, state_dir, parser)
     elif command == "export-rq5":
         code, payload = _cmd_export(args, state_dir)
     else:  # pragma: no cover - argparse enforces the command choices
@@ -1726,6 +2117,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(_format_session_report(payload))
     elif command == "doctor" and not as_json:
         print(_format_doctor_report(payload))
+    elif command == "status" and not as_json:
+        text_savings = dict(payload["savings"])
+        for field in ("net_saved_usd", "net_saved_cny", "aux_cost_usd", "aux_cost_cny"):
+            if text_savings[field] is None:
+                text_savings[field] = "N/A"
+        _emit({**payload, "savings": text_savings}, False)
     else:
         _emit(payload, as_json)
     return int(code)

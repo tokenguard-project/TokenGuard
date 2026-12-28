@@ -3,29 +3,26 @@
 Executed directly as::
 
     py -3.13 -S -I -X utf8 src/harness/user_plugin/hook_client.py \\
-        --host claude|codex --state-dir <abs_dir>
+        --host claude|codex|antigravity|cursor --state-dir <abs_dir>
 
 Under ``-S -I`` the script directory, repo root and site-packages are absent
-from ``sys.path``, so this module imports only the Python standard library and
-never imports ``src.*``.  It always writes exactly one valid UTF-8 JSON object
-to stdout and exits ``0``: every failure path fails open with ``{}``.
+from ``sys.path``, so the script loads its sibling protocol by file path.
+The client and protocol use only the standard library. The client writes a
+UTF-8 JSON object to stdout and exits ``0`` on failure with ``{}``.
 """
 
 from __future__ import annotations
 
-import argparse
-import hashlib
-import json
 import os
-import re
-import struct
 import sys
-import threading
 import time
-from collections.abc import Mapping
-from datetime import datetime, timezone
-from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import argparse
+    from collections.abc import Mapping
+    from pathlib import Path
+    from types import ModuleType
 
 DEFAULT_HOOK_TIMEOUT_MS = 7000
 MAX_FRAME_BYTES = 8 * 1024 * 1024
@@ -42,7 +39,7 @@ ERROR_PATH_NOT_FOUND = 3
 ERROR_SEM_TIMEOUT = 121
 ERROR_PIPE_BUSY = 231
 
-_SAFE_REASON = re.compile(r"[A-Za-z0-9_:-]{1,64}")
+_SAFE_REASON = r"[A-Za-z0-9_:-]{1,64}"
 _STDOUT_WRITTEN = False
 _KERNEL32: Any = None
 
@@ -54,13 +51,18 @@ def _elapsed_ms(t0: float) -> float:
 def _write_stdout_bytes(data: bytes) -> bool:
     global _STDOUT_WRITTEN
     try:
-        buffer = sys.stdout.buffer
-        buffer.write(data)
-        buffer.flush()
+        buffer = getattr(sys.stdout, "buffer", None)
+        if buffer is None:
+            text = data.decode("utf-8")
+            written = sys.stdout.write(text) == len(text)
+            sys.stdout.flush()
+        else:
+            written = buffer.write(data) == len(data)
+            buffer.flush()
     except Exception:  # noqa: BLE001 - host closed the stream
         return False
-    _STDOUT_WRITTEN = True
-    return True
+    _STDOUT_WRITTEN = written
+    return written
 
 
 def _write_empty() -> bool:
@@ -93,6 +95,10 @@ def _record_fail_open(
     reason: str,
     latency_ms: float | None = None,
 ) -> None:
+    import json
+    from datetime import datetime, timezone
+    from pathlib import Path
+
     record = {
         "ts": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
         "host": str(host),
@@ -132,163 +138,10 @@ def _record_fail_open(
         return
 
 
-def _dedupe_ids(value: Any) -> tuple[str, ...]:
-    if not isinstance(value, (list, tuple)):
-        return ()
-    seen: set[str] = set()
-    result: list[str] = []
-    for item in value:
-        if isinstance(item, str) and item and item not in seen:
-            seen.add(item)
-            result.append(item)
-    return tuple(result)
-
-
-def _iter_strings(value: Any) -> list[str]:
-    strings: list[str] = []
-    stack: list[Any] = [value]
-    while stack:
-        current = stack.pop()
-        if isinstance(current, str):
-            strings.append(current)
-        elif isinstance(current, Mapping):
-            stack.extend(current.values())
-        elif isinstance(current, (list, tuple)):
-            stack.extend(current)
-    return strings
-
-
-def _extract_codex_written_surfaces(
-    output: Mapping[str, Any],
-) -> tuple[str | None, str | None, str | None]:
-    deny_reason: str | None = None
-    additional_context: str | None = None
-    stop_reason: str | None = None
-    specific = output.get("hookSpecificOutput")
-    if isinstance(specific, Mapping):
-        ev = specific.get("hookEventName")
-        if ev == "PreToolUse" and specific.get("permissionDecision") == "deny":
-            reason = specific.get("permissionDecisionReason")
-            if isinstance(reason, str) and reason.strip():
-                deny_reason = reason.strip()
-        if isinstance(ev, str) and ev in {
-            "PreToolUse",
-            "PostToolUse",
-            "UserPromptSubmit",
-            "PostToolUseFailure",
-        }:
-            ctx = specific.get("additionalContext")
-            if isinstance(ctx, str) and ctx.strip():
-                additional_context = ctx.strip()
-    if output.get("decision") == "block":
-        reason = output.get("reason")
-        if isinstance(reason, str) and reason.strip():
-            stop_reason = reason.strip()
-    return deny_reason, additional_context, stop_reason
-
-
-def _text_matches_codex_surfaces(
-    expected_text: str,
-    deny_reason: str | None,
-    additional_context: str | None,
-    stop_reason: str | None,
-) -> bool:
-    expected = expected_text.strip()
-    if not expected:
-        return False
-    if deny_reason is not None and expected == deny_reason:
-        return True
-    for surface in (additional_context, stop_reason):
-        if surface is None:
-            continue
-        if expected == surface:
-            return True
-        paragraphs = [
-            paragraph.strip()
-            for paragraph in surface.split("\n\n")
-            if paragraph.strip()
-        ]
-        for start in range(len(paragraphs)):
-            for end in range(start, len(paragraphs)):
-                if "\n\n".join(paragraphs[start : end + 1]) == expected:
-                    return True
-    return False
-
-
-def _resolve_ack_ids(
-    host: str,
-    delivery_ids: tuple[str, ...],
-    written_delivery_ids: tuple[str, ...] | None,
-    delivery_texts: dict[str, str] | None,
-    written_stdout_text: str,
-) -> tuple[str, ...]:
-    try:
-        parsed = json.loads(written_stdout_text)
-    except (ValueError, TypeError):
-        return ()
-    if not isinstance(parsed, dict) or not parsed:
-        return ()
-
-    valid_ids = _dedupe_ids(delivery_ids)
-    if not valid_ids:
-        return ()
-
-    host_norm = (host or "").strip().lower()
-    if written_delivery_ids is not None:
-        if len(written_delivery_ids) == 0:
-            return ()
-        allowed = set(written_delivery_ids)
-        candidates = tuple(d for d in valid_ids if d in allowed)
-        if not candidates:
-            return ()
-    else:
-        candidates = tuple(valid_ids)
-
-    if host_norm in ("claude", "claude_code"):
-        if delivery_texts is not None:
-            if not delivery_texts:
-                return ()
-            strings = _iter_strings(parsed)
-            matched: list[str] = []
-            for delivery_id in candidates:
-                text = delivery_texts.get(delivery_id)
-                if not isinstance(text, str) or not text.strip():
-                    continue
-                needle = text.strip()
-                if any(needle in item for item in strings):
-                    matched.append(delivery_id)
-            return tuple(matched)
-        return candidates
-
-    if host_norm == "codex":
-        deny_reason, additional_context, stop_reason = (
-            _extract_codex_written_surfaces(parsed)
-        )
-        if (
-            deny_reason is None
-            and additional_context is None
-            and stop_reason is None
-        ):
-            return ()
-        if delivery_texts is not None:
-            if not delivery_texts:
-                return ()
-            matched = []
-            for delivery_id in candidates:
-                text = delivery_texts.get(delivery_id)
-                if not isinstance(text, str) or not text:
-                    continue
-                if _text_matches_codex_surfaces(
-                    text, deny_reason, additional_context, stop_reason
-                ):
-                    matched.append(delivery_id)
-            return tuple(matched)
-        return candidates
-
-    return ()
-
-
 def _send_frame(conn: Any, payload: Mapping[str, Any]) -> None:
+    import json
+    import struct
+
     body = json.dumps(
         payload,
         ensure_ascii=False,
@@ -302,6 +155,9 @@ def _send_frame(conn: Any, payload: Mapping[str, Any]) -> None:
 
 
 def _recv_frame(conn: Any) -> dict[str, Any]:
+    import json
+    import struct
+
     frame = conn.recv_bytes()
     if len(frame) < 4:
         raise ValueError("short_frame")
@@ -404,6 +260,8 @@ def _bounded_ipc(
     request: Mapping[str, Any],
     deadline: float,
 ) -> tuple[dict[str, Any], bool]:
+    import threading
+
     holder: dict[str, Any] = {}
     thread = threading.Thread(
         target=_ipc_worker,
@@ -431,9 +289,46 @@ def _send_ack(
     return holder.get("response") is not None and holder.get("reason") is None
 
 
-def _parse_args(argv: list[str] | None) -> argparse.Namespace | None:
+def _is_internal_judge() -> bool:
+    if __package__:
+        from .judge_contracts import is_internal_judge_env
+
+        return is_internal_judge_env(os.environ)
+
+    # Isolated script execution has no package on sys.path.
+    env = os.environ
+    if env.get("TOKENGUARD_BYPASS", "").strip().lower() in {"1", "true", "yes", "on"}:
+        return True
+    if env.get("TOKENGUARD_ROLE") == "semantic_judge":
+        return True
+    try:
+        return int(env.get("TOKENGUARD_JUDGE_DEPTH", "0")) >= 1
+    except ValueError:
+        return False
+
+
+def _load_hook_protocol() -> ModuleType:
+    if __package__:
+        from . import hook_protocol
+
+        return hook_protocol
+
+    from importlib.util import module_from_spec, spec_from_file_location
+    from pathlib import Path
+
+    spec = spec_from_file_location("hook_protocol", Path(__file__).with_name("hook_protocol.py"))
+    if spec is None or spec.loader is None:
+        raise ImportError("hook_protocol")
+    protocol = module_from_spec(spec)
+    spec.loader.exec_module(protocol)
+    return protocol
+
+
+def _parse_args(argv: list[str] | None, hosts: tuple[str, ...]) -> argparse.Namespace | None:
+    import argparse
+
     parser = argparse.ArgumentParser(add_help=False, exit_on_error=False)
-    parser.add_argument("--host", choices=("claude", "codex"))
+    parser.add_argument("--host", choices=(*hosts, "agy"))
     parser.add_argument("--state-dir", default=None)
     parser.add_argument("--config", default=None)
     parser.add_argument("--timeout-ms", type=int, default=None)
@@ -441,24 +336,15 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace | None:
         args, _unknown = parser.parse_known_args(argv)
     except (argparse.ArgumentError, SystemExit):
         return None
-    if args.host not in ("claude", "codex"):
+    if args.host is None:
         return None
+    if args.host == "agy":
+        args.host = "antigravity"
     return args
 
 
-def main(argv: list[str] | None = None) -> int:
-    t0 = time.monotonic()
-
-    # Step 0: immediate RQ4 guard, before any argument parsing or I/O.
-    if os.environ.get("RQ4_RUN_ID", "").strip():
-        _write_empty()
-        return 0
-
-    args = _parse_args(argv)
-    if args is None:
-        _write_empty()
-        return 0
-    host = args.host
+def _resolve_state_dir(args: argparse.Namespace) -> tuple[Path, Path, bool]:
+    from pathlib import Path
 
     has_explicit_state_dir = bool(args.state_dir)
     if has_explicit_state_dir:
@@ -474,19 +360,84 @@ def main(argv: list[str] | None = None) -> int:
         if args.config
         else state_dir / CONFIG_FILENAME
     )
+    return state_dir, cfg_path, has_explicit_state_dir
+
+
+def main(argv: list[str] | None = None) -> int:
+    global _STDOUT_WRITTEN
+    _STDOUT_WRITTEN = False
+    if _is_internal_judge() or os.environ.get("RQ4_RUN_ID", "").strip():
+        _write_empty()
+        return 0
+
+    t0 = time.monotonic()
+    args: argparse.Namespace | None = None
+    try:
+        protocol = _load_hook_protocol()
+        args = _parse_args(argv, protocol.HOOK_CLIENT_HOSTS)
+        if args is None:
+            _write_empty()
+            return 0
+        return _run_hook(args, protocol, t0)
+    except Exception as exc:  # noqa: BLE001 - all hosts must fail open
+        if args is not None:
+            try:
+                state_dir, _, _ = _resolve_state_dir(args)
+                reason = f"unexpected_error:{type(exc).__name__}"[:64]
+                _record_fail_open(
+                    state_dir,
+                    host=args.host,
+                    reason=reason,
+                    latency_ms=_elapsed_ms(t0),
+                )
+            except Exception:  # noqa: BLE001 - best-effort diagnostic
+                pass
+        if not _STDOUT_WRITTEN:
+            _write_empty()
+        return 0
+
+
+def _run_hook(args: argparse.Namespace, protocol: ModuleType, t0: float) -> int:
+    import hashlib
+    import json
+    import re
+    from pathlib import Path
+
+    host = args.host
+    state_dir, cfg_path, has_explicit_state_dir = _resolve_state_dir(args)
 
     # Step 1: binary UTF-8 stdin read.
     raw_bytes = sys.stdin.buffer.read()
-    raw_text = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        raw_text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if state_dir.is_dir():
+            _record_fail_open(
+                state_dir, host=host, reason="invalid_stdin_encoding", latency_ms=_elapsed_ms(t0)
+            )
+        _write_empty()
+        return 0
     if not raw_text.strip():
         _write_empty()
         return 0
     try:
         payload = json.loads(raw_text)
     except (ValueError, TypeError):
+        payload = None
+    if not isinstance(payload, dict):
+        if state_dir.is_dir():
+            _record_fail_open(
+                state_dir, host=host, reason="invalid_stdin_json", latency_ms=_elapsed_ms(t0)
+            )
         _write_empty()
         return 0
-    if not isinstance(payload, dict):
+    if (
+        host == "claude"
+        and isinstance(payload.get("cursor_version"), str)
+        and payload["cursor_version"].strip()
+    ):
+        # Cursor automatically loads ~/.claude/settings.json hooks; skip here so
+        # Cursor events are governed solely by the Cursor hook registration.
         _write_empty()
         return 0
 
@@ -585,68 +536,9 @@ def main(argv: list[str] | None = None) -> int:
         _write_empty()
         return 0
 
-    # Step 5: host normalization.
-    hook_event_name = str(payload.get("hook_event_name") or "")
-    session_id = str(payload.get("session_id") or "")
-    actor: str | None = None
-    if host == "claude":
-        canonical = json.dumps(
-            payload, ensure_ascii=False, sort_keys=True, default=str
-        )
-        event_id = "claude:" + hashlib.sha256(
-            canonical.encode("utf-8", "surrogatepass")
-        ).hexdigest()[:32]
-        event: dict[str, Any] = {
-            "kind": "hook",
-            "event_id": event_id,
-            "session_id": session_id,
-            "hook_event_name": hook_event_name,
-            "payload": dict(payload),
-        }
-    else:
-        actor = None
-        for actor_key in ("agent_id", "subagent_id", "agent"):
-            candidate = payload.get(actor_key)
-            if isinstance(candidate, str) and candidate.strip():
-                actor = candidate.strip()
-                break
-            if isinstance(candidate, Mapping):
-                nested = (
-                    candidate.get("id")
-                    or candidate.get("agent_id")
-                    or candidate.get("subagent_id")
-                )
-                if isinstance(nested, str) and nested.strip():
-                    actor = nested.strip()
-                    break
-        digest = hashlib.sha256(
-            json.dumps(
-                payload, sort_keys=True, ensure_ascii=False, default=str
-            ).encode("utf-8")
-        ).hexdigest()
-        raw_tool_use_id = payload.get("tool_use_id")
-        raw_turn_id = payload.get("turn_id")
-        if isinstance(raw_tool_use_id, str) and raw_tool_use_id.strip():
-            call = raw_tool_use_id.strip()
-        elif isinstance(raw_turn_id, str) and raw_turn_id.strip():
-            call = f"{raw_turn_id.strip()}:{digest[:12]}"
-        else:
-            call = digest[:12]
-        scope = f"{session_id}:{actor}" if actor is not None else session_id
-        event_id = f"codex:{scope}:{hook_event_name}:{call}"
-        event = {
-            "event_id": event_id,
-            "digest": digest,
-            "epoch": 0,
-            "hook_event_name": hook_event_name,
-            "payload": dict(payload),
-        }
-        if session_id.strip():
-            event["session_id"] = session_id
-        if actor is not None:
-            event["actor"] = actor
-
-    request = {"host": host, "event": event}
+    request = protocol.encode_wire_event(host, payload)
+    event = request["event"]
+    hook_event_name = event["hook_event_name"]
     holder, alive = _bounded_ipc(address, family, request, deadline)
     if alive:
         _record_fail_open(
@@ -678,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
 
     error = response.get("error")
     if isinstance(error, str) and error:
-        reason = error if _SAFE_REASON.fullmatch(error) else "daemon_error"
+        reason = error if re.fullmatch(_SAFE_REASON, error) else "daemon_error"
         _record_fail_open(
             state_dir,
             host=host,
@@ -699,134 +591,41 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if host == "claude":
-        if hook_event_name in {"Stop", "SubagentStop"}:
-            output: dict[str, Any] = {}
-        else:
-            raw_out = body.get("output")
-            if isinstance(raw_out, dict):
-                output = dict(raw_out)
-            else:
-                _record_fail_open(
-                    state_dir,
-                    host=host,
-                    reason="invalid_output",
-                    latency_ms=_elapsed_ms(t0),
-                )
-                _write_empty()
-                return 0
-    else:
-        output = dict(body)
-        if (
-            hook_event_name in {"Stop", "SubagentStop"}
-            and output.get("decision") == "block"
+        if hook_event_name not in {"Stop", "SubagentStop"} and not isinstance(
+            body.get("output"), dict
         ):
-            output = {}
+            _record_fail_open(
+                state_dir,
+                host=host,
+                reason="invalid_output",
+                latency_ms=_elapsed_ms(t0),
+            )
+            _write_empty()
+            return 0
+    elif host != "codex" and body.keys() == {"output"}:
+        body = body["output"]
 
-    delivery_ids = _dedupe_ids(
-        response.get("delivery_ids")
-        if isinstance(response.get("delivery_ids"), (list, tuple))
-        else ()
+    output = protocol.sanitize_host_stdout(host, hook_event_name, body)
+    stdout_text = (
+        json.dumps(output, ensure_ascii=False) + "\n"
+        if output
+        else protocol.neutral_stdout_for_host(host)
     )
-    written_delivery_ids: tuple[str, ...] | None
-    if "written_delivery_ids" not in response:
-        written_delivery_ids = None
-    else:
-        raw_written = response.get("written_delivery_ids")
-        if isinstance(raw_written, (list, tuple)) and all(
-            isinstance(item, str) and item for item in raw_written
-        ):
-            written_delivery_ids = _dedupe_ids(raw_written)
-        else:
-            written_delivery_ids = ()
-    raw_texts = response.get("delivery_texts")
-    delivery_texts: dict[str, str] | None
-    if "delivery_texts" not in response or raw_texts is None:
-        delivery_texts = None
-    elif isinstance(raw_texts, Mapping) and all(
-        isinstance(key, str)
-        and key
-        and isinstance(value, str)
-        and value
-        for key, value in raw_texts.items()
-    ):
-        delivery_texts = dict(raw_texts)
-    else:
-        delivery_texts = {}
-
-    stdout_text = json.dumps(output, ensure_ascii=False) + "\n"
-    stdout_bytes = stdout_text.encode("utf-8")
-    if not _write_stdout_bytes(stdout_bytes):
+    if not _write_stdout_bytes(stdout_text.encode("utf-8")):
         return 0
 
-    # Host ACK protocol: only after a complete stdout write with budget left.
+    # Receipt ACKs are only sent after stdout has been flushed.
     if deadline - time.monotonic() <= MIN_ACK_BUDGET_S:
         return 0
-    ack_ids = _resolve_ack_ids(
-        host,
-        delivery_ids,
-        written_delivery_ids,
-        delivery_texts,
-        stdout_text,
-    )
-    if not ack_ids:
-        return 0
-
-    if host == "claude":
-        evidence_digest = hashlib.sha256(
-            stdout_text.encode("utf-8", "surrogatepass")
-        ).hexdigest()[:32]
-        ack_event: dict[str, Any] = {
-            "kind": "ack",
-            "event_id": f"claude-ack:{event_id}:{evidence_digest[:12]}",
-            "session_id": session_id,
-            "delivery_ids": list(ack_ids),
-            "written": True,
-            "stage": "written",
-            "evidence_id": f"claude-out:{evidence_digest}",
-        }
-        if len(ack_ids) == 1:
-            ack_event["delivery_id"] = ack_ids[0]
-        _send_ack(
-            address,
-            family,
-            {"host": "claude", "event": ack_event},
-            deadline,
-        )
-        return 0
-
-    prefix = (
-        f"codex-ack:{session_id}:{actor}"
-        if actor is not None
-        else f"codex-ack:{session_id}"
-    )
-    for delivery_id in ack_ids:
-        if deadline - time.monotonic() <= MIN_ACK_BUDGET_S:
-            break
-        if delivery_texts:
-            bound_text = delivery_texts.get(delivery_id, stdout_text)
-        else:
-            bound_text = stdout_text
-        did_digest = hashlib.sha256(
-            bound_text.encode("utf-8", "surrogatepass")
-        ).hexdigest()[:32]
-        ack_event = {
-            "event_id": f"{prefix}:{delivery_id}:written",
-            "kind": "ack",
-            "session_id": session_id,
-            "delivery_id": delivery_id,
-            "delivery_ids": [delivery_id],
-            "stage": "written",
-            "evidence_id": f"codex-out:{did_digest}:{delivery_id}",
-        }
-        if actor is not None:
-            ack_event["actor"] = actor
-        if not _send_ack(
-            address,
-            family,
-            {"host": "codex", "event": ack_event},
-            deadline,
-        ):
-            break
+    receipt = {**response, "event": event}
+    if host == "codex":
+        for ack in protocol.iter_written_acks(host, receipt, output):
+            if not _send_ack(address, family, ack, deadline):
+                break
+    else:
+        ack = protocol.build_written_ack(host, receipt, output)
+        if ack is not None:
+            _send_ack(address, family, ack, deadline)
     return 0
 
 

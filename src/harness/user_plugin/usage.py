@@ -14,7 +14,7 @@ import time
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -26,6 +26,10 @@ from src.harness.native_log_converter import (
     read_ndjson_records,
 )
 from src.harness.native_log_converter_oss import convert_dsh_native_logs
+from src.harness.user_plugin.host_contracts import HostUsageSnapshot, MeasurementKind
+from src.harness.user_plugin.host_metadata import PRODUCT_HOSTS
+from src.harness.user_plugin.usage_antigravity import AntigravityUsageReader
+from src.harness.user_plugin.usage_cursor import CursorUsageReader
 
 PRICE_VERSION: str = "2026-12-rq5-v1"
 DEFAULT_USD_TO_CNY: float = 6.68
@@ -74,6 +78,7 @@ _PRICE_SPECS: tuple[tuple[str, float, float, float, float], ...] = (
     ("gpt-6.1-sol", 2.0, 10.0, 0.10, 0.0),
     ("gpt-6-sol", 2.0, 10.0, 0.10, 0.0),
     ("gpt-6-luna", 0.20, 1.20, 0.02, 0.0),
+    ("gpt-5.6-luna", 0.20, 1.20, 0.02, 0.0),
     ("gpt-5.4", 2.5, 15.0, 0.25, 0.0),
     ("gpt-5.3-codex", 1.75, 14.0, 0.175, 0.0),
     ("gpt-5.2-codex", 1.75, 14.0, 0.175, 0.0),
@@ -91,6 +96,21 @@ _PRICE_SPECS: tuple[tuple[str, float, float, float, float], ...] = (
     ("astra", 2.0, 10.0, 0.2, 2.0),
     ("gpt-4.1", 2.0, 8.0, 0.5, 2.0),
     ("gpt-4o", 2.5, 10.0, 1.25, 2.5),
+    # Gemini standard text rates. Pro uses the <=200k prompt tier and
+    # hourly cache storage is outside this per-token table.
+    ("gemini-2.0-flash", 0.10, 0.40, 0.025, 0.0),
+    ("gemini-2.5-flash", 0.30, 2.50, 0.03, 0.0),
+    ("gemini-2.5-pro", 1.25, 10.0, 0.125, 0.0),
+    ("gemini-3-flash-preview", 0.50, 3.0, 0.05, 0.0),
+    ("gemini-3-pro-preview", 2.0, 12.0, 0.20, 0.0),
+    ("gemini-3.1-pro-preview", 2.0, 12.0, 0.20, 0.0),
+    ("gemini-3.1-pro-preview-customtools", 2.0, 12.0, 0.20, 0.0),
+    ("gemini-3.1-flash-lite", 0.25, 1.50, 0.025, 0.0),
+    ("gemini-3.5-flash", 1.50, 9.0, 0.15, 0.0),
+    ("gemini-3.5-flash-lite", 0.30, 2.50, 0.03, 0.0),
+    ("gemini-4-neon", 2.0, 12.0, 0.20, 0.0),
+    ("gemini-4-carbon", 1.0, 6.0, 0.10, 0.0),
+    ("gemini-4-hydrogen", 0.25, 1.50, 0.025, 0.0),
 )
 
 # Additional real legacy/mini variants resolved in user-facing savings reports
@@ -157,6 +177,8 @@ _PROVIDER_PREFIXES: tuple[str, ...] = (
     "vertex_ai/",
 )
 
+_GEMINI_PREFIXES = ("gemini/", "google/", "models/")
+
 _CONTEXT_BRACKET_RE = re.compile(r"\[[^\]]+\]$")
 _VERSION_SUFFIX_RE = re.compile(
     r"^[-._](?:\d+(?:[-._]\d+)*|v\d+(?:[-._]\d+)*|latest)(?:[-._]latest)?$"
@@ -171,11 +193,19 @@ _FAMILY_FALLBACK_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]astra(?:[-._].*)?$"), "gpt-6.3-astra"),
     (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]sol(?:[-._].*)?$"), "gpt-6.2-sol"),
     (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]luna(?:[-._].*)?$"), "gpt-6-luna"),
+    (re.compile(r"^gpt[-._]6(?:\.\d+)?(?:[-._].*)?$"), "gpt-6.2-sol"),
     (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]codex[-._]mini(?:[-._].*)?$"), "gpt-5.1-codex-mini"),
     (re.compile(r"^gpt[-._]\d+(?:\.\d+)?[-._]codex(?:[-._].*)?$"), "gpt-5.3-codex"),
     (re.compile(r"^deepseek[-._]v?\d+(?:\.\d+)?[-._]flash(?:[-._].*)?$"), "deepseek-v4.1-flash"),
     (re.compile(r"^deepseek[-._]v?\d+(?:\.\d+)?[-._]pro(?:[-._].*)?$"), "deepseek-v4-pro"),
     (re.compile(r"^deepseek[-._]reasoner(?:[-._].*)?$"), "deepseek-reasoner"),
+    (re.compile(r"^gemini-3(?:\.\d+)?-flash(?:-preview)?$"), "gemini-3-flash-preview"),
+    (re.compile(r"^gemini-3(?:\.\d+)?-pro(?:-preview)?$"), "gemini-3.1-pro-preview"),
+    (re.compile(r"^gemini[-._]4(?:\.\d+)?[-._]neon(?:[-._].*)?$"), "gemini-4-neon"),
+    (re.compile(r"^gemini[-._]4(?:\.\d+)?[-._]carbon(?:[-._].*)?$"), "gemini-4-carbon"),
+    (re.compile(r"^gemini[-._]4(?:\.\d+)?[-._]hydrogen(?:[-._].*)?$"), "gemini-4-hydrogen"),
+    (re.compile(r"^gemini[-._]4(?:\.\d+)?[-._]pro(?:[-._].*)?$"), "gemini-4-neon"),
+    (re.compile(r"^gemini[-._]4(?:\.\d+)?[-._]flash(?:[-._].*)?$"), "gemini-4-carbon"),
 )
 
 _LITELLM_TRACKED_PREFIXES: tuple[str, ...] = (
@@ -186,6 +216,7 @@ _LITELLM_TRACKED_PREFIXES: tuple[str, ...] = (
     "o4-",
     "codex-",
     "deepseek-",
+    "gemini-",
 )
 
 _CACHE_LOCK = threading.Lock()
@@ -204,6 +235,9 @@ def _normalize_model_id(model: str) -> str:
             if normalized.startswith(prefix):
                 normalized = normalized[len(prefix) :]
                 changed = True
+    for prefix in _GEMINI_PREFIXES:
+        if normalized.startswith(prefix + "gemini-"):
+            return normalized[len(prefix) :]
     return normalized
 
 
@@ -571,6 +605,10 @@ class UsageSnapshot:
     usage_coverage: Literal["full", "partial", "missing"]
     missing_reason: str | None
     scope_breakdown: dict[str, Any] | None = None
+    per_model_usage: dict[str, dict[str, int]] | None = None
+    measurement_kind: MeasurementKind | None = None
+    pricing_confidence: Literal["exact", "estimated", "unknown"] | None = None
+    estimation_method: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         result = {
@@ -589,6 +627,14 @@ class UsageSnapshot:
         }
         if self.scope_breakdown is not None:
             result["scope_breakdown"] = self.scope_breakdown
+        if self.per_model_usage is not None:
+            result["per_model_usage"] = self.per_model_usage
+        if self.measurement_kind is not None:
+            result["measurement_kind"] = self.measurement_kind
+        if self.pricing_confidence is not None:
+            result["pricing_confidence"] = self.pricing_confidence
+        if self.estimation_method is not None:
+            result["estimation_method"] = self.estimation_method
         return result
 
 
@@ -2188,16 +2234,56 @@ def _extract_dsh_session_usage(
     )
 
 
+def _from_host_usage(snapshot: HostUsageSnapshot) -> UsageSnapshot:
+    has_counts = (
+        snapshot.measurement_kind != "unavailable"
+        and snapshot.metadata.get("native_usage_records") != 0
+    )
+    missing_reason = None
+    if not has_counts:
+        missing_reason = "no_usage_records" if snapshot.source_path else "log_not_found"
+    return UsageSnapshot(
+        host=snapshot.host,
+        session_id=snapshot.conversation_id,
+        source_path=snapshot.source_path,
+        input_tokens=snapshot.input_tokens if has_counts else None,
+        output_tokens=snapshot.output_tokens if has_counts else None,
+        cache_read_tokens=snapshot.cache_read_tokens if has_counts else None,
+        cache_write_tokens=snapshot.cache_write_tokens if has_counts else None,
+        reasoning_tokens=snapshot.reasoning_tokens if has_counts else None,
+        total_tokens=(
+            snapshot.input_tokens + snapshot.output_tokens
+            + snapshot.cache_read_tokens + snapshot.cache_write_tokens
+            if has_counts else None
+        ),
+        model=snapshot.model_id,
+        usage_coverage=snapshot.usage_coverage,
+        missing_reason=missing_reason,
+        per_model_usage={model: dict(counts) for model, counts in snapshot.per_model_usage.items()},
+        measurement_kind=snapshot.measurement_kind,
+        pricing_confidence=snapshot.pricing_confidence,
+        estimation_method=snapshot.metadata.get("estimation_method"),
+    )
+
+
 def extract_session_usage(
     host: str,
     session_id: str,
     *,
-    log_path: Path | None = None,
-    search_root: Path | None = None,
+    log_path: Path | str | None = None,
+    search_root: Path | str | None = None,
 ) -> UsageSnapshot:
+    """Extract session counters. For Antigravity and Cursor, search_root is the home directory."""
     norm_host = host.strip().lower() if isinstance(host, str) else ""
-    if norm_host not in {"claude", "codex", "dsh"}:
+    if norm_host not in PRODUCT_HOSTS:
         raise ValueError(f"Unsupported host: {host!r}")
+    if norm_host in {"antigravity", "cursor"}:
+        reader = AntigravityUsageReader() if norm_host == "antigravity" else CursorUsageReader()
+        return _from_host_usage(reader.extract_usage(
+            conversation_id=session_id,
+            transcript_path=str(Path(log_path).expanduser()) if log_path is not None else None,
+            home=Path(search_root).expanduser() if search_root is not None else None,
+        ))
     target = (
         Path(log_path)
         if log_path is not None
@@ -2230,6 +2316,10 @@ def diff_usage(
         if isinstance(baseline, UsageSnapshot):
             return getattr(baseline, key)
         return baseline.get(key)
+
+    base_kind = _get_base("measurement_kind")
+    if {base_kind, current.measurement_kind} == {"measured", "estimated"}:
+        return current
 
     deltas: dict[str, int | None] = {}
     for field in (
@@ -2267,20 +2357,31 @@ def diff_usage(
     else:
         scope_breakdown = _copy_scope_breakdown(current.scope_breakdown)
 
-    return UsageSnapshot(
-        host=current.host,
-        session_id=current.session_id,
-        source_path=current.source_path,
+    per_model_usage = current.per_model_usage
+    base_models = _get_base("per_model_usage")
+    if per_model_usage is not None and isinstance(base_models, Mapping):
+        per_model_usage = {}
+        for model, counts in current.per_model_usage.items():
+            base_counts = base_models.get(model)
+            if not isinstance(base_counts, Mapping):
+                base_counts = {}
+            model_delta = {
+                key: max(0, count - (non_neg_int(base_counts.get(key)) or 0))
+                for key, count in counts.items()
+            }
+            if any(model_delta.values()):
+                per_model_usage[model] = model_delta
+
+    return replace(
+        current,
         input_tokens=d_in,
         output_tokens=d_out,
         cache_read_tokens=deltas["cache_read_tokens"],
         cache_write_tokens=deltas["cache_write_tokens"],
         reasoning_tokens=deltas["reasoning_tokens"],
         total_tokens=total_tokens,
-        model=current.model,
-        usage_coverage=current.usage_coverage,
-        missing_reason=current.missing_reason,
         scope_breakdown=scope_breakdown,
+        per_model_usage=per_model_usage,
     )
 
 

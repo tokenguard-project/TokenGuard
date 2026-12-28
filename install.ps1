@@ -4,7 +4,7 @@ TokenGuard one-command local installer / uninstaller for Windows PowerShell.
 
 .DESCRIPTION
 Installs TokenGuard silently for Claude Code, Codex (CLI / Desktop / IDE),
-and DSH, starts the background daemon, and runs `tokenguard doctor`.
+DSH, Antigravity, and Cursor, starts the background daemon, and runs `tokenguard doctor`.
 
 Supports both GNU-style flags (`--hosts`, `--no-trust-codex-hooks`, `--python`,
 `--state-dir`, `--uninstall`, `--dry-run`, `--help`) and PowerShell-style flags
@@ -17,6 +17,10 @@ $ErrorActionPreference = "Stop"
 
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $HostsArg = ""
+$AllHosts = @("claude", "codex", "dsh", "antigravity", "cursor")
+$LocalOnly = $false
+$ApiKeyEnv = ""
+$SemanticMode = ""
 $TrustCodexHooks = $true
 $PythonArg = ""
 $StateDir = ""
@@ -27,12 +31,15 @@ function Show-Usage {
     @"
 Usage: .\install.ps1 [OPTIONS]
 
-One-command local installer for TokenGuard (silent background plugin for
-Claude Code, Codex CLI / Codex Desktop, and DSH).
+TokenGuard supports Claude Code, Codex CLI / Codex Desktop, DSH, Antigravity, and Cursor.
+Auto mode uses host-native semantic models when available. No DeepSeek key is required.
 
 Options:
-  --hosts <list>          Comma-separated hosts: claude,codex,dsh (or "all").
-                          Default: auto-detected hosts (falls back to all 3).
+  --hosts <list>          claude,codex,dsh,antigravity,cursor, or "auto" / "all".
+                          Default: auto-detect, falling back to all five for install.
+  --local-only            Disable semantic model calls.
+  --semantic-mode <mode>  Select auto, full, or local_only.
+  --api-key-env <name>    Environment variable name for an optional API key.
   --trust-codex-hooks     Trust TokenGuard Codex hooks automatically (default).
   --no-trust-codex-hooks  Skip writing Codex hook trust entries.
   --python <exe>          Python 3.11+ executable to use.
@@ -114,8 +121,29 @@ while ($i -lt $args.Count) {
                 $HostsArg = ""
             }
             if ([string]::IsNullOrWhiteSpace($HostsArg)) {
-                Write-Error "--hosts requires a value (e.g. claude,codex,dsh)" -ErrorAction Continue
+                Write-Error "--hosts requires a value (e.g. antigravity,cursor)" -ErrorAction Continue
                 exit 2
+            }
+        }
+        '^(--local-only|-localonly)$' {
+            $LocalOnly = $true
+            $i += 1
+        }
+        '^(--api-key-env|-apikeyenv|--semantic-mode|-semanticmode)$' {
+            $i += 1
+            $value = $inlineVal
+            if ($null -eq $value -and $i -lt $args.Count) {
+                $value = [string]$args[$i]
+                $i += 1
+            }
+            if ([string]::IsNullOrWhiteSpace($value) -or $value.StartsWith("-")) {
+                Write-Error "$name requires a value" -ErrorAction Continue
+                exit 2
+            }
+            if ($name -in @("--api-key-env", "-ApiKeyEnv")) {
+                $ApiKeyEnv = $value
+            } else {
+                $SemanticMode = $value
             }
         }
         '^(--trust-codex-hooks|-trustcodexhooks)$' {
@@ -187,23 +215,41 @@ function Detect-Hosts {
         $found.Add("dsh")
     }
 
+    if ($Uninstall -and -not $HostsArg) {
+        $found.Clear()
+        $found.AddRange([string[]]@("claude", "codex", "dsh"))
+    }
+    $geminiDir = Join-Path $homeDir ".gemini"
+    if ((Get-Command agy -CommandType Application -ErrorAction SilentlyContinue) -or
+        (Test-Path -LiteralPath (Join-Path $geminiDir "antigravity-cli") -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $geminiDir "antigravity") -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $geminiDir "antigravity-ide") -PathType Container) -or
+        (Test-Path -LiteralPath (Join-Path $geminiDir "config") -PathType Container)) {
+        $found.Add("antigravity")
+    }
+    if ((Test-Path -LiteralPath (Join-Path $homeDir ".cursor") -PathType Container) -or
+        (Get-Command cursor,agent,cursor-agent -CommandType Application -ErrorAction SilentlyContinue)) {
+        $found.Add("cursor")
+    }
     if ($found.Count -eq 0) {
-        return @("claude", "codex", "dsh")
+        return $AllHosts
     }
     return $found.ToArray()
 }
 
 function Normalize-Hosts([string]$Raw) {
-    if ($Raw.Trim().ToLowerInvariant() -eq "all") {
-        return @("claude", "codex", "dsh")
+    if ($Raw.Trim() -eq "all") {
+        return $AllHosts
     }
-    $valid = @("claude", "codex", "dsh")
+    if ($Raw.Trim() -eq "auto") {
+        return Detect-Hosts
+    }
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($part in ($Raw -split '[,\s]+')) {
         $clean = $part.Trim().ToLowerInvariant()
         if (-not $clean) { continue }
-        if ($valid -notcontains $clean) {
-            Write-Error "Unsupported host '$clean'. Valid hosts: claude, codex, dsh (or all)." -ErrorAction Continue
+        if ($AllHosts -notcontains $clean) {
+            Write-Error "Unsupported host '$clean'. Valid hosts: $($AllHosts -join ',') (or auto, all)." -ErrorAction Continue
             exit 2
         }
         if (-not $out.Contains($clean)) {
@@ -211,7 +257,7 @@ function Normalize-Hosts([string]$Raw) {
         }
     }
     if ($out.Count -eq 0) {
-        Write-Error "--hosts must specify at least one host (claude, codex, dsh)." -ErrorAction Continue
+        Write-Error "--hosts must specify at least one host ($($AllHosts -join ','))." -ErrorAction Continue
         exit 2
     }
     return $out.ToArray()
@@ -219,8 +265,6 @@ function Normalize-Hosts([string]$Raw) {
 
 if ($HostsArg) {
     $HostList = Normalize-Hosts $HostsArg
-} elseif ($Uninstall) {
-    $HostList = @("claude", "codex", "dsh")
 } else {
     $HostList = Detect-Hosts
 }
@@ -388,11 +432,26 @@ if ($BundledBin) {
     Write-Info "Installing TokenGuard (hosts: $HostsCsv, python: $PythonExe)"
 }
 
+if ($LocalOnly -or $SemanticMode -eq "local_only") {
+    Write-Info "Local-only mode disables semantic model calls."
+} else {
+    Write-Info "TokenGuard supports host-native semantic models without a built-in API key."
+}
+
 # 1. Install package / dependencies.
 Install-Package
 
 # 2. Install host hooks and start silent background daemon.
 $installArgs = @("install", "--hosts", $HostsCsv, "--python-exe", $PythonExe, "--start")
+if ($LocalOnly) {
+    $installArgs += "--local-only"
+}
+if ($ApiKeyEnv) {
+    $installArgs += @("--api-key-env", $ApiKeyEnv)
+}
+if ($SemanticMode) {
+    $installArgs += @("--semantic-mode", $SemanticMode)
+}
 if ($TrustCodexHooks -and ($HostList -contains "codex")) {
     $installArgs += "--trust-codex-hooks"
 }

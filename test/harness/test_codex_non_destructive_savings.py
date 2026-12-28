@@ -914,3 +914,258 @@ def test_turn1_steering_and_context_budget_nudge_cooldown(
     # First fires at step 3 (cumulative 30,000 > 28,000), cooldown of 8 steps ->
     # next fires at step 11 (3 + 8 == 11), never in steps 4..10!
     assert nudges_fired == [3, 11]
+
+
+def test_turn2_delta_steering_lists_unmodified_and_externally_changed_files(
+    tmp_path: Path,
+) -> None:
+    import os
+
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    alpha = repo / "pkg" / "alpha.py"
+    beta = repo / "pkg" / "beta.py"
+    alpha.write_text("a = 1\n" * 10, encoding="utf-8")
+    beta.write_text("b = 2\n" * 10, encoding="utf-8")
+
+    mgr = SessionManager(_cfg(tmp_path), environ={})
+    sid = "codex-ctx-files-1"
+    cwd = str(repo)
+
+    # Turn 1: read both files via compact sed slices, then end turn cleanly.
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u1", turn_id="t1",
+            prompt="Inspect pkg/alpha.py and pkg/beta.py",
+        ),
+    )
+    cmd = "sed -n '1,100p' pkg/alpha.py && sed -n '1,100p' pkg/beta.py"
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PreToolUse", sid, cwd=cwd, event_id="r-pre", turn_id="t1",
+            tool_name="exec_command", tool_input={"cmd": cmd}, tool_use_id="r1",
+        ),
+    )
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PostToolUse", sid, cwd=cwd, event_id="r-post", turn_id="t1",
+            tool_name="exec_command", tool_input={"cmd": cmd}, tool_use_id="r1",
+            tool_response="a = 1\nb = 2\n",
+        ),
+    )
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook("Stop", sid, cwd=cwd, event_id="stop1", turn_id="t1"),
+    )
+
+    # Simulate an external IDE edit to pkg/beta.py between Turn 1 and Turn 2.
+    beta.write_text("b = 2\nc = 3\n", encoding="utf-8")
+    st = beta.stat()
+    os.utime(beta, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+
+    # Turn 2 delta steering lists pkg/alpha.py as unmodified and pkg/beta.py as changed externally.
+    u2 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u2", turn_id="t2",
+            prompt="Update pkg/beta.py and pkg/alpha.py",
+        ),
+    )
+    ctx2 = _codex_context(u2) or ""
+    assert "Prior unmodified files remain in context" in ctx2
+    assert "python -m pytest" in ctx2
+    assert "Unmodified: pkg/alpha.py." in ctx2
+    assert "Changed: pkg/beta.py." in ctx2
+    assert len(ctx2.split()) <= 35
+
+    # PostCompact clears tracked context files so Turn 3 re-anchors cleanly.
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PostCompact",
+            sid,
+            cwd=cwd,
+            event_id="pc1",
+            turn_id="t2",
+            extra_payload={
+                "model": "gpt-5.3-codex",
+                "trigger": "auto",
+                "transcript_path": None,
+            },
+        ),
+    )
+    u3 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u3", turn_id="t3",
+            prompt="Continue work",
+        ),
+    )
+    ctx3 = _codex_context(u3) or ""
+    assert "Unmodified:" not in ctx3
+    assert "python -m pytest" in ctx3
+
+
+def test_codex_chained_file_dump_guard_skips_tiny_existing_files(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for name in ("tiny1.py", "tiny2.py", "tiny3.py"):
+        (repo / name).write_text(f"{name} = 1\n" * 5, encoding="utf-8")
+
+    mgr = SessionManager(_cfg(tmp_path), environ={})
+    sid = "codex-mega-tiny-1"
+    cwd = str(repo)
+    cmd = (
+        "sed -n '1,220p' tiny1.py && sed -n '1,220p' tiny2.py && "
+        "sed -n '1,220p' tiny3.py"
+    )
+    resp = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PreToolUse",
+            sid,
+            cwd=cwd,
+            event_id="tiny-1",
+            tool_name="exec_command",
+            tool_input={"cmd": cmd},
+            tool_use_id="tiny-c1",
+        ),
+    )
+    assert _codex_permission(resp) != "deny"
+
+    # If only 1 of 3 files exists on disk (others unstatable), do NOT skip guard.
+    cmd_partial = (
+        "sed -n '1,220p' tiny1.py && sed -n '1,220p' missing_a.py && "
+        "sed -n '1,220p' missing_b.py"
+    )
+    resp_partial = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PreToolUse",
+            sid,
+            cwd=cwd,
+            event_id="tiny-2",
+            tool_name="exec_command",
+            tool_input={"cmd": cmd_partial},
+            tool_use_id="tiny-c2",
+        ),
+    )
+    assert _codex_permission(resp_partial) == "deny"
+
+
+def test_multiline_readonly_shell_tracks_context_files_and_rejects_mutations(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "mod").mkdir(parents=True)
+    f1 = repo / "mod" / "one.py"
+    f2 = repo / "mod" / "two.py"
+    f1.write_text("x = 1\n", encoding="utf-8")
+    f2.write_text("y = 2\n", encoding="utf-8")
+
+    multiline_ro = "sed -n '1,100p' mod/one.py\nsed -n '1,100p' mod/two.py"
+    assert _is_facts_readonly_shell("exec_command", {"cmd": multiline_ro})
+    assert _is_facts_readonly_shell(
+        "exec_command",
+        {"cmd": "sed -n '1,100p' mod/one.py 2>/dev/null\nsed -n '1,100p' mod/two.py 2>&1"},
+    )
+    assert not _is_facts_readonly_shell(
+        "exec_command",
+        {"cmd": "sed -n '1,100p' mod/one.py\nrm -f mod/two.py"},
+    )
+
+    mgr = SessionManager(_cfg(tmp_path), environ={})
+    sid = "codex-multiline-ctx"
+    cwd = str(repo)
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u1", turn_id="t1",
+            prompt="Inspect mod/one.py and mod/two.py",
+        ),
+    )
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PreToolUse", sid, cwd=cwd, event_id="p1", turn_id="t1",
+            tool_name="exec_command", tool_input={"cmd": multiline_ro}, tool_use_id="c1",
+        ),
+    )
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "PostToolUse", sid, cwd=cwd, event_id="p2", turn_id="t1",
+            tool_name="exec_command", tool_input={"cmd": multiline_ro}, tool_use_id="c1",
+            tool_response="x = 1\ny = 2\n",
+        ),
+    )
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook("Stop", sid, cwd=cwd, event_id="s1", turn_id="t1"),
+    )
+    u2 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u2", turn_id="t2",
+            prompt="Now fix mod/one.py",
+        ),
+    )
+    ctx2 = _codex_context(u2) or ""
+    assert "Unmodified: mod/one.py,mod/two.py." in ctx2
+
+
+def test_context_files_summary_keeps_most_recently_accessed_files_over_cap(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "repo"
+    (repo / "pkg").mkdir(parents=True)
+    names = [f"a{i}.py" for i in range(8)] + ["z_recent.py"]
+    for name in names:
+        (repo / "pkg" / name).write_text(f"# {name}\n", encoding="utf-8")
+
+    mgr = SessionManager(_cfg(tmp_path), environ={})
+    sid = "codex-mru-ctx"
+    cwd = str(repo)
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u1", turn_id="t1",
+            prompt="Inspect files",
+        ),
+    )
+    for idx, name in enumerate(names, start=1):
+        cmd = f"sed -n '1,50p' pkg/{name}"
+        mgr.handle_wire_request(
+            "codex",
+            _codex_hook(
+                "PreToolUse", sid, cwd=cwd, event_id=f"pre-{idx}", turn_id="t1",
+                tool_name="exec_command", tool_input={"cmd": cmd}, tool_use_id=f"c-{idx}",
+            ),
+        )
+        mgr.handle_wire_request(
+            "codex",
+            _codex_hook(
+                "PostToolUse", sid, cwd=cwd, event_id=f"post-{idx}", turn_id="t1",
+                tool_name="exec_command", tool_input={"cmd": cmd}, tool_use_id=f"c-{idx}",
+                tool_response=f"# {name}\n",
+            ),
+        )
+    mgr.handle_wire_request(
+        "codex",
+        _codex_hook("Stop", sid, cwd=cwd, event_id="stop1", turn_id="t1"),
+    )
+    u2 = mgr.handle_wire_request(
+        "codex",
+        _codex_hook(
+            "UserPromptSubmit", sid, cwd=cwd, event_id="u2", turn_id="t2",
+            prompt="Now edit pkg/z_recent.py",
+        ),
+    )
+    ctx2 = _codex_context(u2) or ""
+    assert "pkg/z_recent.py" in ctx2
+    assert "pkg/a0.py" not in ctx2

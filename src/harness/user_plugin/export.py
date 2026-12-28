@@ -14,6 +14,7 @@ from src.harness.user_plugin.config import (
     apply_restrictive_permissions,
     atomic_write_json,
 )
+from src.harness.user_plugin.host_metadata import PRODUCT_HOSTS
 from src.harness.user_plugin.savings import summarize_savings
 from src.harness.user_plugin.telemetry import (
     SessionLedgerStore,
@@ -52,6 +53,9 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "model",
     "price_version",
     "usage_coverage",
+    "measurement_kind",
+    "pricing_confidence",
+    "estimation_method",
     "missing_reason",
     "input_tokens",
     "output_tokens",
@@ -75,7 +79,7 @@ EXPORT_COLUMNS: tuple[str, ...] = (
     "daemon_fail_open_count",
 )
 
-_SUPPORTED_HOSTS = frozenset({"claude", "codex", "dsh"})
+_SUPPORTED_HOSTS = frozenset(PRODUCT_HOSTS)
 
 
 def _percentile(values: list[float], pct: float) -> float | None:
@@ -210,7 +214,9 @@ def export_rq5_dataset(
         aux_in_values: list[int] = []
         aux_out_values: list[int] = []
         aux_cost_values: list[float] = []
+        aux_cost_unknown = False
         for ev in sess_events:
+            aux_cost_unknown |= ev.get("aux_cost_known") is False
             v = ev.get("aux_input_tokens")
             if type(v) is int and v >= 0:
                 aux_in_values.append(v)
@@ -227,6 +233,9 @@ def export_rq5_dataset(
             else None
         )
         if aux_usage is not None:
+            aux_cost_unknown |= (
+                aux_usage.get("cost_known") is False or aux_usage.get("aux_cost_known") is False
+            )
             if not aux_in_values:
                 v = aux_usage.get("aux_input_tokens")
                 if not (type(v) is int and v >= 0):
@@ -248,11 +257,11 @@ def export_rq5_dataset(
 
         aux_input_tokens = _sum_optional_ints(aux_in_values)
         aux_output_tokens = _sum_optional_ints(aux_out_values)
-        aux_cost_usd = _sum_optional_floats(aux_cost_values)
+        aux_cost_usd = None if aux_cost_unknown else _sum_optional_floats(aux_cost_values)
 
         if main_cost_usd is not None and aux_cost_usd is not None:
             total_cost_usd: float | None = round(main_cost_usd + aux_cost_usd, 8)
-        elif main_cost_usd is not None:
+        elif main_cost_usd is not None and not aux_cost_unknown and not (aux_input_tokens or aux_output_tokens):
             total_cost_usd = round(main_cost_usd, 8)
         else:
             total_cost_usd = None
@@ -275,6 +284,9 @@ def export_rq5_dataset(
             "model": _safe_str(delta.model),
             "price_version": _safe_str(used_price_version),
             "usage_coverage": _safe_str(delta.usage_coverage),
+            "measurement_kind": _safe_str(delta.measurement_kind),
+            "pricing_confidence": _safe_str(delta.pricing_confidence),
+            "estimation_method": _safe_str(delta.estimation_method),
             "missing_reason": _safe_str(delta.missing_reason),
             "input_tokens": delta.input_tokens,
             "output_tokens": delta.output_tokens,

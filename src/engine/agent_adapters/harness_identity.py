@@ -21,7 +21,9 @@ the native Claude boundary emits it itself:
   backfills that same label from ``otel_claude_code`` sessions.
 
 The Codex, OpenCode and DSH adapters emit only their canonical host labels
-(``codex.py``, ``opencode.py``, ``dsh.py``), so no further alias is added.
+(``codex.py``, ``opencode.py``, ``dsh.py``), so no further alias is added to
+the locked harness contract. The user-plugin contract also recognizes
+Antigravity, Cursor and the explicit Antigravity surface aliases below.
 """
 
 from __future__ import annotations
@@ -68,8 +70,17 @@ EXPERIMENT_LOCKED_BINARY_SHA256: Final[Mapping[str, str]] = MappingProxyType(
 _HARNESS_ALIASES: Final[dict[str, str]] = {"claude_code": "claude"}
 
 USER_PLUGIN_SUPPORTED_HOSTS: Final[frozenset[str]] = frozenset(
-    {"claude", "codex", "dsh", "opencode"}
+    {"claude", "codex", "dsh", "opencode", "antigravity", "cursor"}
 )
+USER_PLUGIN_PRODUCT_HOSTS: Final[tuple[str, ...]] = (
+    "claude", "codex", "dsh", "antigravity", "cursor"
+)
+_USER_PLUGIN_ALIASES: Final[dict[str, str]] = {
+    "claude_code": "claude",
+    "agy": "antigravity",
+    "antigravity_cli": "antigravity",
+    "antigravity_ide": "antigravity",
+}
 
 
 def canonical_harness_name(value: object) -> str | None:
@@ -101,10 +112,18 @@ def supports_experiment_harness_version(host: object, version: object) -> bool:
     return version in EXPERIMENT_LOCKED_HARNESS_VERSIONS[canonical]
 
 
+def canonical_user_plugin_host(value: object) -> str | None:
+    """Resolve an exact user-plugin host ID or an explicitly supported alias."""
+    if not isinstance(value, str):
+        return None
+    if value in USER_PLUGIN_SUPPORTED_HOSTS:
+        return value
+    return _USER_PLUGIN_ALIASES.get(value)
+
+
 def supports_user_plugin_version(host: object, version: object) -> bool:
     """Return whether ``host`` is supported in user-plugin mode and ``version`` is non-empty."""
-    canonical = canonical_harness_name(host)
-    if canonical is None or canonical not in USER_PLUGIN_SUPPORTED_HOSTS:
+    if canonical_user_plugin_host(host) is None:
         return False
     if not isinstance(version, str) or not version.strip():
         return False
@@ -115,8 +134,11 @@ __all__ = [
     "EXPERIMENT_LOCKED_BINARY_SHA256",
     "EXPERIMENT_LOCKED_HARNESS_VERSIONS",
     "LOCKED_HARNESS_VERSIONS",
+    "USER_PLUGIN_PRODUCT_HOSTS",
     "USER_PLUGIN_SUPPORTED_HOSTS",
+    "_USER_PLUGIN_ALIASES",
     "canonical_harness_name",
+    "canonical_user_plugin_host",
     "supports_experiment_harness_version",
     "supports_harness_version",
     "supports_user_plugin_version",

@@ -2249,6 +2249,15 @@ export function install(
  * this function still returns normally.
  */
 export function apply(ctx: Context): void {
+  const bypass = readEnv(process.env, "TOKENGUARD_BYPASS")?.toLowerCase() ?? "";
+  if (
+    ["1", "true", "yes", "on"].includes(bypass) ||
+    process.env.TOKENGUARD_ROLE === "semantic_judge" ||
+    Number(process.env.TOKENGUARD_JUDGE_DEPTH) >= 1
+  ) {
+    return;
+  }
+
   let client: BridgeClient;
   let options: ClientOptions;
   try {

@@ -432,7 +432,9 @@ def test_cli_install_full_mode_redaction_and_local_fallback(
     assert payload["config"]["api_key"] == REDACTED_VALUE
     cfg1 = load_config(state1)
     assert cfg1.semantic_mode_preference == "full"
-    assert cfg1.api_key == secret
+    # P0 security invariant: raw --api-key is never persisted to plugin_config.json.
+    assert cfg1.api_key is None
+    assert secret not in (state1 / "plugin_config.json").read_text(encoding="utf-8")
 
     state2 = tmp_path / "state2"
     rc2 = cli.main(

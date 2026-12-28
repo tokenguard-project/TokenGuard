@@ -83,6 +83,21 @@ from src.harness.native_session import (
 from src.harness.receipt_store import Receipt
 from src.harness.user_plugin.config import compute_pipe_address
 
+try:
+    from src.harness.user_plugin.judge_contracts import is_internal_judge_env
+except ImportError:
+    # Keep the bypass available when a bridge bundle omits the judge contracts.
+    def is_internal_judge_env(environ: Mapping[str, str]) -> bool:
+        if environ.get("TOKENGUARD_BYPASS", "").strip().lower() in {"1", "true", "yes", "on"}:
+            return True
+        if environ.get("TOKENGUARD_ROLE") == "semantic_judge":
+            return True
+        try:
+            return int(environ.get("TOKENGUARD_JUDGE_DEPTH", "0")) >= 1
+        except ValueError:
+            return False
+
+
 __all__ = [
     "EXIT_CONFIG",
     "EXIT_GAP",
@@ -741,6 +756,10 @@ def main() -> int:
     constructs a ``DshOnlineBridge`` and therefore cannot become the
     session's sole owner of decisions or receipts.
     """
+
+    if is_internal_judge_env(os.environ):
+        _write(sys.stdout, {})
+        return EXIT_OK
 
     _configure_utf8(sys.stdin)
     _configure_utf8(sys.stdout)

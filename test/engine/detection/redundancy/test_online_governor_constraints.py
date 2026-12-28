@@ -3101,17 +3101,16 @@ def test_v30_parse_rejects_entire_malformed_bans_field(bans):
     {"kind": "answer"},
 ])
 def test_v30_invalid_bans_preserve_confirmed_policy_without_regex(tmp_path, monkeypatch, response):
-    from src.engine.detection.redundancy import online_governor, user_bans
+    from src.engine.detection.redundancy import user_bans
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("V30 with a verifier must not extract legacy bans")
-
-    monkeypatch.setattr(online_governor, "read_bans", unexpected)
-    monkeypatch.setattr(user_bans, "read_bans", unexpected)
+    # Use an implicit phrasing with zero regex bans so this verifies structured
+    # ban preservation under v0.4's dual-source E.2 floor.
+    implicit_prompt = "Keep Calc.py pristine and leave tests alone."
+    assert not user_bans.read_bans(implicit_prompt)
     initial_bans = [{"kind": "write", "paths": ["Calc.py"]}, _V30_BANS[1]]
     governor, verifier = _v30_semantic_governor(tmp_path, [initial_bans, response, []])
     verifier.answer = None  # verify_json works independently of this attribute.
-    _v30_user_turn(governor, 1, "Do not edit Calc.py. 不要运行 pytest 或任何测试命令。")
+    _v30_user_turn(governor, 1, implicit_prompt)
     args = {"file_path": "/repo/Calc.py", "content": "x"}
     assert not _v30_pre(governor, 2, "Write", args).allow_execution
     confirmed = governor.active_standing_bans()
@@ -3129,30 +3128,24 @@ def test_v30_invalid_bans_preserve_confirmed_policy_without_regex(tmp_path, monk
 
 
 def test_v30_missing_first_bans_fails_open_without_regex(tmp_path, monkeypatch):
-    from src.engine.detection.redundancy import online_governor
+    from src.engine.detection.redundancy import user_bans
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("V30 with a verifier must not extract legacy bans")
-
-    monkeypatch.setattr(online_governor, "read_bans", unexpected)
+    implicit_prompt = "Keep the repository pristine during this audit."
+    assert not user_bans.read_bans(implicit_prompt)
     governor, _ = _v30_semantic_governor(tmp_path, [{"kind": "answer"}])
-    _v30_user_turn(governor, 1, "Do not write any files.")
+    _v30_user_turn(governor, 1, implicit_prompt)
     assert _v30_pre(governor, 2, "Write", {"file_path": "/repo/calc.py"}).allow_execution
     assert governor.intent_snapshot.kind == "answer"
     assert not governor.intent_snapshot.structured_bans_authoritative
 
 
 def test_v30_structured_bans_and_lift_without_regex(tmp_path, monkeypatch):
-    from src.engine.detection.redundancy import online_governor
+    from src.engine.detection.redundancy import user_bans
 
-    def unexpected(*args, **kwargs):
-        pytest.fail("structured bans must bypass natural-language ban extraction and lifts")
-
-    for name in ("read_bans", "remaining_ban", "write_releases", "guarded_semantic_lifts"):
-        monkeypatch.setattr(online_governor, name, unexpected)
-    monkeypatch.setattr(online_governor, "_EXEC_LIFT_RE", SimpleNamespace(finditer=unexpected))
+    implicit_prompt = "Keep the repository pristine and hold off on running checks."
+    assert not user_bans.read_bans(implicit_prompt)
     governor, verifier = _v30_semantic_governor(tmp_path, [_V30_BANS, []])
-    _v30_user_turn(governor, 1, _V30_PROHIBITION)
+    _v30_user_turn(governor, 1, implicit_prompt)
     edit = {"file_path": "/repo/calc.py", "old_string": "x", "new_string": "y"}
     for order, tool, args in [
         (2, "Edit", edit),
@@ -3195,7 +3188,7 @@ def test_v30_structured_bans_and_lift_without_regex(tmp_path, monkeypatch):
 )
 def test_v30_structured_write_scope(tmp_path, scope, blocked, allowed):
     governor, _ = _v30_semantic_governor(tmp_path, [[{"kind": "write", **scope}]])
-    _v30_user_turn(governor, 1, "Do not modify any files.")
+    _v30_user_turn(governor, 1, "Respect the scoped write restriction.")
     for order, path, permitted in [(2, blocked, False), (3, allowed, True)]:
         args = {"file_path": f"/repo/{path}", "content": "text"}
         assert _v30_pre(governor, order, "Write", args).allow_execution is permitted
@@ -3401,7 +3394,7 @@ def test_v30_structured_prefetch_failure_opens_without_retry(tmp_path, failure):
     governor._session._semantics = replace(
         governor._session._semantics, step_timeout_s=0.05,
     )
-    turn = _v30_user_turn(governor, 1, "Do not modify any files.")
+    turn = _v30_user_turn(governor, 1, "Keep the repository pristine during this audit.")
     worker = governor.prefetch_request_kind_async(turn.content, event_id=turn.event_id)
     try:
         assert started.wait(2)
@@ -3526,14 +3519,19 @@ def test_v30_prefetch_uses_shared_wait_budget(
         clock[0] = 100 + window
         assert _v30_pre(governor, order + 4, "Write", args).allow_execution is not has_prior_ban
         assert len(waits) == 2
+        # While the prefetch is still pending past the wait budget, the turn is unpublished.
+        pending_snapshot = governor.intent_snapshot
+        assert pending_snapshot.published_epoch < pending_snapshot.request_epoch
+        assert pending_snapshot.structured_bans_authoritative is has_prior_ban
     finally:
         release.set()
         if worker is not None:
             worker.join(timeout=2)
     assert not worker.is_alive()
+    # In v0.4, a late background result for the active turn still merges once ready.
     snapshot = governor.intent_snapshot
-    assert snapshot.published_epoch < snapshot.request_epoch
-    assert snapshot.structured_bans_authoritative is has_prior_ban
+    assert snapshot.published_epoch == snapshot.request_epoch
+    assert snapshot.structured_bans_authoritative is True
 
 
 def test_v30_structured_stale_result_cannot_replace_new_turn(tmp_path):

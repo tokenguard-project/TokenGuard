@@ -1,7 +1,6 @@
 """Pure-stdlib receipt parsing and fail-open diagnostics for user-plugin hooks.
 
-This module imports only the Python standard library so the daemon, doctor,
-telemetry and tests can load it without pulling in the rest of the harness.
+The hook protocol and receipt helpers require only the Python standard library.
 """
 
 from __future__ import annotations
@@ -13,6 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .hook_protocol import build_written_ack, sanitize_host_stdout
+
 FAIL_OPEN_LOG_FILENAME: str = "fail_open.log"
 
 __all__ = [
@@ -23,6 +24,7 @@ __all__ = [
     "read_fail_open_events",
     "record_fail_open",
     "resolve_ack_delivery_ids",
+    "sanitize_new_host_output",
     "summarize_fail_open",
 ]
 
@@ -101,6 +103,25 @@ def parse_wire_receipt(raw: Mapping[str, Any]) -> WireReceipt:
     )
 
 
+def sanitize_new_host_output(
+    host: str, event_name: str, body: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Validate native output and keep block messages only on a denial."""
+    output = sanitize_host_stdout(host, event_name, body)
+    if host == "antigravity":
+        if output.get("decision") != "deny":
+            output.pop("reason", None)
+        if output.get("injectSteps") == []:
+            output.pop("injectSteps")
+    elif host == "cursor":
+        if output.get("permission") != "deny":
+            output.pop("agent_message", None)
+            output.pop("user_message", None)
+        if not output.get("additional_context", "").strip():
+            output.pop("additional_context", None)
+    return output
+
+
 def extract_host_output(
     host: str, hook_event_name: str, receipt: WireReceipt
 ) -> dict[str, Any]:
@@ -120,6 +141,8 @@ def extract_host_output(
         if event_name == "Stop" and output.get("decision") == "block":
             return {}
         return output
+    if host_norm in ("antigravity", "cursor"):
+        return sanitize_new_host_output(host_norm, event_name, receipt.body)
     return {}
 
 
@@ -209,6 +232,21 @@ def resolve_ack_delivery_ids(
         return ()
 
     host_norm = (host or "").strip().lower()
+    if host_norm in ("antigravity", "cursor"):
+        # The receipt has no event name. Validate the flushed JSON against
+        # the native event that can carry this delivery before matching IDs.
+        if host_norm == "antigravity":
+            event_name = "PreInvocation" if "injectSteps" in parsed else "PreToolUse"
+        else:
+            event_name = "postToolUse" if "additional_context" in parsed else "preToolUse"
+        if sanitize_new_host_output(host_norm, event_name, parsed) != parsed:
+            return ()
+        wire = {"delivery_ids": valid_ids, "delivery_texts": receipt.delivery_texts}
+        if receipt.written_delivery_ids is not None:
+            wire["written_delivery_ids"] = receipt.written_delivery_ids
+        ack = build_written_ack(host_norm, wire, parsed)
+        return tuple(ack["event"]["delivery_ids"]) if ack is not None else ()
+
     if receipt.written_delivery_ids is not None:
         if len(receipt.written_delivery_ids) == 0:
             return ()

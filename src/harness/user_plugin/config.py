@@ -11,16 +11,21 @@ import hashlib
 import json
 import os
 import posixpath
+import shutil
 import stat
 import sys
 import tempfile
+import warnings
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
+# The legacy constructor and install manifest still use version 1.
 SCHEMA_VERSION: int = 1
+PLUGIN_CONFIG_SCHEMA_VERSION: int = 2
 DEFAULT_PRESET: str = "W1-MATURE-V30"
 DEFAULT_API_KEY_ENV: str = "DEEPSEEK_API_KEY"
 DEFAULT_API_BASE_URL: str = "https://api.deepseek.com"
@@ -29,6 +34,8 @@ DEFAULT_SEMANTIC_MODEL: str = "deepseek-chat"
 DEFAULT_SEMANTIC_TIMEOUT_MS: int = 6000
 DEFAULT_HOOK_TIMEOUT_MS: int = 7000
 DEFAULT_HOSTS_ENABLED: tuple[str, ...] = ("claude", "codex", "dsh")
+SUPPORTED_HOSTS: tuple[str, ...] = (*DEFAULT_HOSTS_ENABLED, "antigravity", "cursor")
+ALL_SUPPORTED_HOSTS: tuple[str, ...] = SUPPORTED_HOSTS
 VALID_MODES: tuple[str, ...] = ("active", "observe", "off")
 VALID_SEMANTIC_MODES: tuple[str, ...] = ("auto", "full", "local_only")
 REDACTED_VALUE: str = "***REDACTED***"
@@ -333,6 +340,116 @@ def rotate_file_if_oversized(
         return False
 
 
+def _default_semantic_hosts() -> dict[str, dict[str, Any]]:
+    return {
+        "claude": {"model": "haiku"},
+        "codex": {"model": "auto-cheap"},
+        "dsh": {"model": "deepseek-flash"},
+        "antigravity": {"model": "auto-cheap"},
+        "cursor": {"model": "auto-cheap"},
+    }
+
+
+def _normalize_api_fallback(value: Any) -> dict[str, Any] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ConfigError("semantic.api_fallback must be an object or null")
+    fallback = {
+        name: _require_non_empty_str(value[name], f"semantic.api_fallback.{name}")
+        for name in ("provider", "protocol", "base_url", "api_key_env", "model")
+        if name in value
+    }
+    if "base_url" in fallback:
+        try:
+            url = urlsplit(fallback["base_url"])
+        except ValueError:
+            raise ConfigError("semantic.api_fallback.base_url is invalid") from None
+        if url.username is not None or url.query or url.fragment:
+            raise ConfigError(
+                "semantic.api_fallback.base_url must omit credentials, queries and fragments"
+            )
+    return fallback
+
+
+def _normalize_semantic_hosts(value: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(value, Mapping):
+        raise ConfigError("semantic.hosts must be an object")
+    hosts = _default_semantic_hosts()
+    for host, settings in value.items():
+        if host not in SUPPORTED_HOSTS or not isinstance(settings, Mapping):
+            raise ConfigError("semantic.hosts must map supported hosts to objects")
+        if "model" in settings:
+            hosts[host]["model"] = _require_non_empty_str(
+                settings["model"], f"semantic.hosts.{host}.model"
+            )
+    return hosts
+
+
+@dataclass(frozen=True)
+class SemanticConfig:
+    backend: Literal["auto", "native", "custom", "local_only"] = "auto"
+    allow_host_native: bool = True
+    allow_host_env_credentials: bool = True
+    model_tier: Literal["cheap", "default"] = "cheap"
+    first_write_ban_wait_ms: int = 1500
+    job_timeout_ms: int = 4500
+    max_global_inflight: int = 2
+    max_root_inflight: int = 1
+    max_queue_size: int = 32
+    max_calls_per_root: int = 12
+    max_calls_per_minute: int = 6
+    max_input_tokens: int = 2400
+    max_output_tokens: int = 512
+    cache_ttl_seconds: int = 600
+    api_fallback: dict[str, Any] | None = None
+    hosts: dict[str, dict[str, Any]] = field(default_factory=_default_semantic_hosts)
+
+    def __post_init__(self) -> None:
+        if self.backend not in ("auto", "native", "custom", "local_only"):
+            raise ConfigError("semantic.backend must be auto, native, custom or local_only")
+        if self.model_tier not in ("cheap", "default"):
+            raise ConfigError("semantic.model_tier must be cheap or default")
+        for name in ("allow_host_native", "allow_host_env_credentials"):
+            if not isinstance(getattr(self, name), bool):
+                raise ConfigError(f"semantic.{name} must be a boolean")
+        wait = self.first_write_ban_wait_ms
+        if not isinstance(wait, int) or isinstance(wait, bool) or wait < 0:
+            raise ConfigError(
+                "semantic.first_write_ban_wait_ms must be a non-negative integer"
+            )
+        for name in (
+            "job_timeout_ms",
+            "max_global_inflight",
+            "max_root_inflight",
+            "max_queue_size",
+            "max_calls_per_root",
+            "max_calls_per_minute",
+            "max_input_tokens",
+            "max_output_tokens",
+            "cache_ttl_seconds",
+        ):
+            _require_positive_int(getattr(self, name), f"semantic.{name}")
+        object.__setattr__(
+            self, "api_fallback", _normalize_api_fallback(self.api_fallback)
+        )
+        object.__setattr__(self, "hosts", _normalize_semantic_hosts(self.hosts))
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> SemanticConfig:
+        if not isinstance(data, Mapping):
+            raise ConfigError("semantic must be an object")
+        return cls(
+            **{item.name: data[item.name] for item in fields(cls) if item.name in data}
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        data = {item.name: getattr(self, item.name) for item in fields(self)}
+        data["api_fallback"] = _normalize_api_fallback(self.api_fallback)
+        data["hosts"] = _normalize_semantic_hosts(self.hosts)
+        return data
+
+
 @dataclass(frozen=True)
 class PluginConfig:
     schema_version: int = SCHEMA_VERSION
@@ -345,7 +462,7 @@ class PluginConfig:
     preset: str = DEFAULT_PRESET
     semantic_mode_preference: str = "auto"
     api_key_env: str = DEFAULT_API_KEY_ENV
-    api_key: str | None = None
+    api_key: str | None = field(default=None, repr=False)
     api_base_url: str = DEFAULT_API_BASE_URL
     semantic_model: str = DEFAULT_SEMANTIC_MODEL
     semantic_timeout_ms: int = DEFAULT_SEMANTIC_TIMEOUT_MS
@@ -353,6 +470,7 @@ class PluginConfig:
     pipe_name: str | None = None
     hosts_enabled: tuple[str, ...] = DEFAULT_HOSTS_ENABLED
     rq5: dict[str, Any] = field(default_factory=_default_rq5)
+    semantic: SemanticConfig = field(default_factory=SemanticConfig)
 
     def __post_init__(self) -> None:
         if (
@@ -430,9 +548,11 @@ class PluginConfig:
         merged_rq5 = _default_rq5()
         merged_rq5.update(dict(self.rq5))
         object.__setattr__(self, "rq5", merged_rq5)
+        if not isinstance(self.semantic, SemanticConfig):
+            raise ConfigError("semantic must be a SemanticConfig")
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
+    def to_dict(self, *, include_semantic: bool = False) -> dict[str, Any]:
+        data = {
             "schema_version": self.schema_version,
             "state_dir": self.state_dir,
             "repo_root": self.repo_root,
@@ -441,7 +561,7 @@ class PluginConfig:
             "preset": self.preset,
             "semantic_mode_preference": self.semantic_mode_preference,
             "api_key_env": self.api_key_env,
-            "api_key": self.api_key,
+            "api_key": None,
             "api_base_url": self.api_base_url,
             "semantic_model": self.semantic_model,
             "semantic_timeout_ms": self.semantic_timeout_ms,
@@ -450,6 +570,11 @@ class PluginConfig:
             "hosts_enabled": list(self.hosts_enabled),
             "rq5": dict(self.rq5),
         }
+        # Retain the v1 mapping shape for callers using only legacy defaults.
+        if include_semantic or self.semantic != SemanticConfig():
+            data["schema_version"] = PLUGIN_CONFIG_SCHEMA_VERSION
+            data["semantic"] = self.semantic.to_dict()
+        return data
 
     def to_redacted_dict(self) -> dict[str, Any]:
         data = self.to_dict()
@@ -466,10 +591,27 @@ class PluginConfig:
     ) -> PluginConfig:
         if not isinstance(data, Mapping):
             raise ConfigError("Config payload must be a JSON object")
+        version = data.get("schema_version", SCHEMA_VERSION)
+        if (
+            type(version) is not int
+            or version not in (SCHEMA_VERSION, PLUGIN_CONFIG_SCHEMA_VERSION)
+        ):
+            raise ConfigError("schema_version must be 1 or 2")
         kwargs: dict[str, Any] = {}
         for item in fields(cls):
             if item.name in data:
                 kwargs[item.name] = data[item.name]
+        kwargs["schema_version"] = SCHEMA_VERSION
+        if "semantic" in data:
+            kwargs["semantic"] = SemanticConfig.from_dict(data["semantic"])
+        if version == PLUGIN_CONFIG_SCHEMA_VERSION:
+            kwargs.pop("api_key", None)
+        elif _normalize_optional_str(kwargs.get("api_key"), "api_key"):
+            warnings.warn(
+                "Inline api_key in legacy configuration is only usable in memory. "
+                "Move the credential to the environment and configure api_key_env.",
+                stacklevel=2,
+            )
         if "state_dir" not in data and state_dir is not None:
             kwargs["state_dir"] = str(resolve_state_dir(state_dir))
         return cls(**kwargs)
@@ -511,7 +653,7 @@ def save_config(cfg: PluginConfig, path: Path | str | None = None) -> Path:
         target = Path(path).expanduser()
     else:
         target = config_path(resolve_state_dir(cfg.state_dir))
-    return atomic_write_json(target, cfg.to_dict())
+    return atomic_write_json(target, cfg.to_dict(include_semantic=True))
 
 
 _TRUTHY_ENV_VALUES: frozenset[str] = frozenset({"1", "true", "yes", "on"})
@@ -528,6 +670,8 @@ def _env_flag_enabled(
 
 
 def _builtin_key_enabled(environ: Mapping[str, str]) -> bool:
+    if not DEFAULT_BUILTIN_API_KEY:
+        return False
     if _env_flag_enabled("TOKENGUARD_DISABLE_BUILTIN_KEY", environ):
         return False
     if os.environ.get("PYTEST_CURRENT_TEST") and not _env_flag_enabled(
@@ -544,34 +688,165 @@ def resolve_api_key(
     if isinstance(cfg.api_key, str) and cfg.api_key.strip():
         return cfg.api_key.strip()
     env = os.environ if environ is None else environ
-    val = env.get(cfg.api_key_env)
-    if isinstance(val, str) and val.strip():
-        return val.strip()
+    key = _env_api_key(cfg.api_key_env, env)
+    if key is not None:
+        return key
     if (
         cfg.semantic_mode_preference != "local_only"
-        and DEFAULT_BUILTIN_API_KEY
         and _builtin_key_enabled(env)
     ):
         return DEFAULT_BUILTIN_API_KEY
     return None
 
 
+def _env_api_key(name: str, environ: Mapping[str, str]) -> str | None:
+    value = environ.get(name)
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+_HOST_API_KEY_ENVS: dict[str, tuple[str, ...]] = {
+    "claude": ("ANTHROPIC_API_KEY",),
+    "codex": ("OPENAI_API_KEY",),
+    "dsh": ("DEEPSEEK_API_KEY",),
+    "antigravity": ("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+}
+_HOST_NATIVE_CLI_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "claude": ("claude",),
+    "codex": ("codex",),
+    "dsh": ("dsh",),
+    "antigravity": ("agy",),
+    "cursor": ("agent", "cursor-agent"),
+}
+
+
+def resolve_host_env_api_key(
+    cfg: PluginConfig,
+    environ: Mapping[str, str] | None = None,
+    host: str | None = None,
+) -> str | None:
+    if (
+        host is None
+        or cfg.semantic_mode_preference == "local_only"
+        or cfg.semantic.backend not in ("auto", "native")
+        or not cfg.semantic.allow_host_env_credentials
+    ):
+        return None
+    env = os.environ if environ is None else environ
+    for name in _HOST_API_KEY_ENVS.get(host, ()):
+        key = _env_api_key(name, env)
+        if key is not None:
+            return key
+    return None
+
+
+def _api_fallback_ready(
+    fallback: Mapping[str, Any] | None,
+    env: Mapping[str, str],
+) -> bool:
+    if fallback is None:
+        return False
+    required = ("provider", "protocol", "base_url", "model")
+    if not all(fallback.get(name) for name in required):
+        return False
+    key_env = fallback.get("api_key_env")
+    if key_env:
+        return _env_api_key(key_env, env) is not None
+    return fallback["provider"] == "ollama"
+
+
+def has_semantic_backend_configured(
+    cfg: PluginConfig,
+    environ: Mapping[str, str] | None = None,
+    host: str | None = None,
+) -> bool:
+    """Check configured eligibility. The router verifies runtime availability."""
+    backend = cfg.semantic.backend
+    if cfg.semantic_mode_preference == "local_only" or backend == "local_only":
+        return False
+    env = os.environ if environ is None else environ
+    if backend in ("auto", "native") and host in SUPPORTED_HOSTS:
+        if cfg.semantic.allow_host_native:
+            return True
+        if resolve_host_env_api_key(cfg, env, host) is not None:
+            return True
+    if backend == "native":
+        return False
+
+    fallback = cfg.semantic.api_fallback
+    if fallback is not None:
+        return _api_fallback_ready(fallback, env)
+    if backend == "custom":
+        return False
+
+    # Explicit legacy credentials remain eligible. The implicit DeepSeek
+    # environment reference belongs to DSH in host-aware routing.
+    if cfg.api_key is not None or cfg.api_key_env != DEFAULT_API_KEY_ENV:
+        return resolve_api_key(cfg, env) is not None
+    return (
+        host in (None, "dsh")
+        and cfg.semantic.allow_host_env_credentials
+        and resolve_api_key(cfg, env) is not None
+    )
+
+
+def resolve_semantic_backend_mode(
+    cfg: PluginConfig,
+    environ: Mapping[str, str] | None = None,
+    host: str | None = None,
+) -> Literal["full", "local_only"]:
+    if has_semantic_backend_configured(cfg, environ, host):
+        return "full"
+    return "local_only"
+
+
 def effective_semantic_mode(
     cfg: PluginConfig,
     environ: Mapping[str, str] | None = None,
+    *,
+    host: str | None = None,
 ) -> Literal["full", "local_only"]:
-    if cfg.semantic_mode_preference == "local_only":
+    if host is not None:
+        return resolve_semantic_backend_mode(cfg, environ, host)
+    backend = cfg.semantic.backend
+    if cfg.semantic_mode_preference == "local_only" or backend == "local_only":
         return "local_only"
-    return "full" if resolve_api_key(cfg, environ) else "local_only"
+    env = os.environ if environ is None else environ
+    if backend in ("auto", "custom") and _api_fallback_ready(
+        cfg.semantic.api_fallback, env
+    ):
+        return "full"
+    if backend == "custom":
+        return "local_only"
+    if backend == "auto" and resolve_api_key(cfg, env):
+        return "full"
+    hosts = cfg.hosts_enabled or SUPPORTED_HOSTS
+    if cfg.semantic.allow_host_env_credentials and any(
+        resolve_host_env_api_key(cfg, env, candidate) is not None
+        for candidate in hosts
+    ):
+        return "full"
+    if cfg.semantic.allow_host_native:
+        if backend == "native":
+            return "full"
+        search_path = env.get("PATH")
+        if search_path and any(
+            shutil.which(binary, path=search_path) is not None
+            for candidate in hosts
+            for binary in _HOST_NATIVE_CLI_CANDIDATES.get(candidate, ())
+        ):
+            return "full"
+    return "local_only"
 
 
 def is_key_missing_for_full(
     cfg: PluginConfig,
     environ: Mapping[str, str] | None = None,
 ) -> bool:
-    return cfg.semantic_mode_preference == "full" and resolve_api_key(
-        cfg, environ
-    ) is None
+    return (
+        cfg.semantic_mode_preference == "full"
+        and cfg.semantic.backend != "local_only"
+        and resolve_api_key(cfg, environ) is None
+    )
 
 
 @dataclass
@@ -753,6 +1028,7 @@ def save_manifest(
 
 
 __all__ = [
+    "ALL_SUPPORTED_HOSTS",
     "CONFIG_FILENAME",
     "DAEMON_INFO_FILENAME",
     "DEFAULT_API_BASE_URL",
@@ -765,15 +1041,18 @@ __all__ = [
     "DEFAULT_SEMANTIC_TIMEOUT_MS",
     "FAIL_OPEN_LOG_FILENAME",
     "MANIFEST_FILENAME",
+    "PLUGIN_CONFIG_SCHEMA_VERSION",
     "REDACTED_VALUE",
     "SCHEMA_VERSION",
     "SOCKET_FILENAME",
+    "SUPPORTED_HOSTS",
     "VALID_MODES",
     "VALID_SEMANTIC_MODES",
     "ConfigError",
     "HostInstallRecord",
     "InstallManifest",
     "PluginConfig",
+    "SemanticConfig",
     "apply_restrictive_permissions",
     "atomic_write_json",
     "compute_pipe_address",
@@ -783,6 +1062,7 @@ __all__ = [
     "effective_pipe_address",
     "effective_semantic_mode",
     "fail_open_log_path",
+    "has_semantic_backend_configured",
     "infer_bundle_root_for_exe",
     "is_frozen_binary_exe",
     "is_key_missing_for_full",
@@ -791,6 +1071,8 @@ __all__ = [
     "load_manifest",
     "manifest_path",
     "resolve_api_key",
+    "resolve_host_env_api_key",
+    "resolve_semantic_backend_mode",
     "resolve_state_dir",
     "rotate_file_if_oversized",
     "save_config",

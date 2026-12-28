@@ -812,14 +812,15 @@ def _run_live_codex_arm(
         shutil.copytree(dataset_dir / task["workspace_dir"], ws)
         _init_git_repo(ws)
 
-        # Read-only copy of auth.json from user's CODEX_HOME without EVER
-        # modifying real ~/.codex (avoid copying user config.toml overrides).
+        # Read-only copy of auth.json & models_cache.json from user's CODEX_HOME
+        # without EVER modifying real ~/.codex (avoid copying config.toml overrides).
         real_codex = Path(
             os.environ.get("CODEX_HOME") or (Path.home() / ".codex")
         )
-        auth_src = real_codex / "auth.json"
-        if auth_src.is_file():
-            shutil.copy2(auth_src, codex_home / "auth.json")
+        for seed_name in ("auth.json", "models_cache.json"):
+            seed_src = real_codex / seed_name
+            if seed_src.is_file():
+                shutil.copy2(seed_src, codex_home / seed_name)
 
         cfg = PluginConfig(
             state_dir=str(state_dir),
@@ -849,7 +850,7 @@ def _run_live_codex_arm(
         stream_out_tok = 0
         t0 = time.monotonic()
 
-        with _running_daemon(cfg):
+        with _running_daemon(cfg, environ=env):
             for turn_spec in task["turns"]:
                 if "ide_edit" in turn_spec:
                     _apply_ide_edit(ws, turn_spec["ide_edit"])
@@ -1155,7 +1156,7 @@ def _run_live_claude_arm(
         stdout_total_tok = 0
         t0 = time.monotonic()
 
-        with _running_daemon(cfg):
+        with _running_daemon(cfg, environ=env):
             for turn_spec in task["turns"]:
                 if "ide_edit" in turn_spec:
                     _apply_ide_edit(ws, turn_spec["ide_edit"])

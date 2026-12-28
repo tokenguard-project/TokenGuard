@@ -46,12 +46,18 @@ def test_config_py_built_in_deepseek_key_and_zero_secondary_leaks(
 
     cfg_path = REPO_ROOT / "config.py"
     cfg = _load_module("_eval_hygiene_config", cfg_path)
-    assert isinstance(cfg.LLM_PROVIDERS["deepseek"]["api_key"], str)
-    assert cfg.ANALYSIS_API_KEY == cfg.LLM_PROVIDERS["deepseek"]["api_key"]
+    # v0.4 zero-secret hygiene: no hardcoded API keys in config.py for any provider.
+    assert cfg.LLM_PROVIDERS["deepseek"]["api_key"] == ""
+    assert cfg.ANALYSIS_API_KEY == ""
     for provider in ("openai_compat", "qwen_turbo", "glm", "llama_scout"):
         assert cfg.LLM_PROVIDERS[provider]["api_key"] == ""
     raw = cfg_path.read_text(encoding="utf-8")
-    assert not re.search(r'"gsk_[A-Za-z0-9]{16,}"', raw)
+    assert not re.search(r'"(?:sk|gsk)_[A-Za-z0-9]{16,}"', raw)
+    assert not re.search(r'"sk-[A-Za-z0-9]{16,}"', raw)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "test-fake-deepseek-env")
+    cfg_env = _load_module("_eval_hygiene_config_env", cfg_path)
+    assert cfg_env.LLM_PROVIDERS["deepseek"]["api_key"] == "test-fake-deepseek-env"
+    assert cfg_env.ANALYSIS_API_KEY == "test-fake-deepseek-env"
 
 
 def test_llm_client_explicit_empty_analysis_api_key_guard(

@@ -906,7 +906,7 @@ def test_non_ascii_chinese_payload_and_response_roundtrip(
     )
 
 
-def test_malformed_stdin_json_fails_open_without_log(
+def test_malformed_stdin_json_fails_open_with_diagnostic_log(
     tmp_path: Path,
 ) -> None:
     state_dir = tmp_path / "state"
@@ -918,6 +918,50 @@ def test_malformed_stdin_json_fails_open_without_log(
     assert proc.returncode == 0
     assert _stdout_json(proc) == {}
     assert proc.stderr == b""
+    log_path = state_dir / FAIL_OPEN_LOG_FILENAME
+    assert log_path.exists()
+    entries = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert any(entry.get("reason") == "invalid_stdin_json" for entry in entries)
+
+
+def test_utf8_bom_stdin_is_decoded_without_fail_open(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    _write_config(state_dir, mode="off")
+    bom_payload = b"\xef\xbb\xbf" + json.dumps(
+        {"hook_event_name": "beforeSubmitPrompt", "conversation_id": "c1", "prompt": "不要修改任何文件"},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    proc = _run_hook(
+        ["--host", "cursor", "--state-dir", str(state_dir)],
+        bom_payload,
+    )
+    assert proc.returncode == 0
+    assert _stdout_json(proc) == {}
+    assert not (state_dir / FAIL_OPEN_LOG_FILENAME).exists()
+
+
+def test_claude_hook_skips_cursor_imported_payload_without_ipc(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / "state"
+    _write_config(state_dir, mode="active")
+    cursor_payload = json.dumps(
+        {
+            "hook_event_name": "beforeSubmitPrompt",
+            "conversation_id": "cursor-conv-1",
+            "cursor_version": "3.2.11",
+            "prompt": "do not edit files",
+        }
+    ).encode("utf-8")
+    proc = _run_hook(
+        ["--host", "claude", "--state-dir", str(state_dir)],
+        cursor_payload,
+    )
+    assert proc.returncode == 0
+    assert _stdout_json(proc) == {}
+    # Must short-circuit before touching daemon IPC (no daemon_offline log).
     assert not (state_dir / FAIL_OPEN_LOG_FILENAME).exists()
 
 

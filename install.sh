@@ -8,6 +8,10 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO_ROOT="$SCRIPT_DIR"
 
 HOSTS=""
+ALL_HOSTS="claude,codex,dsh,antigravity,cursor"
+LOCAL_ONLY=0
+API_KEY_ENV=""
+SEMANTIC_MODE=""
 TRUST_CODEX_HOOKS=1
 PYTHON_ARG=""
 STATE_DIR=""
@@ -18,12 +22,15 @@ usage() {
     cat <<'EOF'
 Usage: ./install.sh [OPTIONS]
 
-One-command local installer for TokenGuard (silent background plugin for
-Claude Code, Codex CLI / Codex Desktop, and DSH).
+TokenGuard supports Claude Code, Codex CLI / Codex Desktop, DSH, Antigravity, and Cursor.
+Auto mode uses host-native semantic models when available. No DeepSeek key is required.
 
 Options:
-  --hosts <list>          Comma-separated hosts: claude,codex,dsh (or "all").
-                          Default: auto-detected hosts (falls back to all 3).
+  --hosts <list>          claude,codex,dsh,antigravity,cursor, or "auto" / "all".
+                          Default: auto-detect, falling back to all five for install.
+  --local-only            Disable semantic model calls.
+  --semantic-mode <mode>  Select auto, full, or local_only.
+  --api-key-env <name>    Environment variable name for an optional API key.
   --trust-codex-hooks     Trust TokenGuard Codex hooks automatically (default).
   --no-trust-codex-hooks  Skip writing Codex hook trust entries.
   --python <exe>          Python 3.11+ executable to use.
@@ -88,7 +95,7 @@ while [ "$#" -gt 0 ]; do
     case "$1" in
         --hosts)
             if [ "$#" -lt 2 ]; then
-                log_err "--hosts requires a value (e.g. claude,codex,dsh)"
+                log_err "--hosts requires a value (e.g. antigravity,cursor)"
                 exit 2
             fi
             HOSTS="$2"
@@ -96,6 +103,32 @@ while [ "$#" -gt 0 ]; do
             ;;
         --hosts=*)
             HOSTS="${1#*=}"
+            shift
+            ;;
+        --local-only)
+            LOCAL_ONLY=1
+            shift
+            ;;
+        --api-key-env|--semantic-mode)
+            case "${2:-}" in
+                ""|-*) log_err "$1 requires a value"; exit 2 ;;
+            esac
+            if [ "$1" = "--api-key-env" ]; then
+                API_KEY_ENV="$2"
+            else
+                SEMANTIC_MODE="$2"
+            fi
+            shift 2
+            ;;
+        --api-key-env=*|--semantic-mode=*)
+            if [ -z "${1#*=}" ]; then
+                log_err "${1%%=*} requires a value"
+                exit 2
+            fi
+            case "$1" in
+                --api-key-env=*) API_KEY_ENV="${1#*=}" ;;
+                --semantic-mode=*) SEMANTIC_MODE="${1#*=}" ;;
+            esac
             shift
             ;;
         --trust-codex-hooks)
@@ -167,19 +200,31 @@ detect_hosts() {
     if command -v dsh >/dev/null 2>&1 || [ -d "$dsh_dir" ]; then
         detected="${detected:+${detected},}dsh"
     fi
-    if [ -z "$detected" ]; then
-        printf '%s' "claude,codex,dsh"
-    else
-        printf '%s' "$detected"
+    if [ "$UNINSTALL" -eq 1 ] && [ -z "$HOSTS" ]; then
+        detected="claude,codex,dsh"
     fi
+    if command -v agy >/dev/null 2>&1 \
+        || [ -d "${HOME:-}/.gemini/antigravity-cli" ] \
+        || [ -d "${HOME:-}/.gemini/antigravity" ] \
+        || [ -d "${HOME:-}/.gemini/antigravity-ide" ] \
+        || [ -d "${HOME:-}/.gemini/config" ]; then
+        detected="${detected:+${detected},}antigravity"
+    fi
+    if [ -d "${HOME:-}/.cursor" ] \
+        || command -v cursor >/dev/null 2>&1 \
+        || command -v agent >/dev/null 2>&1 \
+        || command -v cursor-agent >/dev/null 2>&1; then
+        detected="${detected:+${detected},}cursor"
+    fi
+    printf '%s' "${detected:-$ALL_HOSTS}"
 }
 
 validate_hosts() {
     raw="$1"
-    if [ "$raw" = "all" ] || [ "$raw" = "ALL" ]; then
-        printf '%s' "claude,codex,dsh"
-        return 0
-    fi
+    case "$(printf '%s' "$raw" | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')" in
+        all) printf '%s' "$ALL_HOSTS"; return 0 ;;
+        auto) detect_hosts; return 0 ;;
+    esac
     normalized=""
     old_ifs="$IFS"
     IFS=","
@@ -190,7 +235,7 @@ validate_hosts() {
             continue
         fi
         case "$clean" in
-            claude|codex|dsh)
+            claude|codex|dsh|antigravity|cursor)
                 case ",$normalized," in
                     *",$clean,"*) ;;
                     *) normalized="${normalized:+${normalized},}${clean}" ;;
@@ -198,14 +243,14 @@ validate_hosts() {
                 ;;
             *)
                 IFS="$old_ifs"
-                log_err "Unsupported host '$clean'. Valid hosts: claude, codex, dsh (or all)."
+                log_err "Unsupported host '$clean'. Valid hosts: $ALL_HOSTS (or auto, all)."
                 exit 2
                 ;;
         esac
     done
     IFS="$old_ifs"
     if [ -z "$normalized" ]; then
-        log_err "--hosts must specify at least one host (claude, codex, dsh)."
+        log_err "--hosts must specify at least one host ($ALL_HOSTS)."
         exit 2
     fi
     printf '%s' "$normalized"
@@ -213,8 +258,6 @@ validate_hosts() {
 
 if [ -n "$HOSTS" ]; then
     HOSTS=$(validate_hosts "$HOSTS")
-elif [ "$UNINSTALL" -eq 1 ]; then
-    HOSTS="claude,codex,dsh"
 else
     HOSTS=$(detect_hosts)
 fi
@@ -408,11 +451,26 @@ else
     log_info "Installing TokenGuard (hosts: $HOSTS, python: $PYTHON_EXE)"
 fi
 
+if [ "$LOCAL_ONLY" -eq 1 ] || [ "$SEMANTIC_MODE" = "local_only" ]; then
+    log_info "Local-only mode disables semantic model calls."
+else
+    log_info "TokenGuard supports host-native semantic models without a built-in API key."
+fi
+
 # 1. Install package / dependencies.
 install_package
 
 # 2. Install host hooks and start silent background daemon.
 set -- install --hosts "$HOSTS" --python-exe "$PYTHON_EXE" --start
+if [ "$LOCAL_ONLY" -eq 1 ]; then
+    set -- "$@" --local-only
+fi
+if [ -n "$API_KEY_ENV" ]; then
+    set -- "$@" --api-key-env "$API_KEY_ENV"
+fi
+if [ -n "$SEMANTIC_MODE" ]; then
+    set -- "$@" --semantic-mode "$SEMANTIC_MODE"
+fi
 if [ "$TRUST_CODEX_HOOKS" -eq 1 ] && has_host codex; then
     set -- "$@" --trust-codex-hooks
 fi

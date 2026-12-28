@@ -51,7 +51,7 @@ DATA_DIR: Path = Path(os.getenv("TOKEN_TOOL_DATA_DIR") or (Path.home() / ".tokre
 
 # ── LLM Provider 注册表 ───────────────────────────────────────────────────────
 # 全局 LLM 供应商注册表。每个条目是 OpenAI 兼容 /v1/chat/completions 的完整配置。
-# 所有供应商 API Key 均仅从环境变量读取，不内置硬编码默认密钥。
+# 所有供应商的 API Key 仅从环境变量读取，不提供硬编码默认密钥。
 # 通过环境变量 ACTIVE_LLM 或本文件 ACTIVE_LLM 常量选择激活的供应商。
 LLM_PROVIDERS: dict[str, dict] = {
     "deepseek": {

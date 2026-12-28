@@ -1026,3 +1026,22 @@ def test_audit_sourceless_tree_and_release_workflow_contract(
             f"Stale eval archive filename left in {doc_name}"
         )
         assert ".whl" not in doc_text, f"Stale wheel reference left in {doc_name}"
+
+
+def test_secret_pyc_audit_ignores_css_class_and_catches_embedded_keys() -> None:
+    import marshal
+
+    bbr = _load_module(
+        "build_binary_release_secret_test",
+        REPO_ROOT / "tools" / "build_binary_release.py",
+    )
+    benign_code = compile('CSS = "task-list-item-checkbox"\n', "<benign>", "exec")
+    bbr._check_secret_pyc(marshal.dumps(benign_code), "markdown_it.renderer")
+
+    # 35-byte and 108-byte keys (whose CPython short-ASCII marshal length bytes are '#' and 'l').
+    for key_len in (35, 108):
+        fake_key = "sk-" + ("a" * (key_len - 3))
+        bad_code = compile(f"KEY = {fake_key!r}\n", "<bad>", "exec")
+        with pytest.raises(AssertionError, match="Embedded API key detected"):
+            bbr._check_secret_pyc(marshal.dumps(bad_code), "bad.mod")
+

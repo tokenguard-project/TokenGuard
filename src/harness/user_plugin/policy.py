@@ -1,9 +1,4 @@
-"""Dual-mode policy and session assembler for the TokenGuard user plugin.
-
-Keyless ``local_only`` runs use no network and no semantic tier at all; keyed
-``full`` runs wrap every semantic client in a bounded daemon-thread fail-open
-wrapper so a slow or failing provider can never block or crash a user hook.
-"""
+"""Assemble deterministic and semantic policies for TokenGuard user sessions."""
 
 from __future__ import annotations
 
@@ -42,7 +37,7 @@ from src.engine.agent_adapters.dsh import (
     _graph_context as _dsh_graph_context,
 )
 from src.engine.agent_adapters.harness_identity import (
-    canonical_harness_name,
+    canonical_user_plugin_host,
     supports_user_plugin_version,
 )
 from src.engine.agent_adapters.native_session import (
@@ -50,6 +45,7 @@ from src.engine.agent_adapters.native_session import (
     NativeSession,
     open_session,
 )
+from src.engine.agent_adapters.normalized_bridge import normalized_graph_context
 from src.engine.detection.redundancy.online_policy import (
     AblationArm,
     InterventionAction,
@@ -67,9 +63,12 @@ from src.engine.modeling.graph.direct_agent import DirectGraphContext
 from src.engine.modeling.metrics.rq4_accounting import TrajectoryLedger
 from src.harness.user_plugin.config import (
     PluginConfig,
-    effective_semantic_mode,
     resolve_api_key,
 )
+from src.harness.user_plugin.host_metadata import HOST_METADATA_TABLE
+from src.harness.user_plugin.judge_contracts import HostContext
+from src.harness.user_plugin.judge_router import JudgeRouter
+from src.harness.user_plugin.judge_runtime import JudgeRuntimeBundle, build_judge_router
 
 V29_PRESET: str = "W1-MATURE-V29"
 V30_PRESET: str = "W1-MATURE-V30"
@@ -96,6 +95,7 @@ class PolicyResolution:
     key_configured: bool
     requested_preset: str = ""
     resolved_base_preset: str = ""
+    judge_runtime: JudgeRuntimeBundle | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -469,26 +469,32 @@ def _wrap_semantic_runtime(
 
 
 def host_capabilities_for(host: str) -> frozenset[str]:
-    canonical = canonical_harness_name(host)
+    canonical = canonical_user_plugin_host(host)
     if canonical == "claude":
         return CLAUDE_NATIVE_CAPABILITIES
     if canonical == "codex":
         return CODEX_NATIVE_CAPABILITIES
     if canonical == "dsh":
         return DshOnlineBridge().runtime_capabilities
+    if canonical in ("antigravity", "cursor"):
+        capabilities = HOST_METADATA_TABLE[canonical].capabilities.to_native_binding_dict()
+        return frozenset(name for name, enabled in capabilities.items() if enabled)
     raise ValueError(f"unsupported_host: {host!r}")
 
 
 def graph_context_for(
     host: str, path_platform: str | None = None
 ) -> DirectGraphContext:
-    canonical = canonical_harness_name(host)
+    canonical = canonical_user_plugin_host(host)
     if canonical == "claude":
         return _claude_graph_context(path_platform)
     if canonical == "codex":
         return _codex_graph_context(path_platform)
     if canonical == "dsh":
         return _dsh_graph_context(path_platform)
+    if canonical in ("antigravity", "cursor"):
+        platform = path_platform if path_platform is not None else os.name
+        return normalized_graph_context(canonical, platform=platform)
     raise ValueError(f"unsupported_host: {host!r}")
 
 
@@ -573,14 +579,65 @@ def resolve_policy(
     cfg: PluginConfig,
     *,
     environ: Mapping[str, str] | None = None,
+    host: str | None = None,
+    router: JudgeRouter | None = None,
     semantic_factory: Callable[[PluginConfig, str, float], SemanticRuntime] | None = None,
+    root_session_id: str = "",
+    scope_id: str = "main",
+    generation: int = 1,
 ) -> PolicyResolution:
-    api_key = resolve_api_key(cfg, environ)
-    key_configured = api_key is not None
-    semantic_mode = effective_semantic_mode(cfg, environ)
     resolved_preset, base = _resolve_base_policy(cfg.preset)
     is_v30 = base.stage25_variant == V30_PRESET
     base = apply_active_policy_overrides(cfg, base)
+    judge_runtime = None
+    api_key = None
+    key_configured = False
+    semantic_mode: Literal["full", "local_only"] = "local_only"
+    if host is None or (
+        router is None
+        and (
+            semantic_factory is not None
+            or (
+                cfg.semantic_mode_preference == "full"
+                and bool(cfg.api_key)
+                and cfg.semantic.backend == "auto"
+            )
+        )
+    ):
+        api_key = resolve_api_key(cfg, environ)
+        key_configured = api_key is not None
+        semantic_mode = (
+            "full"
+            if (
+                cfg.semantic_mode_preference != "local_only"
+                and cfg.semantic.backend == "auto"
+                and key_configured
+            )
+            else "local_only"
+        )
+    elif cfg.semantic_mode_preference != "local_only" and cfg.semantic.backend != "local_only":
+        canonical = canonical_user_plugin_host(host)
+        if canonical is not None and canonical in HOST_METADATA_TABLE:
+            env = dict(os.environ if environ is None else environ)
+            # The native probe treats an empty mapping as the process environment.
+            env.setdefault("PATH", "")
+            context = HostContext(
+                host=canonical, environ=env, root_session_id=root_session_id, scope_id=scope_id
+            )
+            judge_router = router if router is not None else build_judge_router(cfg, environ=env)
+            route = judge_router.resolve(context).steps[0]
+            if route.backend_kind in ("host_api", "host_cli", "custom_api"):
+                judge_runtime = JudgeRuntimeBundle(
+                    cfg, context=context, router=judge_router, generation=generation,
+                    owns_router=router is None,
+                )
+                semantic_mode = "full"
+                key_configured = (
+                    route.backend_kind in ("host_api", "custom_api")
+                    and route.backend_id != "custom_api:ollama"
+                )
+            elif router is None:
+                judge_router.close()
 
     if semantic_mode == "local_only":
         effective_preset = (
@@ -609,9 +666,34 @@ def resolve_policy(
         )
         arm = AblationArm.NO_INTENT
     else:
-        assert api_key is not None
         timeout_s = max(0.001, float(cfg.semantic_timeout_ms) / 1000.0)
-        if semantic_factory is not None:
+        if judge_runtime is not None:
+            f6_client = judge_runtime.create_f6_client()
+            intent_provider = judge_runtime.create_intent_provider(f6_client)
+            first_write_wait_s = (
+                0.0
+                if judge_runtime.is_slow_cli
+                else min(
+                    judge_runtime.first_write_ban_wait_ms,
+                    judge_runtime.budget.timeout_ms,
+                )
+                / 1000
+            )
+            semantic_runtime = SemanticRuntime(
+                intent_provider=intent_provider,
+                f6_client=f6_client,
+                intent_model=f6_client.model_id,
+                f6_model=f6_client.model_id,
+                revision=POLICY_REVISION,
+                deadline=lambda: float("inf"),
+                emit=lambda _row: None,
+                next_id=lambda: f"up_{uuid.uuid4().hex[:12]}",
+                # The existing governor treats a literal zero as its legacy
+                # default wait. A negligible positive value disables waiting.
+                step_timeout_s=max(1e-9, first_write_wait_s),
+            )
+        elif semantic_factory is not None:
+            assert api_key is not None
             raw_rt = semantic_factory(cfg, api_key, timeout_s)
             semantic_runtime = _wrap_semantic_runtime(
                 raw_rt,
@@ -620,6 +702,7 @@ def resolve_policy(
                 fallback_f6_model=cfg.semantic_model or F6_MODEL_ID,
             )
         else:
+            assert api_key is not None
             semantic_runtime = _build_default_full_semantic_runtime(
                 cfg, api_key=api_key, timeout_s=timeout_s
             )
@@ -648,6 +731,7 @@ def resolve_policy(
         key_configured=key_configured,
         requested_preset=cfg.preset,
         resolved_base_preset=resolved_preset,
+        judge_runtime=judge_runtime,
     )
 
 
@@ -665,20 +749,19 @@ def build_user_plugin_binding(
     path_platform: Literal["windows", "posix"] | None = None,
     environ: Mapping[str, str] | None = None,
     semantic_factory: Callable[[PluginConfig, str, float], SemanticRuntime] | None = None,
+    router: JudgeRouter | None = None,
 ) -> tuple[Binding, PolicyResolution]:
-    canonical = canonical_harness_name(host)
-    if canonical is None or not supports_user_plugin_version(
-        canonical, harness_version
+    canonical = canonical_user_plugin_host(host)
+    if (
+        canonical is None
+        or canonical not in HOST_METADATA_TABLE
+        or not supports_user_plugin_version(canonical, harness_version)
     ):
         raise ValueError(
             f"unknown_host_version: host={host!r} version={harness_version!r}"
         )
 
     capabilities = host_capabilities_for(canonical)
-    resolution = resolve_policy(
-        cfg, environ=environ, semantic_factory=semantic_factory
-    )
-
     if audit_path is not None:
         resolved_audit = Path(audit_path)
         if not resolved_audit.name:
@@ -690,6 +773,12 @@ def build_user_plugin_binding(
             )
         ).hexdigest()[:16]
         resolved_audit = Path(cfg.state_dir) / "audit" / f"{digest}.jsonl"
+
+    resolution = resolve_policy(
+        cfg, environ=environ, semantic_factory=semantic_factory, router=router,
+        host=canonical if semantic_factory is None else None,
+        root_session_id=session_id, scope_id=actor_id, generation=generation,
+    )
 
     if ledger is None:
         model_id = (
@@ -739,6 +828,7 @@ def build_user_plugin_session(
     environ: Mapping[str, str] | None = None,
     semantic_factory: Callable[[PluginConfig, str, float], SemanticRuntime] | None = None,
     context: DirectGraphContext | None = None,
+    router: JudgeRouter | None = None,
 ) -> tuple[NativeSession, PolicyResolution]:
     binding, resolution = build_user_plugin_binding(
         cfg,
@@ -753,6 +843,7 @@ def build_user_plugin_session(
         path_platform=path_platform,
         environ=environ,
         semantic_factory=semantic_factory,
+        router=router,
     )
     graph_ctx = (
         context
