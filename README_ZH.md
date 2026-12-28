@@ -9,7 +9,7 @@
 [English](./README.md) | **简体中文**
 
 <p>
-  <img alt="支持工具" src="https://img.shields.io/badge/支持工具-Claude%20Code%20%7C%20Codex%20%7C%20DSH-0f766e?style=flat-square" />
+  <img alt="支持工具" src="https://img.shields.io/badge/支持工具-Claude%20Code%20%7C%20Codex%20%7C%20DSH%20%7C%20Antigravity%20%7C%20Cursor-0f766e?style=flat-square" />
   <img alt="支持平台" src="https://img.shields.io/badge/支持平台-Windows%20%7C%20macOS%20(arm64%20%26%20Intel)%20%7C%20Linux-2563eb?style=flat-square" />
   <img alt="独立二进制" src="https://img.shields.io/badge/部署方式-独立二进制%20(免%20Python)-3776ab?style=flat-square" />
   <img alt="无感设计" src="https://img.shields.io/badge/设计原则-零输出截断-16a34a?style=flat-square" />
@@ -34,7 +34,7 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 
 ## 核心亮点
 
-- **开箱即用** — 一次安装即可静默生效，无需额外账号或繁琐配置，不改变你现有的编程习惯。
+- **开箱即用（免外部 API Key）** — 默认直接调用目标工具自身的原生 CLI 模型完成意图与约束判定，无需额外 DeepSeek API Key、账号或繁琐配置。
 - **零输出截断** — 绝不折叠、改写或隐藏终端日志与文件内容，编程 agent 始终看到完整原始输出。
 - **多轮上下文感知** — 持续追踪当前任务目标与约束条件；当你后续说“行，开始修吧”时自动顺滑放开对应限制。
 - **原生覆盖 Subagent 与 Agent Team** — 让派发出的子代理同样保持任务对齐，并将子代理活动纳入统一统计。
@@ -50,23 +50,25 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 | **Claude Code** | CLI & 桌面端 | 支持（含 Agent Team） | 安装后立即生效 |
 | **Codex** | CLI & 桌面端 | 支持 | 安装后自动信任 Hook（重启 Codex 桌面端或开启新会话即可生效） |
 | **DeepSeek Harness (DSH)** | 交互式 TUI & 无头 CLI | 支持 | 安装后立即生效 |
+| **Antigravity** | CLI（`agy`）& 桌面端 | 支持 | 安装后立即生效 |
+| **Cursor** | IDE & CLI（`agent`） | 支持 | 安装后立即生效（重启 Cursor 或开启新会话） |
 
 ---
 
 ## 快速开始
 
-**无需安装 Python。** TokenGuard 提供独立可执行文件，支持 Windows（x64）、macOS（Apple Silicon arm64 和 Intel x64）及 Linux（x64）。安装后即可在 Claude Code、Codex（CLI 和桌面端）及 DSH 中使用。
+**无需安装 Python。** TokenGuard 提供独立可执行文件，支持 Windows（x64）、macOS（Apple Silicon arm64 和 Intel x64）及 Linux（x64）。安装后即可在 Claude Code、Codex（CLI 和桌面端）、DSH、Antigravity 及 Cursor 中使用。
 
 ### 1. 下载并解压
 
-前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.3.3` 独立二进制压缩包：
+前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.4.0` 独立二进制压缩包：
 
 | 平台 | 架构 | 发布包文件名 |
 | :--- | :--- | :--- |
-| **Windows** | x64 | `tokenguard-v0.3.3-windows.zip` |
-| **macOS（Apple Silicon）** | arm64 | `tokenguard-v0.3.3-macos-arm64.tar.gz` 或 `tokenguard-v0.3.3-macos-arm64.zip` |
-| **macOS（Intel）** | x64 | `tokenguard-v0.3.3-macos-x64.tar.gz` 或 `tokenguard-v0.3.3-macos-x64.zip` |
-| **Linux** | x64 | `tokenguard-v0.3.3-linux.tar.gz` |
+| **Windows** | x64 | `tokenguard-v0.4.0-windows.zip` |
+| **macOS（Apple Silicon）** | arm64 | `tokenguard-v0.4.0-macos-arm64.tar.gz` 或 `tokenguard-v0.4.0-macos-arm64.zip` |
+| **macOS（Intel）** | x64 | `tokenguard-v0.4.0-macos-x64.tar.gz` 或 `tokenguard-v0.4.0-macos-x64.zip` |
+| **Linux** | x64 | `tokenguard-v0.4.0-linux.tar.gz` |
 | **校验文件** | 全部平台 | `SHA256SUMS.txt` |
 
 解压压缩包，并在解压后的目录中打开终端。
@@ -78,7 +80,7 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 ```bash
 ./install.sh
 # 可选：仅针对指定工具安装
-./install.sh --hosts claude,codex,dsh
+./install.sh --hosts claude,codex,dsh,antigravity,cursor
 ```
 
 **Windows（PowerShell）：**
@@ -86,7 +88,7 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 ```powershell
 .\install.ps1
 # 可选：仅针对指定工具安装
-.\install.ps1 --hosts claude,codex,dsh
+.\install.ps1 --hosts claude,codex,dsh,antigravity,cursor
 ```
 
 安装脚本会自动调用包内独立二进制文件（`bin/tokenguard` / `bin\tokenguard.exe`），为已检测到的编程工具注册 Hook（默认开启 `--trust-codex-hooks`，如需跳过可传 `--no-trust-codex-hooks`），启动后台服务并运行 `doctor` 连通性检查。
@@ -95,7 +97,7 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 
 | 参数 | 说明 |
 | :--- | :--- |
-| `--hosts claude,codex,dsh` | 指定目标工具（默认自动检测，未检测到时回退安装全部 3 个工具） |
+| `--hosts claude,codex,dsh,antigravity,cursor` | 指定目标工具（默认自动检测，未检测到时回退安装全部 5 个工具） |
 | `--no-trust-codex-hooks` | 跳过自动写入 Codex Hook 信任项（默认自动开启） |
 | `--state-dir <dir>` | 自定义状态与日志目录（默认 `~/.tokenguard`） |
 | `--dry-run` | 仅打印将执行的命令，不修改任何文件 |
@@ -113,14 +115,14 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 tokenguard doctor
 ```
 
-完成后即可照常打开 Claude Code、Codex（CLI 或桌面端）或 DSH 工作，TokenGuard 全程在后台静默运行、不弹界面。
+完成后即可照常打开 Claude Code、Codex（CLI 或桌面端）、DSH、Antigravity 或 Cursor 工作，TokenGuard 全程在后台静默运行、不弹界面。
 
 <details>
 <summary><strong>从源码安装（开发者与评测人员，需 Python 3.11+）</strong></summary>
 
 ```bash
 pip install -e .
-tokenguard install --hosts claude,codex,dsh --trust-codex-hooks --start
+tokenguard install --hosts claude,codex,dsh,antigravity,cursor --trust-codex-hooks --start
 tokenguard doctor
 ```
 
@@ -232,7 +234,7 @@ TokenGuard Session Report: demo-01 [claude]
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `./install.sh` / `.\install.ps1` | 一键安装并启动（支持 `--hosts claude,codex,dsh` 与 `--uninstall`）。 |
+| `./install.sh` / `.\install.ps1` | 一键安装并启动（支持 `--hosts claude,codex,dsh,antigravity,cursor` 与 `--uninstall`）。 |
 | `tokenguard doctor` | 检查安装状态与各工具 Hook 连通性。 |
 | `tokenguard status` | 查看后台服务状态、已接入工具与近期概要。 |
 | `tokenguard status --pill` | 输出单行精简状态与节省摘要。 |
@@ -264,7 +266,7 @@ Remove-Item -Recurse -Force "$env:USERPROFILE\.tokenguard"   # 可选：删除�
 - **零遥测** — 不采集使用分析数据，不上传代码仓库。
 - **本地脱敏日志** — `~/.tokenguard/` 下的日志默认脱敏并仅限当前用户可读。
 - **纯本地 IPC 通信** — Hook 与后台守护进程仅通过本地 Unix 域套接字（`0600` 权限，macOS/Linux）或本地 Windows 命名管道通信。
-- **无损配置保护与自动备份** — 修改 `~/.claude/settings.json`、`~/.codex/hooks.json`、`~/.codex/config.toml` 或 `~/.dsh/cordis.patch.yml` 前均自动备份，绝不覆盖或删除你原有的自定义 Hook、注释及其他配置项。
+- **无损配置保护与自动备份** — 修改 `~/.claude/settings.json`、`~/.codex/hooks.json`、`~/.codex/config.toml`、`~/.dsh/cordis.patch.yml`、`~/.gemini/config/hooks.json` 或 `~/.cursor/hooks.json` 前均自动备份，绝不覆盖或删除你原有的自定义 Hook、注释及其他配置项。
 - **故障自动放行** — 即使后台服务暂停或繁忙，你的编程助手也能照常运行，不受影响。
 
 ---

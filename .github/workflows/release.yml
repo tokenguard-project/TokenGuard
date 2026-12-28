@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v0.3.3 or v0.3.3-rc1)"
+        description: "Release tag to build (e.g. v0.4.0 or v0.4.0-rc1)"
         required: true
-        default: "v0.3.3"
+        default: "v0.4.0"
         type: string
       publish_release:
         description: "Publish/update GitHub Release (leave false for branch dry-run testing)"
@@ -151,15 +151,17 @@ jobs:
           cat <<EOF > release-notes.md
           ## TokenGuard ${TAG} — Standalone Binary Release (Win / macOS Apple Silicon & Intel / Linux, No Source Code)
 
-          Self-contained, compiled standalone binary bundles for **Claude Code**, **Codex (CLI & Desktop)**, and **DSH**.
-          **No Python installation required** and **zero source code files** (\`.py\` / \`.ts\`) are included in these archives.
-          All 4 platform bundles were built and verified natively on GitHub Actions (\`windows-latest\`, \`macos-latest\` Apple Silicon, \`macos-15-intel\` Intel Mac, \`ubuntu-latest\`) with full 3-host daemon, Claude + Codex multi-turn hook, live minified DSH plugin + bridge, upgrade-path, installer, path-leak, and lossless uninstall E2E checks.
+          Self-contained, compiled standalone binary bundles for **Claude Code**, **Codex (CLI & Desktop)**, **DSH**, **Antigravity**, and **Cursor**.
+          **No Python installation required**, **no external judge API key required** (uses each host's native CLI model by default), and **zero source code files** (\`.py\` / \`.ts\`) are included in these archives.
+          All 4 platform bundles were built and verified natively on GitHub Actions (\`windows-latest\`, \`macos-latest\` Apple Silicon, \`macos-15-intel\` Intel Mac, \`ubuntu-latest\`) with full multi-host daemon, Claude + Codex multi-turn hook, live minified DSH plugin + bridge, upgrade-path, installer, path-leak, and lossless uninstall E2E checks.
 
           ### Highlights in ${TAG}
 
+          - **5-Host Support (New: Antigravity & Cursor)**: Unified runtime governance across Claude Code, Codex (CLI & Desktop), DeepSeek Harness (DSH), Antigravity (\`agy\`), and Cursor (\`agent\`).
+          - **Zero-Key Native CLI Semantic Judge**: Defaults to each host's own cheap/fast native CLI model for intent and constraint verification — no separate DeepSeek API key required.
           - **Sourceless Standalone Binaries (4 Native Builds)**: Ships precompiled \`bin/tokenguard\` + minified \`dsh-plugin/index.mjs\` for Windows x64, macOS Apple Silicon (\`arm64\`), macOS Intel (\`x86_64\`), and Linux x64 with zero \`.py\` / \`.ts\` source files and bundled TLS CA roots (\`certifi\`).
+          - **Steady-State Savings & Hardened Governance**: Deterministic \`B.1\`/\`C.1\`/\`C.2\`/\`E.2\` guards, compound Chinese edit-verb recognition, proper \`in_flight\` cleanup on governor denies, scoped multi-turn ban lifting, Codex auto-trusted hooks, and dual-currency USD/CNY conservative savings reporting.
           - **Bilingual Guides & Community Asset**: Includes English (\`README.md\`) and Simplified Chinese (\`README_ZH.md\`) guides plus \`assets/wechat-group-qr.jpg\`.
-          - **Hardened V30 Non-Destructive Governance**: Deterministic \`B.1\`/\`C.1\`/\`C.2\`/\`E.2\` guards, scoped multi-turn ban lifting, Codex Desktop/CLI auto-trusted hooks, and dual-currency USD/CNY conservative savings reporting with live 3-host pricing sync.
 
           ### Downloads
 
@@ -182,7 +184,7 @@ jobs:
           # Compact status pill
           ./bin/tokenguard status --pill
 
-          # Run 3-host health check
+          # Run 5-host health check
           ./bin/tokenguard doctor
 
           # Cleanly stop and restore original host configs

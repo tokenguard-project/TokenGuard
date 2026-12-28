@@ -534,7 +534,6 @@ def test_antigravity_infer_passes_prompt_as_print_flag(monkeypatch):
 
 
 def test_antigravity_windows_truncates_oversized_prompt_arg(monkeypatch):
-    monkeypatch.setattr(os, "name", "nt")
     observed = {}
 
     def run(argv, **kwargs):
@@ -550,7 +549,9 @@ def test_antigravity_windows_truncates_oversized_prompt_arg(monkeypatch):
         messages=({"role": "user", "content": long_text},),
         budget=JudgeBudget(max_input_tokens=20000),
     )
-    result = _infer(backend, request)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        result = _infer(backend, request)
     assert result.status == "ok"
     arg = observed["argv"][-1]
     assert arg.startswith("-p=")
