@@ -61,14 +61,14 @@ TokenGuard 通过宿主机原生 Hook 在后台静默运行，仅在确认存在
 
 ### 1. 下载并解压
 
-前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.4.0` 独立二进制压缩包：
+前往 [GitHub Releases](../../releases) 按系统与芯片架构下载 `v0.4.1` 独立二进制压缩包：
 
 | 平台 | 架构 | 发布包文件名 |
 | :--- | :--- | :--- |
-| **Windows** | x64 | `tokenguard-v0.4.0-windows.zip` |
-| **macOS（Apple Silicon）** | arm64 | `tokenguard-v0.4.0-macos-arm64.tar.gz` 或 `tokenguard-v0.4.0-macos-arm64.zip` |
-| **macOS（Intel）** | x64 | `tokenguard-v0.4.0-macos-x64.tar.gz` 或 `tokenguard-v0.4.0-macos-x64.zip` |
-| **Linux** | x64 | `tokenguard-v0.4.0-linux.tar.gz` |
+| **Windows** | x64 | `tokenguard-v0.4.1-windows.zip` |
+| **macOS（Apple Silicon）** | arm64 | `tokenguard-v0.4.1-macos-arm64.tar.gz` 或 `tokenguard-v0.4.1-macos-arm64.zip` |
+| **macOS（Intel）** | x64 | `tokenguard-v0.4.1-macos-x64.tar.gz` 或 `tokenguard-v0.4.1-macos-x64.zip` |
+| **Linux** | x64 | `tokenguard-v0.4.1-linux.tar.gz` |
 | **校验文件** | 全部平台 | `SHA256SUMS.txt` |
 
 解压压缩包，并在解压后的目录中打开终端。

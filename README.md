@@ -61,14 +61,14 @@ TokenGuard runs silently behind your agent's native hooks, intervening only when
 
 ### 1. Download & Extract
 
-Download the `v0.4.0` standalone binary archive for your OS and CPU architecture from [GitHub Releases](../../releases):
+Download the `v0.4.1` standalone binary archive for your OS and CPU architecture from [GitHub Releases](../../releases):
 
 | Platform | Architecture | Release Asset |
 | :--- | :--- | :--- |
-| **Windows** | x64 | `tokenguard-v0.4.0-windows.zip` |
-| **macOS (Apple Silicon)** | arm64 | `tokenguard-v0.4.0-macos-arm64.tar.gz` or `tokenguard-v0.4.0-macos-arm64.zip` |
-| **macOS (Intel)** | x64 | `tokenguard-v0.4.0-macos-x64.tar.gz` or `tokenguard-v0.4.0-macos-x64.zip` |
-| **Linux** | x64 | `tokenguard-v0.4.0-linux.tar.gz` |
+| **Windows** | x64 | `tokenguard-v0.4.1-windows.zip` |
+| **macOS (Apple Silicon)** | arm64 | `tokenguard-v0.4.1-macos-arm64.tar.gz` or `tokenguard-v0.4.1-macos-arm64.zip` |
+| **macOS (Intel)** | x64 | `tokenguard-v0.4.1-macos-x64.tar.gz` or `tokenguard-v0.4.1-macos-x64.zip` |
+| **Linux** | x64 | `tokenguard-v0.4.1-linux.tar.gz` |
 | **Checksums** | All | `SHA256SUMS.txt` |
 
 Extract the archive and open a terminal inside the extracted folder.

@@ -984,3 +984,249 @@ def test_real_codex_app_server_trust_roundtrip_in_tmp_path(
     assert unres["hosts"]["codex"]["trust_entries_removed"] == len(
         CODEX_HOOK_EVENTS
     )
+
+
+# ---------------------------------------------------------------------------
+# 9. Windows Codex Desktop MSIX / config.toml / IDE bundled CLI discovery
+# ---------------------------------------------------------------------------
+
+
+def test_windows_codex_desktop_msix_discovery_and_config_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+
+    fake_pkg_root = (
+        tmp_path
+        / "WindowsApps"
+        / "OpenAI.Codex_1.0.0.0_x64__2p2nqsd0c76g0"
+    )
+    fake_codex_exe = fake_pkg_root / "app" / "resources" / "codex.exe"
+    fake_codex_exe.parent.mkdir(parents=True)
+    fake_codex_exe.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(installer, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        installer, "_read_windows_codex_msix_roots", lambda: [fake_pkg_root]
+    )
+    monkeypatch.setattr(
+        installer,
+        "_default_codex_home",
+        lambda: tmp_path / "empty_codex_home",
+    )
+
+    clients = installer._detect_codex_clients(home=fake_home, cli_path=None)
+    assert clients["desktop_installed"] is True
+    assert clients["desktop_bundled_cli"] == str(fake_codex_exe)
+    assert str(fake_pkg_root) in clients["desktop_paths"]
+
+    # Empty MSIX registry -> fall back to CODEX_CLI_PATH in config.toml.
+    config_pkg_root = tmp_path / "cfg_pkg"
+    config_codex_exe = (
+        config_pkg_root / "app" / "resources" / "codex.exe"
+    )
+    config_codex_exe.parent.mkdir(parents=True)
+    config_codex_exe.write_text("", encoding="utf-8")
+    codex_home = tmp_path / "codex_home_cfg"
+    codex_home.mkdir()
+    (codex_home / "config.toml").write_text(
+        "[mcp_servers.tokenguard.env]\n"
+        f"CODEX_CLI_PATH = {json.dumps(str(config_codex_exe))}\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(installer, "_read_windows_codex_msix_roots", lambda: [])
+    monkeypatch.setattr(installer, "_default_codex_home", lambda: codex_home)
+
+    assert (
+        installer._read_codex_cli_path_from_config(codex_home / "config.toml")
+        == config_codex_exe
+    )
+    cli_candidates, app_paths = installer._discover_windows_codex_desktop(
+        fake_home
+    )
+    assert config_codex_exe in cli_candidates
+    assert config_pkg_root in app_paths
+    assert fake_pkg_root not in app_paths
+
+
+def test_ide_bundled_codex_cli_discovery_windows_and_posix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
+    monkeypatch.setattr(installer, "_is_windows", lambda: True)
+    monkeypatch.setattr(installer, "_read_windows_codex_msix_roots", lambda: [])
+    monkeypatch.setattr(
+        installer,
+        "_default_codex_home",
+        lambda: tmp_path / "empty_codex_home",
+    )
+
+    ext_dir = (
+        fake_home
+        / ".vscode"
+        / "extensions"
+        / "openai.chatgpt-26.1218.0-win32-x64"
+    )
+    ide_exe = ext_dir / "bin" / "windows-x86_64" / "codex.exe"
+    ide_exe.parent.mkdir(parents=True)
+    ide_exe.write_text("", encoding="utf-8")
+
+    clients = installer._detect_codex_clients(home=fake_home, cli_path=None)
+    assert clients["ide_bundled_cli"] == str(ide_exe)
+
+    posix_ext = (
+        fake_home / ".cursor" / "extensions" / "openai.chatgpt-1.0.0"
+    )
+    posix_exe = posix_ext / "bin" / "codex"
+    posix_exe.parent.mkdir(parents=True)
+    posix_exe.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(installer, "_is_windows", lambda: False)
+    assert (
+        installer._discover_ide_bundled_codex_cli([str(posix_ext)])
+        == str(posix_exe)
+    )
+
+
+def test_detect_codex_clients_explicit_candidates_skip_windows_discovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[bool] = []
+
+    def _tracked_roots() -> list[Path]:
+        calls.append(True)
+        return []
+
+    monkeypatch.setattr(installer, "_is_windows", lambda: True)
+    monkeypatch.setattr(installer, "_read_windows_codex_msix_roots", _tracked_roots)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    clients = installer._detect_codex_clients(
+        home=fake_home,
+        bundled_cli_candidates=(tmp_path / "missing_codex",),
+        desktop_app_paths=(tmp_path / "missing_app",),
+        cli_path=None,
+    )
+    assert calls == []
+    assert clients["desktop_installed"] is False
+    assert clients["desktop_bundled_cli"] is None
+
+
+# ---------------------------------------------------------------------------
+# 10. Multi-binary RPC fallback & Windows extended-length path comparison
+# ---------------------------------------------------------------------------
+
+
+def test_inspect_codex_hook_trust_multi_binary_fallback_and_extended_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    hooks_json = codex_home / "hooks.json"
+    cmd = "tokenguard _hook --host codex"
+    hooks_json.write_text(
+        json.dumps(
+            {"hooks": {"Stop": [installer._make_hook_wrapper("Stop", cmd)]}}
+        ),
+        encoding="utf-8",
+    )
+    resolved = hooks_json.resolve(strict=False)
+    extended_source = "\\\\?\\" + str(resolved)
+
+    calls: list[str] = []
+    broken = str(tmp_path / "broken-codex.exe")
+    empty = str(tmp_path / "empty-codex.exe")
+    working = str(tmp_path / "working-codex.exe")
+
+    def fake_rpc(
+        binary: str, ch: Path, *, timeout_s: float = 3.0
+    ) -> list[dict[str, Any]] | None:
+        calls.append(binary)
+        if binary == broken:
+            return None
+        if binary == empty:
+            return []
+        return [
+            {
+                "key": f"{resolved}:stop:0:0",
+                "command": cmd,
+                "sourcePath": extended_source,
+                "currentHash": "sha256:abc",
+                "trustStatus": "trusted",
+                "enabled": True,
+            }
+        ]
+
+    monkeypatch.setattr(installer, "_is_windows", lambda: True)
+    monkeypatch.setattr(installer, "_query_codex_hooks_list_rpc", fake_rpc)
+
+    clients = {
+        "desktop_bundled_cli": broken,
+        "cli_path": None,
+        "ide_bundled_cli": working,
+    }
+    info = installer._inspect_codex_hook_trust(codex_home, cmd, clients=clients)
+    assert info["source"] == "app_server_rpc"
+    assert info["status"] == "trusted"
+    assert calls == [broken, working]
+
+    # A valid-but-empty result list also continues to the next binary.
+    calls.clear()
+    clients["cli_path"] = empty
+    info2 = installer._inspect_codex_hook_trust(codex_home, cmd, clients=clients)
+    assert info2["source"] == "app_server_rpc"
+    assert info2["status"] == "trusted"
+    assert calls == [broken, empty, working]
+
+
+# ---------------------------------------------------------------------------
+# 11. Windows .cmd wrapping, CREATE_NO_WINDOW, and RPC timeout floor
+# ---------------------------------------------------------------------------
+
+
+def test_query_codex_hooks_list_rpc_windows_cmd_wrapper_and_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert installer._CODEX_HOOK_TRUST_RPC_TIMEOUT_S >= 8.0
+
+    captured: list[dict[str, Any]] = []
+
+    class _FakeProc:
+        stdin = None
+        stdout = None
+
+        def poll(self) -> int:
+            return 0
+
+    def fake_popen(argv: list[str], **kwargs: Any) -> _FakeProc:
+        captured.append({"argv": argv, **kwargs})
+        return _FakeProc()
+
+    monkeypatch.setattr(installer, "_is_windows", lambda: True)
+    monkeypatch.setattr(installer.subprocess, "Popen", fake_popen)
+    monkeypatch.setenv("COMSPEC", "C:\\Windows\\System32\\cmd.exe")
+
+    cmd_binary = "C:\\tools\\codex.cmd"
+    installer._query_codex_hooks_list_rpc(cmd_binary, tmp_path)
+    assert captured[-1]["argv"] == [
+        "C:\\Windows\\System32\\cmd.exe",
+        "/d",
+        "/c",
+        cmd_binary,
+        "app-server",
+        "--stdio",
+    ]
+    assert "creationflags" in captured[-1]
+    assert captured[-1]["creationflags"] == getattr(
+        installer.subprocess, "CREATE_NO_WINDOW", 0
+    )
+
+    exe_binary = "C:\\tools\\codex.exe"
+    installer._query_codex_hooks_list_rpc(exe_binary, tmp_path)
+    assert captured[-1]["argv"] == [exe_binary, "app-server", "--stdio"]
+    assert "creationflags" in captured[-1]

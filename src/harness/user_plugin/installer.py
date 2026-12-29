@@ -100,7 +100,7 @@ _CODEX_DESKTOP_BUNDLED_CLI_CANDIDATES: tuple[Path, ...] = (
 _CODEX_DESKTOP_APP_PATHS: tuple[Path, ...] = (
     Path("/Applications/Codex.app"),
 )
-_CODEX_HOOK_TRUST_RPC_TIMEOUT_S: float = 3.0
+_CODEX_HOOK_TRUST_RPC_TIMEOUT_S: float = 10.0
 _CODEX_TRUST_ENTRY_KIND: str = "codex_hook_trust"
 _CAMEL_TO_SNAKE_RE = re.compile(r"(?<!^)(?=[A-Z])")
 _UNSET = object()
@@ -990,6 +990,162 @@ def _install_codex_config(
     return True, True, warnings
 
 
+def _read_windows_codex_msix_roots() -> list[Path]:
+    if not _is_windows():
+        return []
+    try:
+        import winreg
+    except (ImportError, OSError):
+        return []
+    roots: list[Path] = []
+    seen: set[str] = set()
+    try:
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Classes\Local Settings\Software\Microsoft\Windows"
+            r"\CurrentVersion\AppModel\Repository\Packages",
+        ) as packages_key:
+            subkeys: list[str] = []
+            index = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(packages_key, index)
+                except OSError:
+                    break
+                index += 1
+                if name.lower().startswith("openai.codex_"):
+                    subkeys.append(name)
+            for name in sorted(subkeys, reverse=True):
+                try:
+                    with winreg.OpenKey(packages_key, name) as pkg_key:
+                        folder, _kind = winreg.QueryValueEx(
+                            pkg_key, "PackageRootFolder"
+                        )
+                except OSError:
+                    continue
+                if isinstance(folder, str) and folder.strip():
+                    folder_str = str(Path(folder))
+                    if folder_str not in seen:
+                        seen.add(folder_str)
+                        roots.append(Path(folder))
+    except OSError:
+        return roots
+    return roots
+
+
+def _read_codex_cli_path_from_config(config_toml: Path) -> Path | None:
+    if not config_toml.is_file():
+        return None
+    try:
+        parsed = tomllib.loads(_read_text_lossless(config_toml))
+    except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError):
+        return None
+    servers = parsed.get("mcp_servers")
+    if not isinstance(servers, Mapping):
+        return None
+    for server in servers.values():
+        if not isinstance(server, Mapping):
+            continue
+        env = server.get("env")
+        if not isinstance(env, Mapping):
+            continue
+        value = env.get("CODEX_CLI_PATH")
+        if isinstance(value, str) and value.strip():
+            candidate = Path(value)
+            try:
+                if candidate.is_file():
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def _discover_windows_codex_desktop(
+    user_home: Path,
+) -> tuple[list[Path], list[Path]]:
+    if not _is_windows():
+        return ([], [])
+    cli_candidates: list[Path] = []
+    app_paths: list[Path] = []
+
+    def _add_unique(items: list[Path], value: Path) -> None:
+        if value not in items:
+            items.append(value)
+
+    for pkg_root in _read_windows_codex_msix_roots():
+        try:
+            if pkg_root.exists():
+                _add_unique(app_paths, pkg_root)
+            for exe in (
+                pkg_root / "app" / "resources" / "codex.exe",
+                pkg_root / "resources" / "codex.exe",
+                pkg_root / "codex.exe",
+            ):
+                if exe.is_file():
+                    _add_unique(cli_candidates, exe)
+        except OSError:
+            continue
+
+    config_cli = _read_codex_cli_path_from_config(
+        _default_codex_home() / "config.toml"
+    )
+    if config_cli is not None:
+        try:
+            if config_cli.is_file():
+                _add_unique(cli_candidates, config_cli)
+                if (
+                    len(config_cli.parents) > 2
+                    and config_cli.parent.name.lower() == "resources"
+                    and config_cli.parents[1].name.lower() == "app"
+                ):
+                    pkg_root = config_cli.parents[2]
+                else:
+                    pkg_root = config_cli.parent
+                if pkg_root.exists():
+                    _add_unique(app_paths, pkg_root)
+        except OSError:
+            pass
+
+    winapps = (
+        Path(
+            os.environ.get("LOCALAPPDATA")
+            or (user_home / "AppData" / "Local")
+        )
+        / "Microsoft"
+        / "WindowsApps"
+    )
+    try:
+        if winapps.is_dir():
+            for match in sorted(winapps.glob("OpenAI.Codex_*")):
+                if match.exists():
+                    _add_unique(app_paths, match)
+    except OSError:
+        pass
+
+    return (cli_candidates, app_paths)
+
+
+def _discover_ide_bundled_codex_cli(
+    ide_extensions: Sequence[str],
+) -> str | None:
+    exe_name = "codex.exe" if _is_windows() else "codex"
+    for ext in reversed(list(ide_extensions)):
+        try:
+            bin_dir = Path(ext) / "bin"
+            if not bin_dir.is_dir():
+                continue
+            candidates = [
+                *sorted(bin_dir.glob(f"*/{exe_name}")),
+                bin_dir / exe_name,
+            ]
+            for match in candidates:
+                if match.is_file():
+                    return str(match)
+        except OSError:
+            continue
+    return None
+
+
 def _detect_codex_clients(
     *,
     home: Path | None = None,
@@ -999,13 +1155,21 @@ def _detect_codex_clients(
 ) -> dict[str, Any]:
     """Read-only detection of Codex Desktop, CLI, and IDE extensions."""
     user_home = Path.home() if home is None else Path(home)
+    win_cli_candidates: list[Path] = []
+    win_app_paths: list[Path] = []
+    if _is_windows() and (
+        bundled_cli_candidates is None or desktop_app_paths is None
+    ):
+        win_cli_candidates, win_app_paths = _discover_windows_codex_desktop(
+            user_home
+        )
     cli_candidates = (
-        _CODEX_DESKTOP_BUNDLED_CLI_CANDIDATES
+        (*_CODEX_DESKTOP_BUNDLED_CLI_CANDIDATES, *win_cli_candidates)
         if bundled_cli_candidates is None
         else bundled_cli_candidates
     )
     app_paths = (
-        _CODEX_DESKTOP_APP_PATHS
+        (*_CODEX_DESKTOP_APP_PATHS, *win_app_paths)
         if desktop_app_paths is None
         else desktop_app_paths
     )
@@ -1062,6 +1226,7 @@ def _detect_codex_clients(
         "desktop_bundled_cli": desktop_bundled_cli,
         "cli_path": cli_str,
         "ide_extensions": ide_extensions,
+        "ide_bundled_cli": _discover_ide_bundled_codex_cli(ide_extensions),
     }
 
 
@@ -1112,17 +1277,33 @@ def _query_codex_hooks_list_rpc(
     """Query ``codex app-server --stdio`` ``hooks/list`` with a hard timeout."""
     env = dict(os.environ)
     env["CODEX_HOME"] = str(codex_home)
-    try:
-        proc = subprocess.Popen(
-            [binary, "app-server", "--stdio"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env=env,
+    windows = _is_windows()
+    if windows and Path(binary).suffix.lower() in {".cmd", ".bat"}:
+        argv = [
+            os.environ.get("COMSPEC", "cmd.exe"),
+            "/d",
+            "/c",
+            binary,
+            "app-server",
+            "--stdio",
+        ]
+    else:
+        argv = [binary, "app-server", "--stdio"]
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.PIPE,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.DEVNULL,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "env": env,
+    }
+    if windows:
+        popen_kwargs["creationflags"] = getattr(
+            subprocess, "CREATE_NO_WINDOW", 0
         )
+    try:
+        proc = subprocess.Popen(argv, **popen_kwargs)
     except (OSError, ValueError):
         return None
 
@@ -1337,6 +1518,16 @@ def _inspect_codex_hook_trust_fallback(
     }
 
 
+def _normalize_path_for_compare(path: str | Path) -> Path:
+    text = str(path)
+    if _is_windows():
+        if text.startswith("\\\\?\\UNC\\"):
+            text = "\\\\" + text[len("\\\\?\\UNC\\"):]
+        elif text.startswith("\\\\?\\"):
+            text = text[len("\\\\?\\"):]
+    return Path(text).resolve(strict=False)
+
+
 def _inspect_codex_hook_trust(
     codex_home: Path,
     cmd: str,
@@ -1355,48 +1546,55 @@ def _inspect_codex_hook_trust(
         }
 
     detected = _detect_codex_clients() if clients is None else clients
-    binary = detected.get("desktop_bundled_cli") or detected.get("cli_path")
-    if isinstance(binary, str) and binary.strip():
+    candidate_binaries: list[str] = []
+    for key in ("desktop_bundled_cli", "cli_path", "ide_bundled_cli"):
+        value = detected.get(key)
+        if isinstance(value, str) and value.strip():
+            stripped = value.strip()
+            if stripped not in candidate_binaries:
+                candidate_binaries.append(stripped)
+    for binary in candidate_binaries:
         rpc_hooks = _query_codex_hooks_list_rpc(
-            binary.strip(), codex_home, timeout_s=timeout_s
+            binary, codex_home, timeout_s=timeout_s
         )
-        if rpc_hooks is not None:
-            resolved_hooks = hooks_json.resolve(strict=False)
-            matched: list[dict[str, Any]] = []
-            for item in rpc_hooks:
-                if item.get("command") != cmd:
-                    continue
-                source_path = item.get("sourcePath")
-                if isinstance(source_path, str) and source_path.strip():
-                    try:
-                        if (
-                            Path(source_path).resolve(strict=False)
-                            != resolved_hooks
-                        ):
-                            continue
-                    except OSError:
+        if rpc_hooks is None:
+            continue
+        resolved_hooks = _normalize_path_for_compare(hooks_json)
+        matched: list[dict[str, Any]] = []
+        for item in rpc_hooks:
+            if item.get("command") != cmd:
+                continue
+            source_path = item.get("sourcePath")
+            if isinstance(source_path, str) and source_path.strip():
+                try:
+                    if (
+                        _normalize_path_for_compare(source_path)
+                        != resolved_hooks
+                    ):
                         continue
-                key = item.get("key")
-                if not isinstance(key, str) or not key.strip():
+                except OSError:
                     continue
-                matched.append(
-                    {
-                        "key": key,
-                        "currentHash": item.get("currentHash"),
-                        "trustStatus": item.get("trustStatus") or "unknown",
-                        "enabled": item.get("enabled", True),
-                    }
-                )
-            if matched:
-                status, untrusted_keys = _aggregate_codex_trust_entries(
-                    matched
-                )
-                return {
-                    "status": status,
-                    "source": "app_server_rpc",
-                    "entries": matched,
-                    "untrusted_hook_keys": untrusted_keys,
+            key = item.get("key")
+            if not isinstance(key, str) or not key.strip():
+                continue
+            matched.append(
+                {
+                    "key": key,
+                    "currentHash": item.get("currentHash"),
+                    "trustStatus": item.get("trustStatus") or "unknown",
+                    "enabled": item.get("enabled", True),
                 }
+            )
+        if matched:
+            status, untrusted_keys = _aggregate_codex_trust_entries(
+                matched
+            )
+            return {
+                "status": status,
+                "source": "app_server_rpc",
+                "entries": matched,
+                "untrusted_hook_keys": untrusted_keys,
+            }
 
     return _inspect_codex_hook_trust_fallback(codex_home, cmd, state_dir=state_dir)
 

@@ -54,7 +54,7 @@ def _read_default_version() -> str:
         with (REPO_ROOT / "pyproject.toml").open("rb") as pyproject:
             return tomllib.load(pyproject)["project"]["version"]
     except FileNotFoundError:
-        return "0.4.0"
+        return "0.4.1"
 
 
 DEFAULT_VERSION = _read_default_version()

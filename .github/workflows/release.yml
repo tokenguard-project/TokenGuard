@@ -10,9 +10,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to build (e.g. v0.4.0 or v0.4.0-rc1)"
+        description: "Release tag to build (e.g. v0.4.1 or v0.4.1-rc1)"
         required: true
-        default: "v0.4.0"
+        default: "v0.4.1"
         type: string
       publish_release:
         description: "Publish/update GitHub Release (leave false for branch dry-run testing)"
@@ -157,6 +157,7 @@ jobs:
 
           ### Highlights in ${TAG}
 
+          - **Windows Codex Desktop & IDE Auto-Trust Fix**: Automatically discovers Windows Codex Desktop MSIX (`WindowsApps/OpenAI.Codex_*/app/resources/codex.exe`) and VS Code/Cursor Codex extension CLIs, increases the `hooks/list` RPC timeout to 10s, handles `.cmd` wrappers with `CREATE_NO_WINDOW`, and normalizes `\\?\` extended paths so `--trust-codex-hooks` succeeds out of the box without a separate global `codex` CLI on `PATH`.
           - **5-Host Support (New: Antigravity & Cursor)**: Unified runtime governance across Claude Code, Codex (CLI & Desktop), DeepSeek Harness (DSH), Antigravity (\`agy\`), and Cursor (\`agent\`).
           - **Zero-Key Native CLI Semantic Judge**: Defaults to each host's own cheap/fast native CLI model for intent and constraint verification — no separate DeepSeek API key required.
           - **Sourceless Standalone Binaries (4 Native Builds)**: Ships precompiled \`bin/tokenguard\` + minified \`dsh-plugin/index.mjs\` for Windows x64, macOS Apple Silicon (\`arm64\`), macOS Intel (\`x86_64\`), and Linux x64 with zero \`.py\` / \`.ts\` source files and bundled TLS CA roots (\`certifi\`).

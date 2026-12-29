@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_VERSION = "0.4.0"
+DEFAULT_VERSION = "0.4.1"
 SUPPORTED_PLATFORMS: tuple[str, ...] = ("all", "windows", "macos", "linux")
 FIXED_MTIME = 1798156800  # 2026-12-25T00:00:00Z
 FIXED_ZIP_TIME = (2026, 12, 25, 0, 0, 0)
